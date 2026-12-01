@@ -1,0 +1,89 @@
+name: r16-lora-metal
+# sd#2383 cherry-pick (LoRA merge into F16 weights on Metal): base = fork master, head = base + cherry-pick.
+# One job, one host: both builds, then the renders. Public models only, no secrets.
+on:
+  push:
+    branches: ['r16-lora-metal-*']
+permissions:
+  contents: read
+env:
+  BASE_SHA: 626b0ccb69f07219f6c9284063a28e00c209f461
+  DEFS: "-DSD_METAL=ON -DGGML_METAL_EMBED_LIBRARY=ON -DGGML_BLAS=ON -DGGML_BLAS_VENDOR=Apple -DCMAKE_OSX_DEPLOYMENT_TARGET=14.0"
+jobs:
+  lora:
+    runs-on: macos-15
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+        with: {path: src, fetch-depth: 0}
+      - name: Build base and head
+        run: |
+          set -euo pipefail
+          cd src
+          HEAD_SHA=$(git rev-parse HEAD^)   # the tip commit only adds this workflow
+          echo "HEAD_SHA=$HEAD_SHA" >> $GITHUB_ENV
+          git log -3 --format='%h %an %s'
+          git checkout -q "$BASE_SHA"
+          git submodule update --init --depth 1 ggml
+          for p in scripts/unsloth/ggml-patches/*.patch; do git -C ggml apply "../$p"; done
+          cmake -B build -DCMAKE_BUILD_TYPE=Release -DSD_BUILD_EXAMPLES=ON -DSD_SERVER_BUILD_FRONTEND=OFF \
+            -DSD_WEBP=OFF -DSD_WEBM=OFF -DGGML_NATIVE=OFF $DEFS > cmake.log 2>&1 || { tail -50 cmake.log; exit 1; }
+          build() { cmake --build build --config Release -j "$(sysctl -n hw.logicalcpu)" --target sd-cli > build.log 2>&1 || { grep -E "error" build.log | head -40; exit 1; }; }
+          build; mkdir -p ../bin/base && cp build/bin/sd-cli ../bin/base/
+          git checkout -q "$HEAD_SHA"
+          git diff --stat "$BASE_SHA" "$HEAD_SHA"
+          build; mkdir -p ../bin/head && cp build/bin/sd-cli ../bin/head/
+          shasum -a 256 ../bin/*/sd-cli
+      - uses: actions/setup-python@v5
+        with: {python-version: "3.11"}
+      - run: python -m pip install -q numpy pillow
+      - name: Models (public)
+        run: |
+          set -eux
+          mkdir -p models loras
+          curl -fsSL --retry 5 --retry-all-errors -o models/sd15-f16.gguf "https://huggingface.co/second-state/stable-diffusion-v1-5-GGUF/resolve/main/stable-diffusion-v1-5-pruned-emaonly-f16.gguf"
+          curl -fsSL --retry 5 --retry-all-errors -o loras/lcm15.safetensors "https://huggingface.co/latent-consistency/lcm-lora-sdv1-5/resolve/main/pytorch_lora_weights.safetensors"
+          ls -la models loras
+          system_profiler SPDisplaysDataType | head -20 || true
+      - name: Renders
+        run: |
+          set +e
+          mkdir -p out
+          run() { # name bin mode backend lora(0/1)
+            P="a lighthouse on a cliff at sunset, photograph"
+            [ "$5" = 1 ] && P="$P<lora:lcm15:1>"
+            BK=(); [ "$4" != default ] && BK=(--backend "$4")
+            ./bin/$2/sd-cli -m models/sd15-f16.gguf --lora-model-dir loras --lora-apply-mode "$3" "${BK[@]}" \
+              -p "$P" -W 256 -H 256 --steps 4 --cfg-scale 1.0 --sampling-method lcm --seed 42 --rng cpu \
+              -o "out/$1.png" -v > "out/$1.log" 2>&1
+            rc=$?
+            echo "$1 rc=$rc"; echo "$rc" > "out/$1.rc"
+            grep -iE "lora tensors have been applied|unsupported|not supported|GGML_ASSERT|abort|MTL0|ggml_metal_init: found|using .* backend|error" "out/$1.log" | head -12
+          }
+          run base_metal_imm   base immediately default 1
+          run head_metal_imm   head immediately default 1
+          run base_cpu_imm     base immediately cpu     1
+          run head_cpu_imm     head immediately cpu     1
+          run head_metal_rt    head at_runtime  default 1
+          run head_metal_nolora head immediately default 0
+          exit 0
+      - name: Compare
+        run: |
+          python - <<'PY'
+          import json, os, numpy as np
+          from PIL import Image
+          names = ["base_metal_imm","head_metal_imm","base_cpu_imm","head_cpu_imm","head_metal_rt","head_metal_nolora"]
+          rc = {n: open(f"out/{n}.rc").read().strip() for n in names}
+          img = {n: np.asarray(Image.open(f"out/{n}.png").convert("RGB"), dtype=np.float64) for n in names if os.path.exists(f"out/{n}.png")}
+          def psnr(a, b):
+              if a not in img or b not in img: return None
+              m = ((img[a]-img[b])**2).mean()
+              return "inf" if m == 0 else round(10*np.log10(255**2/m), 2)
+          pairs = [("head_metal_imm","head_cpu_imm"),("head_metal_imm","head_metal_rt"),("head_cpu_imm","base_cpu_imm"),
+                   ("head_metal_imm","head_metal_nolora"),("base_metal_imm","head_metal_imm")]
+          res = {"rc": rc, "psnr": {f"{a} vs {b}": psnr(a,b) for a,b in pairs}}
+          print(json.dumps(res, indent=1)); json.dump(res, open("out/summary.json","w"), indent=1)
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with: {name: r16-lora-metal, path: out, retention-days: 7}
