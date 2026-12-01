@@ -1,0 +1,46 @@
+name: sd.cpp pin A/B on ARM64 (u9213d05 vs ufb9acea)
+on:
+  push:
+    branches: [arm-pinab-fork93]
+permissions:
+  contents: read
+jobs:
+  pinab:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: ubuntu-24.04-arm, backend: linux-cpu-arm64 }
+          - { os: windows-11-arm, backend: win-cpu-arm64 }
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+        with: { persist-credentials: false }
+      - uses: actions/setup-python@v5
+        with: { python-version: "3.12" }
+      - name: Host
+        shell: bash
+        run: |
+          uname -a || true
+          python -c "import platform,os;print(platform.machine(), platform.platform(), os.cpu_count())"
+      - name: Pin A/B probe
+        shell: bash
+        run: |
+          python -u pin_ab.py --work "$RUNNER_TEMP/pinab" --out out/pin_ab.json \
+            --backends ${{ matrix.backend }} --size 128 --order ABBA --cases klein4b --budget-min 50 \
+            --run-timeout "${{ matrix.backend }}=1200" 2>&1 | tee out_log.txt
+          mkdir -p out; mv out_log.txt out/pin_ab.log
+          cp -r "$RUNNER_TEMP/pinab/renders" "$RUNNER_TEMP/pinab/logs" out/ 2>/dev/null || true
+          python - <<'PY'
+          import json, sys
+          r = json.load(open("out/pin_ab.json"))
+          s = r["backends"]["${{ matrix.backend }}"]["klein4b"]["summary"]
+          print(json.dumps(s, indent=1))
+          sys.exit(0 if s.get("AB_pixel_identical") else 1)
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: pinab-${{ matrix.backend }}
+          path: out
