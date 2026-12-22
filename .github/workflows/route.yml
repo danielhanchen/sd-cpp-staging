@@ -19,7 +19,7 @@ jobs:
         if: runner.os == 'Windows'
       - name: build
         run: |
-          set -eo pipefail; H=$PWD/h; [ "$RUNNER_OS" = Linux ] && { sudo apt-get update -qq; sudo apt-get install -y -qq ninja-build; }
+          set -eo pipefail; H=$PWD/h; if [ "$RUNNER_OS" = Windows ]; then H=$(cygpath -m "$H"); fi; [ "$RUNNER_OS" = Linux ] && { sudo apt-get update -qq; sudo apt-get install -y -qq ninja-build; }
           git clone -q https://github.com/unslothai/stable-diffusion.cpp fk; cd fk; git checkout -q 1cffa3d4; git submodule update --init --recursive ggml; git apply $H/fprs.diff
           for p in scripts/unsloth/ggml-patches/*.patch; do git -C ggml apply ../$p; done; git -C ggml apply $H/0086-ggml-cpu-time-q4k-kernels.patch; git -C ggml apply $H/0084-ggml-cpu-avxvnni-q4-k-repack-gemm.patch; cd ..
           X=""; [ "$RUNNER_OS" = Windows ] && X="-DCMAKE_C_COMPILER=cl.exe -DCMAKE_CXX_COMPILER=cl.exe"
@@ -30,7 +30,6 @@ jobs:
           target_link_libraries(start PRIVATE ggml)
           C
           sed -i 's/^          //' fk/ggml/CMakeLists.txt
-          [ "$RUNNER_OS" = Windows ] && H=$(cygpath -m "$H")
           cmake -S fk/ggml -B b -G Ninja $X -DROUTE=$H -DCMAKE_BUILD_TYPE=Release -DGGML_NATIVE=OFF -DBUILD_SHARED_LIBS=ON -DGGML_BACKEND_DL=ON -DGGML_CPU_ALL_VARIANTS=ON -DGGML_BUILD_TESTS=OFF -DGGML_BUILD_EXAMPLES=OFF -DCMAKE_BUILD_RPATH_USE_ORIGIN=ON
           cmake --build b -j 4 2>&1 | tail -60
           mkdir bin; find b \( -name '*.so*' -o -name '*.dll' -o -name 'mmbench*' -o -name 'start*' \) \( -type f -o -type l \) ! -name '*.o' ! -name '*.obj' ! -name '*.cpp*' -exec cp -a {} bin/ \; ; cp h/run_route.py bin/; ls bin; tar -czf bin.tgz bin
