@@ -1,0 +1,38 @@
+name: cpubench
+on:
+  push:
+    branches: ['cpubench-*']
+permissions:
+  contents: read
+jobs:
+  bench:
+    name: ${{ matrix.model }}-${{ matrix.rep }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 340
+    strategy:
+      fail-fast: false
+      matrix:
+        model: [klein, zimage, qwen21]
+        rep: [1, 2]
+    steps:
+      - uses: actions/checkout@v4
+        with: {path: h}
+      - uses: actions/setup-python@v5
+        with: {python-version: '3.12'}
+      - name: bench
+        run: |
+          set -o pipefail
+          pip install -q huggingface_hub numpy pillow
+          mkdir -p j && cd j && df -h . && python -u ../h/job.py 2>&1 | tee run.log
+        env:
+          MODEL: ${{ matrix.model }}
+          REP_STEPS: '2'
+          NOBATCH: '1'
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: cpu-${{ matrix.model }}-${{ matrix.rep }}
+          path: |
+            j/art
+            j/run.log
+          retention-days: 7
