@@ -19,4 +19,5 @@ for r in range(3):
     out.write_text(json.dumps(rec))
 print("Z CPU", cpu)
 for o, a in rec["ops"].items(): print("Z OP", o, " ".join(f"{k}={min(v['ms']):.2f}" for k, v in a.items()), "| same bits as 0:", " ".join(k for k, v in a.items() if k[0] + "0" in a and v["bits"] == a[k[0] + "0"]["bits"]))
-print("DONE")
+c = rec["ops"]["conv3_f16_64_320_320"]; same = c["h0"]["bits"] == c["hv"]["bits"]; print("Z ENGAGED tinyBLAS / vec_dot switch changes the bits:", not same); print("DONE")
+if same: sys.exit("VOID: the F16 switch has no effect in this build")
