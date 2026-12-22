@@ -1,0 +1,51 @@
+name: rule
+on:
+  push:
+    branches: ['cpubench-rule']
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 120
+    strategy: {fail-fast: false, matrix: {os: [ubuntu-22.04, windows-2022]}}
+    defaults: {run: {shell: bash}}
+    env: {MSYS2_ARG_CONV_EXCL: '*'}
+    steps:
+      - run: git config --global core.autocrlf false; git config --global core.longpaths true
+      - uses: actions/checkout@v4
+        with: {path: h}
+      - uses: ilammy/msvc-dev-cmd@0b201ec74fa43914dc39ae48a89fd1d8cb592756
+        if: runner.os == 'Windows'
+      - name: build
+        run: |
+          set -eo pipefail; H=$PWD/h; X=""; V="ggml-cpu-zen4"; P=python3
+          if [ "$RUNNER_OS" = Linux ]; then sudo apt-get update -qq; sudo apt-get install -y -qq ninja-build; else H=$(cygpath -m "$H"); P=python; V="ggml-cpu-icelake"; X="-DCMAKE_C_COMPILER=cl.exe -DCMAKE_CXX_COMPILER=cl.exe"; F='-DCMAKE_CXX_FLAGS=/bigobj /EHsc'; fi
+          git clone -q https://github.com/unslothai/stable-diffusion.cpp fk; cd fk; git checkout -q 1cffa3d4; git submodule update --init --recursive ggml; git submodule update --init --depth 1 thirdparty/cutlass; git apply $H/fprs.diff
+          for p in scripts/unsloth/ggml-patches/*.patch; do git -C ggml apply ../$p; done; cd ..; $P h/gate.py fk/ggml/src/ggml-cpu/arch/x86/cpu-feats.cpp
+          C="-G Ninja -DCMAKE_BUILD_TYPE=Release -DSD_BUILD_EXAMPLES=ON -DSD_SERVER_BUILD_FRONTEND=OFF -DSD_WEBP=OFF -DSD_WEBM=OFF"
+          cmake -S fk -B b $C $X ${F:+"$F"} -DGGML_NATIVE=OFF -DSD_BUILD_SHARED_LIBS=ON -DSD_BUILD_SHARED_GGML_LIB=ON -DBUILD_SHARED_LIBS=ON -DGGML_BACKEND_DL=ON -DGGML_CPU_ALL_VARIANTS=ON > cmake.log 2>&1 || { tail -30 cmake.log; exit 1; }
+          cmake --build b -j 4 --target sd-cli ggml-cpu-haswell $V > build.log 2>&1 || { tail -60 build.log; exit 1; }
+          mkdir pk; cp -a b/bin pk/bin; cp h/run_rule.py pk/; ls pk/bin
+          if [ "$RUNNER_OS" = Linux ]; then
+            git clone -q https://github.com/leejet/stable-diffusion.cpp up; cd up; git checkout -q 96eeca11; git submodule update --init --recursive --depth 1 ggml thirdparty/cutlass; cd ..
+            cmake -S up -B bu $C -DGGML_NATIVE=OFF "-DCMAKE_CXX_FLAGS=-march=znver3 -mavx512f -mavx512cd -mavx512vl -mavx512dq -mavx512bw -mavx512vbmi -mavx512vnni -mavx512bf16" "-DCMAKE_C_FLAGS=-march=znver3 -mavx512f -mavx512cd -mavx512vl -mavx512dq -mavx512bw -mavx512vbmi -mavx512vnni -mavx512bf16" -DGGML_AVX512=ON -DGGML_AVX512_VBMI=ON -DGGML_AVX512_VNNI=ON -DGGML_AVX512_BF16=ON > cmake_u.log 2>&1 || { tail -30 cmake_u.log; exit 1; }
+            cmake --build bu -j 4 --target sd-cli > build_u.log 2>&1 || { tail -60 build_u.log; exit 1; }; cp -a bu/bin pk/up
+          fi
+          tar -czf pk.tgz pk
+      - uses: actions/upload-artifact@v4
+        with: {name: 'routebin-rule-${{ runner.os }}', path: pk.tgz, retention-days: 7}
+  ab:
+    needs: build
+    if: always()
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 340
+    strategy: {fail-fast: false, matrix: {os: [ubuntu-22.04, windows-2022], rep: [1, 2, 3, 4, 5, 6, 7, 8]}}
+    defaults: {run: {shell: bash}}
+    steps:
+      - uses: actions/download-artifact@v4
+        with: {name: 'routebin-rule-${{ runner.os }}'}
+      - run: tar -xzf pk.tgz; if [ "$RUNNER_OS" = Linux ]; then python3 -u pk/run_rule.py pk/bin out/out.json pk/up; else python -u pk/run_rule.py pk/bin out/out.json; fi
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with: {name: 'rule-${{ matrix.os }}-${{ matrix.rep }}', path: out/out.json, if-no-files-found: ignore, retention-days: 7}
