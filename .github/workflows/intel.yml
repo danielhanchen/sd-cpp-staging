@@ -1,0 +1,51 @@
+name: intel
+on:
+  push:
+    branches: ['cpubench-intel']
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+        with: {path: h}
+      - name: build
+        run: |
+          set -eo pipefail; mkdir -p art arms; H=$PWD/h; sudo apt-get update -qq; sudo apt-get install -y -qq ninja-build
+          C="-G Ninja -DCMAKE_BUILD_TYPE=Release -DSD_BUILD_EXAMPLES=ON -DSD_SERVER_BUILD_FRONTEND=OFF -DSD_WEBP=OFF -DSD_WEBM=OFF -DGGML_NATIVE=OFF -DSD_BUILD_SHARED_LIBS=ON -DSD_BUILD_SHARED_GGML_LIB=ON -DBUILD_SHARED_LIBS=ON -DGGML_BACKEND_DL=ON -DGGML_CPU_ALL_VARIANTS=ON"
+          git clone -q https://github.com/unslothai/stable-diffusion.cpp fk; cd fk; git checkout -q 1cffa3d4; git submodule update --init --recursive ggml; git submodule update --init --depth 1 thirdparty/cutlass
+          git apply $H/fprs.diff; for p in scripts/unsloth/ggml-patches/*.patch; do git -C ggml apply ../$p; done; cd ..
+          git clone -q https://github.com/leejet/stable-diffusion.cpp up; cd up; git checkout -q 96eeca11; git submodule update --init --recursive --depth 1 ggml thirdparty/cutlass; cd ..
+          mk() { cp -a $1/bin arms/$2; find arms/$2 -name 'libggml-cpu-*.so' ! -name "libggml-cpu-$3.so" -delete; ls arms/$2 | tr '\n' ' '; echo; }
+          for s in fk up; do
+            cmake -S $s -B b_$s $C > art/cmake_$s.log 2>&1 || { tail -20 art/cmake_$s.log; exit 1; }
+            cmake --build b_$s -j 4 --target sd-cli ggml-cpu-haswell ggml-cpu-alderlake > art/build_$s.log 2>&1 || { tail -50 art/build_$s.log; exit 1; }
+            c++ -O2 -std=c++17 -DGGML_MAX_NAME=160 -I$s/ggml/include h/mmbench_repack.cpp -o b_$s/bin/mmbench -Lb_$s/bin -lggml -lggml-base -Wl,-rpath,'$ORIGIN' -Wl,-rpath-link,b_$s/bin
+          done
+          mk b_fk FH haswell; mk b_fk FA alderlake; mk b_up UH haswell; mk b_up UA alderlake
+          git -C fk/ggml apply $H/0084-ggml-cpu-avxvnni-q4-k-repack-gemm.patch
+          cmake --build b_fk --target ggml-cpu-alderlake > art/build_v.log 2>&1 || { tail -50 art/build_v.log; exit 1; }
+          mk b_fk FV alderlake; cp h/run_intel.py arms/; tar -czf arms.tgz arms; ls -l arms.tgz; sha256sum arms.tgz arms/*/libggml-cpu-*.so
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with: {name: arms, path: "arms.tgz\nart", retention-days: 7}
+  ab:
+    needs: build
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 300
+    strategy: {fail-fast: false, matrix: {os: [ubuntu-22.04, ubuntu-24.04], rep: [1, 2, 3, 4, 5, 6, 7, 8]}}
+    steps:
+      - name: cpu
+        id: cpu
+        run: grep -m1 'model name' /proc/cpuinfo; grep -q GenuineIntel /proc/cpuinfo && echo go=1 >> $GITHUB_OUTPUT || echo NOT_INTEL
+      - uses: actions/download-artifact@v4
+        if: steps.cpu.outputs.go
+        with: {name: arms}
+      - name: run
+        if: steps.cpu.outputs.go
+        run: tar -xzf arms.tgz; python3 -u arms/run_intel.py arms out/out.json
+      - uses: actions/upload-artifact@v4
+        if: always() && steps.cpu.outputs.go
+        with: {name: 'intel-${{ matrix.os }}-${{ matrix.rep }}', path: "out/out.json", if-no-files-found: ignore, retention-days: 7}
