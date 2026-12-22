@@ -1,0 +1,26 @@
+name: f16t
+on:
+  push:
+    branches: ['cpubench-f16t']
+permissions:
+  contents: read
+  actions: read
+jobs:
+  ab:
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 340
+    strategy: {fail-fast: false, matrix: {os: [ubuntu-22.04, windows-2022], rep: [1, 2, 3, 4]}}
+    defaults: {run: {shell: bash}}
+    steps:
+      - uses: actions/checkout@v4
+      - run: gh run download 51080712614 -R ${{ github.repository }} -n routebin-f16r-${{ runner.os }} && tar -xzf pk.tgz && cp run_*.py pk/
+        env: {GH_TOKEN: '${{ github.token }}'}
+      - run: |
+          if grep -q 'EPYC 7' /proc/cpuinfo; then rm -rf "${AGENT_TOOLSDIRECTORY:?}"/* || true; H3_THREADS=2 H3_ORDER=TVPPVT python3 -u pk/run_h3.py pk/bin out/h3.json m; rm -rf m; fi
+        if: runner.os == 'Linux'
+        timeout-minutes: 130
+        continue-on-error: true
+      - run: P=python3; command -v python3 >/dev/null || P=python; F16_THREADS=core F16_SEEDS=1 $P -u pk/run_f16.py pk/bin out/out.json
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with: {name: 'f16t-${{ matrix.os }}-${{ matrix.rep }}', path: out, if-no-files-found: ignore, retention-days: 7}
