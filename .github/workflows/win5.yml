@@ -1,0 +1,28 @@
+name: win5
+on:
+  push:
+    branches: ['cpubench-win5']
+permissions:
+  contents: write
+jobs:
+  build:
+    runs-on: windows-2022
+    timeout-minutes: 90
+    defaults: {run: {shell: bash}}
+    env: {MSYS2_ARG_CONV_EXCL: '*'}
+    steps:
+      - run: git config --global core.autocrlf false; git config --global core.longpaths true
+      - uses: actions/checkout@v4
+        with: {path: h}
+      - uses: ilammy/msvc-dev-cmd@0b201ec74fa43914dc39ae48a89fd1d8cb592756
+      - name: build
+        run: |
+          set -eo pipefail; H=$(cygpath -m "$PWD/h")
+          git clone -q https://github.com/unslothai/stable-diffusion.cpp fk; cd fk; git checkout -q 1cffa3d4; git submodule update --init --recursive ggml; git submodule update --init --depth 1 thirdparty/cutlass; git apply $H/fprs.diff
+          for p in scripts/unsloth/ggml-patches/*.patch; do git -C ggml apply ../$p; done; git -C ggml apply $H/0086b.patch; cd ..
+          for t in mmbench start; do printf 'add_executable(%s %s/%s.cpp)\ntarget_link_libraries(%s PRIVATE ggml)\ntarget_compile_features(%s PRIVATE cxx_std_17)\nset_target_properties(%s PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin")\n' $t $H $t $t $t $t >> fk/ggml/CMakeLists.txt; done
+          cmake -S fk -B b -G Ninja -DCMAKE_C_COMPILER=cl.exe -DCMAKE_CXX_COMPILER=cl.exe '-DCMAKE_CXX_FLAGS=/bigobj /EHsc' -DCMAKE_BUILD_TYPE=Release -DSD_BUILD_EXAMPLES=ON -DSD_SERVER_BUILD_FRONTEND=OFF -DSD_WEBP=OFF -DSD_WEBM=OFF -DGGML_NATIVE=OFF -DSD_BUILD_SHARED_LIBS=ON -DSD_BUILD_SHARED_GGML_LIB=ON -DBUILD_SHARED_LIBS=ON -DGGML_BACKEND_DL=ON -DGGML_CPU_ALL_VARIANTS=ON > cmake.log 2>&1 || { tail -30 cmake.log; exit 1; }
+          cmake --build b -j 4 --target sd-cli mmbench start $(cmake --build b --target help | grep -oE 'ggml-cpu-[a-z0-9]+' | sort -u) > build.log 2>&1 || { tail -60 build.log; exit 1; }
+          grep -A1 "tiled.cpp" build.log | grep -i warn || true; ls b/bin; mv b/bin winbin; cp /c/Windows/System32/{msvcp140,vcruntime140,vcruntime140_1,vcomp140}.dll winbin/ 2>/dev/null || true; 7z a -tzip winbin.zip winbin > /dev/null; ls -la winbin.zip
+      - run: gh release create win5-test winbin.zip -R ${{ github.repository }} --prerelease --title "test build, not for use" --notes "CI input" --target ${{ github.sha }} || gh release upload win5-test winbin.zip --clobber -R ${{ github.repository }}
+        env: {GH_TOKEN: '${{ github.token }}'}
