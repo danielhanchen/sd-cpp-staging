@@ -18,7 +18,7 @@ jobs:
           for p in scripts/unsloth/ggml-patches/*.patch; do git -C ggml apply ../$p; done; cd ..
           cmake -S fk -B b -G Ninja -DCMAKE_BUILD_TYPE=Release -DSD_BUILD_EXAMPLES=ON -DSD_SERVER_BUILD_FRONTEND=OFF -DSD_WEBP=OFF -DSD_WEBM=OFF -DGGML_NATIVE=OFF -DSD_BUILD_SHARED_LIBS=ON -DSD_BUILD_SHARED_GGML_LIB=ON -DBUILD_SHARED_LIBS=ON -DGGML_BACKEND_DL=ON -DGGML_CPU_ALL_VARIANTS=ON > art/cmake.log
           cmake --build b -j 4 --target sd-cli ggml-cpu-alderlake ggml-cpu-haswell > art/build_base.log 2>&1 || { tail -60 art/build_base.log; exit 1; }
-          c++ -O2 -std=c++17 -Ifk/ggml/include h/mmbench_repack.cpp -o b/bin/mmbench -Lb/bin -lggml -lggml-base -Wl,-rpath,'$ORIGIN' -Wl,-rpath-link,b/bin
+          c++ -O2 -std=c++17 -DGGML_MAX_NAME=128 -Ifk/ggml/include h/mmbench_repack.cpp -o b/bin/mmbench -Lb/bin -lggml -lggml-base -Wl,-rpath,'$ORIGIN' -Wl,-rpath-link,b/bin
           mkdir -p avxv; mk() { cp -a b/bin avxv/$1; find avxv/$1 -name 'libggml-cpu-*.so' ! -name "libggml-cpu-$2.so" -delete; }
           mk A alderlake; mk H haswell
           git -C fk/ggml apply $PWD/h/0084-ggml-cpu-avxvnni-q4-k-repack-gemm.patch
