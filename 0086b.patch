@@ -1,5 +1,5 @@
 diff --git a/src/ggml-cpu/tiled/tiled.cpp b/src/ggml-cpu/tiled/tiled.cpp
-index e93bc03..06179ba 100644
+index e93bc03..15d1399 100644
 --- a/src/ggml-cpu/tiled/tiled.cpp
 +++ b/src/ggml-cpu/tiled/tiled.cpp
 @@ -14,8 +14,8 @@
@@ -13,7 +13,7 @@ index e93bc03..06179ba 100644
  #endif
  
  #define UNUSED GGML_UNUSED
-@@ -597,43 +597,52 @@ static bool ggml_tiled_matmul_forced(void) {
+@@ -597,36 +597,40 @@ static bool ggml_tiled_matmul_forced(void) {
  // hard constraints shared by the MUL_MAT and MUL_MAT_ID entries; the src0 type gate is the
  // entries' type switch
  
@@ -31,8 +31,8 @@ index e93bc03..06179ba 100644
 -    if (!__get_cpuid(0, &a, &b, &c, &d)) {
 +// Unsloth: on x86, Q4_K (and Q2_K on AVX512) weights can run in this kernel or in the CPU_REPACK one. This one is the
 +// default: at the sizes of a diffusion transformer the Q4_K repack kernel took 1.5-1.9x as long on Zen 3 / 4 / 5 and
-+// Xeon with GCC 11 and 1.2-1.3x with cl.exe (Zen 5 with cl.exe: 0.96x). The AVX-VNNI build without AVX512 (alderlake)
-+// and macOS keep repack. The rule is fixed, never timed: the kernels round differently, and a seed must keep its image.
++// Xeon with GCC 11 and 1.2-1.3x with cl.exe. Zen 5 with cl.exe (0.93-0.98x), the AVX-VNNI build without AVX512
++// (alderlake) and macOS keep repack. The rule is fixed, never timed: the kernels round differently, and a seed must keep its image.
 +// GGML_CPU_TILED_OVER_REPACK=1 / 0 forces tiled / repack (CPU_REPACK only; AMX keeps its types).
 +#if defined(_MSC_VER) && !defined(__clang__) && defined(_M_X64)
 +static bool ggml_cpu_tiled_is_zen5(void) {
@@ -65,6 +65,8 @@ index e93bc03..06179ba 100644
 -    });
 +#if defined(__APPLE__) || (defined(__AVXVNNI__) && !defined(__AVX512F__))
 +        return env != NULL && atoi(env) != 0;
++#elif defined(_MSC_VER) && !defined(__clang__) && defined(_M_X64)
++        return env == NULL ? !ggml_cpu_tiled_is_zen5() : atoi(env) != 0;
 +#else
 +        return env == NULL || atoi(env) != 0;
 +#endif
@@ -72,21 +74,6 @@ index e93bc03..06179ba 100644
      if (!over_repack || !ggml_tiled_matmul_enabled()) {
          return false;
      }
-     switch (type) {
-+        case GGML_TYPE_Q4_K:
-+#if defined(_MSC_VER) && !defined(__clang__) && defined(_M_X64)
-+        {
-+            // built with cl.exe, Q4_K is slower here than in CPU_REPACK on Zen 5
-+            static const bool keep_repack = getenv("GGML_CPU_TILED_OVER_REPACK") == NULL && ggml_cpu_tiled_is_zen5();
-+            return !keep_repack;
-+        }
-+#endif
-         case GGML_TYPE_Q6_K:
-         case GGML_TYPE_Q5_K:
--        case GGML_TYPE_Q4_K:
-         case GGML_TYPE_Q2_K:
-         case GGML_TYPE_IQ4_XS:
-             return true;
 diff --git a/src/ggml-cpu/tiled/tiled.h b/src/ggml-cpu/tiled/tiled.h
 index 65cd970..419eec2 100644
 --- a/src/ggml-cpu/tiled/tiled.h
