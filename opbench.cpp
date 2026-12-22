@@ -25,9 +25,12 @@ int main(int argc, char ** argv) {
     auto mm = [&](ggml_type t, int64_t k, int64_t n, int64_t m) { L.push_back({ std::string("mm_") + ggml_type_name(t) + "_" + std::to_string(k) + "_" + std::to_string(n) + "_" + std::to_string(m), [=](ggml_context * c) {
         return ggml_mul_mat(c, ggml_new_tensor_2d(c, t, k, n), ggml_new_tensor_2d(c, GGML_TYPE_F32, k, m)); } }); };
     ggml_type f16 = GGML_TYPE_F16;
+    for (int64_t w : { 64, 512 }) L.push_back({ "im2col_" + std::to_string(w), [=](ggml_context * c) { int64_t ci = w == 64 ? 320 : 128;
+        return ggml_im2col(c, ggml_new_tensor_4d(c, GGML_TYPE_F16, 3, 3, ci, ci), ggml_new_tensor_4d(c, GGML_TYPE_F32, w, w, ci, 1), 1, 1, 1, 1, 1, 1, true, GGML_TYPE_F16); } });
+    mm(GGML_TYPE_F32, 1280, 1280, 1024); mm(GGML_TYPE_F32, 2880, 320, 4096);
     conv(64, 320, 320, 3, f16); conv(32, 640, 640, 3, f16); conv(16, 1280, 1280, 3, f16); conv(64, 960, 320, 3, f16); conv(64, 320, 320, 1, f16);
     conv(64, 512, 512, 3, f16); conv(256, 256, 256, 3, f16); conv(512, 128, 128, 3, f16); conv(512, 128, 3, 3, f16); conv(33, 13, 20, 3, f16); conv(64, 320, 320, 3, GGML_TYPE_F32);
-    mm(f16, 320, 320, 4096); mm(f16, 1280, 1280, 1024); mm(f16, 768, 320, 77); mm(f16, 2560, 640, 1024); mm(f16, 4096, 1024, 1797); mm(f16, 100, 64, 37); mm(GGML_TYPE_BF16, 2560, 2560, 512); mm(GGML_TYPE_BF16, 3072, 3072, 1100); mm(GGML_TYPE_Q8_0, 1280, 1280, 1024); mm(GGML_TYPE_Q3_K, 1280, 1280, 1024);
+    mm(f16, 320, 320, 4096); mm(f16, 2880, 320, 4096); mm(f16, 1280, 1280, 1024); mm(f16, 768, 320, 77); mm(f16, 2560, 640, 1024); mm(f16, 4096, 1024, 1797); mm(f16, 100, 64, 37); mm(GGML_TYPE_BF16, 2560, 2560, 512); mm(GGML_TYPE_BF16, 3072, 3072, 1100); mm(GGML_TYPE_Q8_0, 1280, 1280, 1024); mm(GGML_TYPE_Q3_K, 1280, 1280, 1024);
     auto un = [&](const char * n, std::vector<int64_t> d, std::function<ggml_tensor *(ggml_context *, ggml_tensor *)> f) { L.push_back({ n, [=](ggml_context * c) { return f(c, ggml_new_tensor_4d(c, GGML_TYPE_F32, d[0], d[1], d[2], 1)); } }); };
     un("group_norm_512", { 512, 512, 128 }, [](ggml_context * c, ggml_tensor * x) { return ggml_group_norm(c, x, 32, 1e-6f); });
     un("silu_512", { 512, 512, 128 }, [](ggml_context * c, ggml_tensor * x) { return ggml_silu(c, x); });
@@ -51,7 +54,7 @@ int main(int argc, char ** argv) {
             ggml_backend_tensor_set(t, q.data(), 0, q.size());
         }
         double best = 1e9; for (int r = 0; r < reps; r++) { double t0 = now(); ggml_backend_graph_compute(be, g); best = std::min(best, now() - t0); }
-        std::vector<uint32_t> o(ggml_nelements(y)); ggml_backend_tensor_get(y, o.data(), 0, ggml_nbytes(y)); uint64_t h = 1469598103934665603ull; for (uint32_t u : o) h = (h ^ u) * 1099511628211ull;
+        std::vector<uint32_t> o((ggml_nbytes(y) + 3) / 4); ggml_backend_tensor_get(y, o.data(), 0, ggml_nbytes(y)); uint64_t h = 1469598103934665603ull; for (uint32_t u : o) h = (h ^ u) * 1099511628211ull;
         printf("OP %s %.3f %016llx\n", name.c_str(), best * 1e3, (unsigned long long) h); fflush(stdout);
         ggml_backend_buffer_free(b); ggml_free(ctx);
     }

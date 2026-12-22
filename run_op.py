@@ -1,4 +1,4 @@
-"""opbench per library and F16 kernel. usage: run_op.py BIN OUT.json. Arms: h/z = AVX2 / AVX-512 library; 0 = tinyBLAS or vec_dot (today), 1 = packed, v = vec_dot (AVX-512 library only)."""
+"""opbench per library and F16 kernel. usage: run_op.py BIN OUT.json. Arms: h/z = AVX2 / AVX-512 library; 0 = tinyBLAS or vec_dot (today), 1 = packed, y = packed with 256-bit vectors in the AVX-512 library, v = vec_dot (AVX-512 library only)."""
 import json, os, re, shutil, subprocess, sys
 from pathlib import Path
 B, out = Path(sys.argv[1]).resolve(), Path(sys.argv[2]).resolve(); out.parent.mkdir(exist_ok=True); NT = os.name == "nt"; X = ".exe" if NT else ""; LIB = "ggml-cpu-{}.dll" if NT else "libggml-cpu-{}.so"
@@ -9,7 +9,7 @@ for n, l in (("h", "haswell"), ("z", "zen4"), ("i", "icelake")):
     if (B / LIB.format(l)).exists():
         D[n] = B.parent / n; shutil.copytree(B, D[n], symlinks=True, dirs_exist_ok=True); [f.unlink() for f in D[n].glob(LIB.format("*")) if f.name != LIB.format(l)]
 def run(d, e): return subprocess.run([str(d / ("opbench" + X)), str(os.cpu_count()), "7"], env=dict(os.environ, LD_LIBRARY_PATH=str(d), GGML_TEST_ZEN4_AVX512="1", **e), capture_output=True, text=True, errors="replace", cwd=d)
-ARMS = {f"{n}{k}": (d, e) for n, d in D.items() for k, e in (("0", {"GGML_CPU_F16_PACKED": "0"}), ("1", {}), ("v", {"GGML_CPU_F16_PACKED": "0", "GGML_CPU_SGEMM_TYPES": "q8_0"}))}
+ARMS = {f"{n}{k}": (d, e) for n, d in D.items() for k, e in (("0", {"GGML_CPU_F16_PACKED": "0"}), ("1", {}), ("y", {"GGML_TEST_PACKED_YMM": "1"}), ("v", {"GGML_CPU_F16_PACKED": "0", "GGML_CPU_SGEMM_TYPES": "q8_0"})) if n + k != "hy"}
 rec = {"cpu": cpu, "ops": {}}
 for r in range(3):
     for k in (list(ARMS) if r % 2 == 0 else list(ARMS)[::-1]):
