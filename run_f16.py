@@ -23,12 +23,13 @@ def mk(n, keep):
         for f in d.glob(LIB.format("*")):
             if f.name not in [LIB.format(k) for k in keep]: f.unlink()
     return d
+PR = {42: "a red fox sitting in fresh snow at dawn, detailed fur, soft golden light, 35mm photo", 43: "a cozy reading nook with a green armchair, a tall bookshelf and a window with rain, warm lamp light", 44: "a busy night market street in the rain, neon signs, reflections on wet pavement, people with umbrellas"}
 OFF = {"GGML_CPU_F16_PACKED": "0"}; T = {"GGML_TEST_ZEN4_AVX512": "1"}
 ARMS = {"H0": (mk("aH", ["haswell"]), OFF), "H1": (mk("aH", ["haswell"]), {}), "Z0": (mk("aZ", [AV]), {**T, **OFF}), "Z1": (mk("aZ", [AV]), T)} if zen else {"N0": (B, OFF), "N1": (B, {})}
 if UP: ARMS["U"] = (UP, {})
-def go(c, arm, tag):
-    d, e = ARMS[arm]; o = out.parent / f"{c}_{arm}.png"; o.unlink(missing_ok=True); a = args(c)
-    t = time.time(); r = subprocess.run([str(d / ("sd-cli" + X)), *a, "--sampling-method", "euler", "-W", "512", "-H", "512", "-s", "42", "--threads", str(os.cpu_count()), "-p", "a red fox sitting in fresh snow at dawn, detailed fur", "-o", str(o), "-v"],
+def go(c, arm, tag, seed=42, more=()):
+    d, e = ARMS[arm]; o = out.parent / (f"{c}_{arm}.png" if not more else f"q_{c}_{tag}_{seed}.png"); o.unlink(missing_ok=True); a = [*args(c), *more]
+    t = time.time(); r = subprocess.run([str(d / ("sd-cli" + X)), *a, "--sampling-method", "euler", "-W", "512", "-H", "512", "-s", str(seed), "--rng", "cpu", "--threads", str(os.cpu_count()), "-p", PR[seed], "-o", str(o), "-v"],
                                         env=dict({k: v for k, v in os.environ.items() if "TOKEN" not in k}, LD_LIBRARY_PATH=str(d), **e), capture_output=True, text=True, errors="replace", cwd=d); w = time.time() - t; y = r.stdout + r.stderr
     def q(*ps):
         for p in ps:
@@ -44,4 +45,10 @@ for c in CELLS:
     order = ["H0", "H1", "Z0", "Z1", "Z1", "Z0", "H1", "H0"] if zen else ["N0", "N1", "N1", "N0", "N0", "N1"]
     go(c, order[0], "warm")
     for i, a in enumerate(order): go(c, a, f"t{i}")
+if "AMD" in cpu and not NT:   # AVX2 on AMD: the F16 rounding order changes. Same seed, against F32 weights
+    a0, a1 = ("H0", "H1") if zen else ("N0", "N1")
+    for s in PR:
+        q = ["--steps", "8", "--cfg-scale", "7"]
+        go("sd15-f16", a0, "old", s, q); go("sd15-f16", a1, "new", s, q); go("sd15-f16", a0, "f32", s, [*q, "--type", "f32", "--tensor-type-rules", ".*=f32"])
+        q = ["--steps", "8"]; go("klein-Q4_K_M", a0, "old", s, q); go("klein-Q4_K_M", a1, "new", s, q); go("klein-Q4_K_M", a0, "f32", s, [*q, "--tensor-type-rules", "^(first_stage_model|vae).*=f32"])
 print("DONE", cpu)
