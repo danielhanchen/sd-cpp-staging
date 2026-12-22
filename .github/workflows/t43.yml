@@ -1,0 +1,16 @@
+name: t43
+on:
+  push:
+    branches: ['cpubench-t43']
+permissions:
+  contents: read
+  actions: read
+jobs:
+  ab:
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    strategy: {fail-fast: false, matrix: {os: [ubuntu-22.04, ubuntu-24.04], rep: [1, 2, 3, 4]}}
+    steps:
+      - uses: actions/checkout@v4
+      - run: gh run download 51063512344 -R ${{ github.repository }} -n routebin-conv-Linux; tar -xzf bin.tgz; python3 -u run_43.py
+        env: {GH_TOKEN: '${{ github.token }}'}
