@@ -3,7 +3,7 @@ on:
   push:
     branches: ['cpubench-avxv']
 permissions:
-  contents: write
+  contents: read
 jobs:
   build:
     runs-on: ubuntu-22.04
@@ -26,6 +26,6 @@ jobs:
           mk B alderlake; grep -i warning art/build_head.log | head; sha256sum avxv/*/libggml-cpu-*.so
           objdump -d avxv/B/libggml-cpu-alderlake.so | grep -c vpdpbusd; objdump -d avxv/A/libggml-cpu-alderlake.so | grep -c vpdpbusd
           cp h/run_ab.py avxv/; tar -czf avxv.tgz avxv; ls -l avxv.tgz; sha256sum avxv.tgz
-      - name: publish
-        env: {GH_TOKEN: '${{ github.token }}'}
-        run: gh release create avxv-dec21 avxv.tgz -R ${{ github.repository }} --prerelease -t "avxv test build" -n "test binaries" --target ${{ github.sha }}
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with: {name: avxv, path: "avxv.tgz\nart", retention-days: 7}
