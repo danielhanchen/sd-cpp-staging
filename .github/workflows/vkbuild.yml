@@ -30,7 +30,7 @@ jobs:
       - name: other devices keep their results (software Vulkan)
         run: |
           set +e; export GGML_VK_VISIBLE_DEVICES=0 VK_ICD_FILENAMES=$(ls /usr/share/vulkan/icd.d/lvp_icd*.json | head -1)
-          for k in A B; do LD_LIBRARY_PATH=$PWD/$k timeout 2400 $k/test-backend-ops test -o FLASH_ATTN_EXT -b Vulkan0 > art/test_$k.log 2>&1; echo "$k rc=$?"; tail -4 art/test_$k.log; grep -c ": .*OK" art/test_$k.log || true; done; diff <(grep -aoE "FLASH_ATTN_EXT.*" art/test_A.log | sort) <(grep -aoE "FLASH_ATTN_EXT.*" art/test_B.log | sort) && echo SAME_RESULTS
+          for k in A B; do LD_LIBRARY_PATH=$PWD/$k timeout 60 $k/test-backend-ops test -o FLASH_ATTN_EXT -b Vulkan0 > art/test_$k.log 2>&1; echo "$k rc=$?"; tail -4 art/test_$k.log; grep -c ": .*OK" art/test_$k.log || true; done; diff <(grep -aoE "FLASH_ATTN_EXT.*" art/test_A.log | sort) <(grep -aoE "FLASH_ATTN_EXT.*" art/test_B.log | sort) && echo SAME_RESULTS
       - uses: actions/upload-artifact@v4
         if: always()
         with: {name: vkbuild, path: art, retention-days: 7}
