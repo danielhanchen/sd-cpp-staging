@@ -1,0 +1,49 @@
+name: f16u
+on:
+  push:
+    branches: ['cpubench-f16u']
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 120
+    strategy: {fail-fast: false, matrix: {os: [ubuntu-22.04, windows-2022]}}
+    defaults: {run: {shell: bash}}
+    env: {MSYS2_ARG_CONV_EXCL: '*'}
+    steps:
+      - run: git config --global core.autocrlf false; git config --global core.longpaths true
+      - uses: actions/checkout@v4
+        with: {path: h}
+      - uses: ilammy/msvc-dev-cmd@0b201ec74fa43914dc39ae48a89fd1d8cb592756
+        if: runner.os == 'Windows'
+      - name: build
+        run: |
+          set -eo pipefail; H=$PWD/h; X=(); P=python3
+          if [ "$RUNNER_OS" = Linux ]; then command -v ninja || pip install ninja; gcc -dumpfullversion; else H=$(cygpath -m "$H"); P=python; X=(-DCMAKE_C_COMPILER=cl.exe -DCMAKE_CXX_COMPILER=cl.exe '-DCMAKE_CXX_FLAGS=/bigobj /EHsc'); fi
+          git clone -q https://github.com/unslothai/stable-diffusion.cpp fk; cd fk; git checkout -q f12190c8; git submodule update --init --recursive ggml; git submodule update --init --depth 1 thirdparty/cutlass; cp $H/0088.patch scripts/unsloth/ggml-patches/
+          for p in scripts/unsloth/ggml-patches/*.patch; do git -C ggml apply ../$p; done; cd ..
+          for t in "llamafile test-f16-packed" "tiled test-tiled-default"; do set -- $t; if [ "$RUNNER_OS" = Linux ]; then g++ -std=c++17 -Wall -Ifk/ggml/src/ggml-cpu/$1 h/$2.cpp -o t.exe; else cl.exe /nologo /std:c++17 /EHsc /Ifk/ggml/src/ggml-cpu/$1 h/$2.cpp /Fet.exe; fi; ./t.exe; done
+          printf 'add_executable(opbench %s/opbench.cpp)\ntarget_link_libraries(opbench PRIVATE ggml)\ntarget_compile_features(opbench PRIVATE cxx_std_17)\nset_target_properties(opbench PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin")\n' $H >> fk/ggml/CMakeLists.txt
+          cmake -S fk -B b -G Ninja -DCMAKE_BUILD_TYPE=Release -DSD_BUILD_EXAMPLES=ON -DSD_SERVER_BUILD_FRONTEND=OFF -DSD_WEBP=OFF -DSD_WEBM=OFF "${X[@]}" -DGGML_NATIVE=OFF -DSD_BUILD_SHARED_LIBS=ON -DSD_BUILD_SHARED_GGML_LIB=ON -DBUILD_SHARED_LIBS=ON -DGGML_BACKEND_DL=ON -DGGML_CPU_ALL_VARIANTS=ON > cmake.log 2>&1 || { tail -30 cmake.log; exit 1; }
+          cmake --build b -j 4 > build.log 2>&1 || { tail -60 build.log; exit 1; }; echo "Z BUILD OK $RUNNER_OS"; ls b/bin
+          $P h/gate.py fk/ggml/src/ggml-cpu/arch/x86/cpu-feats.cpp; cmake --build b -j 4 > build2.log 2>&1 || { tail -60 build2.log; exit 1; }
+          mkdir pk; cp -a b/bin pk/bin; cp h/run_*.py pk/; tar -czf pk.tgz pk
+      - uses: actions/upload-artifact@v4
+        with: {name: 'routebin-f16u-${{ runner.os }}', path: pk.tgz, retention-days: 7}
+  ab:
+    needs: build
+    if: always()
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 350
+    strategy: {fail-fast: false, matrix: {os: [ubuntu-22.04, windows-2022], rep: [1, 2, 3, 4, 5]}}
+    defaults: {run: {shell: bash}}
+    steps:
+      - uses: actions/download-artifact@v4
+        with: {name: 'routebin-f16u-${{ runner.os }}'}
+      - run: tar -xzf pk.tgz; P=python3; command -v python3 >/dev/null || P=python; $P -u pk/run_op.py pk/bin out/ops.json
+        continue-on-error: true
+      - run: P=python3; command -v python3 >/dev/null || P=python; F16_THREADS=all,core F16_SEEDS=0 $P -u pk/run_f16.py pk/bin out/out.json
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with: {name: 'f16u-${{ matrix.os }}-${{ matrix.rep }}', path: out, if-no-files-found: ignore, retention-days: 7}
