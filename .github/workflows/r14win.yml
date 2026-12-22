@@ -1,0 +1,23 @@
+name: r14win
+on:
+  push:
+    branches: ['cpubench-r14win']
+permissions:
+  contents: read
+jobs:
+  ab:
+    runs-on: windows-2022
+    timeout-minutes: 350
+    strategy: {fail-fast: false, matrix: {rep: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]}}
+    defaults: {run: {shell: bash}}
+    steps:
+      - uses: actions/checkout@v4
+        with: {path: h}
+      - name: run
+        run: |
+          C=$(powershell -c "(Get-CimInstance Win32_Processor).Name"); echo "$C"; case "$C" in *9V74*) ;; *) echo "not Zen 4"; exit 0;; esac
+          curl -fsSL -o k.tgz https://github.com/danielhanchen/sd-cpp-staging/releases/download/win5-test/f16u_win.tgz; echo 'ecfeedf0ebccbb6bfe125d7b68862a4dbc9417a1d792a8f4fd8e461e4e892feb *k.tgz' | sha256sum -c; tar -xzf k.tgz; df -h .
+          F16_CELLS=sd15-f16,sd15-q8_0,sd15-q3_K,klein-Q4_K_M,zimage-Q4_K_M,qwen21-Q4_K_M F16_THREADS=core,all python -u h/run_r14.py pk/bin out/out.json
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with: {name: 'r14win-${{ matrix.rep }}', path: out, if-no-files-found: ignore, retention-days: 14}
