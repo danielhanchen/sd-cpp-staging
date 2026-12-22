@@ -1,0 +1,26 @@
+name: avxvrun
+on:
+  push:
+    branches: ['cpubench-avxvrun']
+permissions:
+  contents: read
+  actions: read
+jobs:
+  ab:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 150
+    strategy:
+      fail-fast: false
+      matrix: {rep: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]}
+    steps:
+      - name: ab
+        env: {GH_TOKEN: '${{ github.token }}'}
+        run: |
+          grep -m1 'model name' /proc/cpuinfo
+          grep -q avx_vnni /proc/cpuinfo || { echo NO_AVX_VNNI; exit 0; }
+          gh run download 51000695814 -R ${{ github.repository }} -n avxv
+          echo "7863d2e87ea422a6a9d8377b731265f17ac2057a1a410227516016a8b6755b73  avxv.tgz" | sha256sum -c; tar -xzf avxv.tgz; mkdir -p out
+          python3 -u avxv/run_ab.py avxv out/out.json 2>&1 | tail -20; echo ENGAGED
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with: {name: 'ab-${{ matrix.rep }}', path: 'out/out.json', if-no-files-found: ignore, retention-days: 7}
