@@ -1,0 +1,44 @@
+name: f16r
+on:
+  push:
+    branches: ['cpubench-f16r']
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 120
+    strategy: {fail-fast: false, matrix: {os: [ubuntu-22.04, windows-2022]}}
+    defaults: {run: {shell: bash}}
+    env: {MSYS2_ARG_CONV_EXCL: '*'}
+    steps:
+      - run: git config --global core.autocrlf false; git config --global core.longpaths true
+      - uses: actions/checkout@v4
+        with: {path: h}
+      - uses: ilammy/msvc-dev-cmd@0b201ec74fa43914dc39ae48a89fd1d8cb592756
+        if: runner.os == 'Windows'
+      - name: build
+        run: |
+          set -eo pipefail; H=$PWD/h; X=""; V="ggml-cpu-zen4 ggml-cpu-sapphirerapids"; P=python3
+          if [ "$RUNNER_OS" = Linux ]; then sudo apt-get update -qq; sudo apt-get install -y -qq ninja-build; else H=$(cygpath -m "$H"); P=python; V="ggml-cpu-cascadelake"; X="-DCMAKE_C_COMPILER=cl.exe -DCMAKE_CXX_COMPILER=cl.exe"; F='-DCMAKE_CXX_FLAGS=/bigobj /EHsc'; fi
+          git clone -q https://github.com/unslothai/stable-diffusion.cpp fk; cd fk; git checkout -q fad14c4543228081f73c25eabb68016156d614bf; git submodule update --init --recursive ggml; git submodule update --init --depth 1 thirdparty/cutlass; cp $H/0086.patch scripts/unsloth/ggml-patches/0086.patch
+          for p in scripts/unsloth/ggml-patches/*.patch; do git -C ggml apply ../$p; done; git -C ggml apply $H/f16pack.patch; cd ..; $P h/gate.py fk/ggml/src/ggml-cpu/arch/x86/cpu-feats.cpp
+          cmake -S fk -B b -G Ninja -DCMAKE_BUILD_TYPE=Release -DSD_BUILD_EXAMPLES=ON -DSD_SERVER_BUILD_FRONTEND=OFF -DSD_WEBP=OFF -DSD_WEBM=OFF $X ${F:+"$F"} -DGGML_NATIVE=OFF -DSD_BUILD_SHARED_LIBS=ON -DSD_BUILD_SHARED_GGML_LIB=ON -DBUILD_SHARED_LIBS=ON -DGGML_BACKEND_DL=ON -DGGML_CPU_ALL_VARIANTS=ON > cmake.log 2>&1 || { tail -30 cmake.log; exit 1; }
+          cmake --build b -j 4 --target sd-cli ggml-cpu-haswell ggml-cpu-icelake $V > build.log 2>&1 || { tail -60 build.log; exit 1; }
+          mkdir pk; cp -a b/bin pk/bin; cp h/run_f16.py pk/; ls pk/bin; tar -czf pk.tgz pk
+      - uses: actions/upload-artifact@v4
+        with: {name: 'routebin-f16r-${{ runner.os }}', path: pk.tgz, retention-days: 7}
+  ab:
+    needs: build
+    if: always()
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 300
+    strategy: {fail-fast: false, matrix: {os: [ubuntu-22.04, windows-2022], rep: [1, 2, 3, 4]}}
+    defaults: {run: {shell: bash}}
+    steps:
+      - uses: actions/download-artifact@v4
+        with: {name: 'routebin-f16r-${{ runner.os }}'}
+      - run: tar -xzf pk.tgz; P=python3; command -v python3 >/dev/null || P=python; $P -u pk/run_f16.py pk/bin out/out.json
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with: {name: 'f16r-${{ matrix.os }}-${{ matrix.rep }}', path: out, if-no-files-found: ignore, retention-days: 7}
