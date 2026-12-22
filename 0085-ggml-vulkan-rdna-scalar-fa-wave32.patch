@@ -1,16 +1,17 @@
 diff --git a/src/ggml-vulkan/ggml-vulkan.cpp b/src/ggml-vulkan/ggml-vulkan.cpp
-index 3e8719b..9e4cb2c 100644
+index 3e8719b..34bf981 100644
 --- a/src/ggml-vulkan/ggml-vulkan.cpp
 +++ b/src/ggml-vulkan/ggml-vulkan.cpp
-@@ -1270,7 +1270,25 @@ static vk_fa_tuning_params get_fa_tuning_params_scalar(const vk_device& device,
+@@ -1270,7 +1270,26 @@ static vk_fa_tuning_params get_fa_tuning_params_scalar(const vk_device& device,
  
      result.shmem_staging = (device->vendor_id == VK_VENDOR_ID_NVIDIA && hsk < 256 && hsv < 256) ? 1 : 0;
  
 -    if (!reduce_block_rows && !ggml_vk_flash_attn_scalar_shmem_support(device, result, hsk, hsv, f32acc, k_type, v_type)) {
-+    // AMD RDNA, head size 64 or 128, large batch: Wave32 with row_split 2 and Q in registers is about 2x faster than
-+    // Wave64 with the occupancy limiter below. GGML_VK_DISABLE_FA_RDNA_WAVE32 keeps the old settings.
++    // AMD RDNA2, head size 64 or 128, large batch: Wave32 with row_split 2 and Q in registers instead of Wave64 with
++    // the occupancy limiter below (2x faster on an RX 6800 XT, but 0.5x at head size 128 on RDNA3.5).
++    // GGML_VK_DISABLE_FA_RDNA_WAVE32 keeps the old settings.
 +    static const bool disable_rdna_wave32 = getenv("GGML_VK_DISABLE_FA_RDNA_WAVE32") != nullptr;
-+    if (!disable_rdna_wave32 && device->vendor_id == VK_VENDOR_ID_AMD && device->architecture != AMD_GCN &&
++    if (!disable_rdna_wave32 && device->architecture == AMD_RDNA2 &&
 +        device->subgroup_size_control && device->subgroup_min_size <= 32 &&
 +        n_rows >= 64 && (hsk == 64 || hsk == 128) && hsv == hsk &&
 +        ((k_type == GGML_TYPE_F16 && v_type == GGML_TYPE_F16) ||
@@ -29,7 +30,7 @@ index 3e8719b..9e4cb2c 100644
          result.block_rows /= 2;
      }
  
-@@ -1278,7 +1296,7 @@ static vk_fa_tuning_params get_fa_tuning_params_scalar(const vk_device& device,
+@@ -1278,7 +1297,7 @@ static vk_fa_tuning_params get_fa_tuning_params_scalar(const vk_device& device,
      // at once and end up thrashing the cache. Fix this by setting a large (unused) shmem buffer that reduces occupancy.
      // This targets an occupancy of 4 subgroups per SIMD.
      if (device->vendor_id == VK_VENDOR_ID_AMD && device->properties.limits.maxComputeSharedMemorySize == 65536) {
