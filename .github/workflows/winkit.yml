@@ -1,0 +1,46 @@
+name: winkit
+on:
+  push:
+    branches: ['cpubench-winkit']
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: windows-2022
+    timeout-minutes: 120
+    defaults: {run: {shell: bash}}
+    env: {MSYS2_ARG_CONV_EXCL: '*'}
+    steps:
+      - run: git config --global core.autocrlf false; git config --global core.longpaths true
+      - uses: actions/checkout@v4
+        with: {path: h}
+      - uses: ilammy/msvc-dev-cmd@0b201ec74fa43914dc39ae48a89fd1d8cb592756
+      - name: build
+        run: |
+          set -eo pipefail; H=$(cygpath -m "$PWD/h")
+          git clone -q https://github.com/unslothai/stable-diffusion.cpp fk; cd fk; git checkout -q f12190c8; git submodule update --init --recursive ggml; git submodule update --init --depth 1 thirdparty/cutlass; cp $H/0088.patch scripts/unsloth/ggml-patches/
+          for p in scripts/unsloth/ggml-patches/*.patch; do git -C ggml apply ../$p; done; cd ..
+          printf 'add_executable(mmbench %s/mmbench_repack.cpp)\ntarget_link_libraries(mmbench PRIVATE ggml)\ntarget_compile_features(mmbench PRIVATE cxx_std_17)\nset_target_properties(mmbench PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin")\n' $H >> fk/ggml/CMakeLists.txt
+          cmake -S fk -B b -G Ninja -DCMAKE_BUILD_TYPE=Release -DSD_BUILD_EXAMPLES=ON -DSD_SERVER_BUILD_FRONTEND=OFF -DSD_WEBP=OFF -DSD_WEBM=OFF -DCMAKE_C_COMPILER=cl.exe -DCMAKE_CXX_COMPILER=cl.exe '-DCMAKE_CXX_FLAGS=/bigobj /EHsc' -DGGML_NATIVE=OFF -DSD_BUILD_SHARED_LIBS=ON -DSD_BUILD_SHARED_GGML_LIB=ON -DBUILD_SHARED_LIBS=ON -DGGML_BACKEND_DL=ON -DGGML_CPU_ALL_VARIANTS=ON > cmake.log 2>&1 || { tail -30 cmake.log; exit 1; }
+          cmake --build b -j 4 --target sd-cli mmbench ggml-cpu-alderlake > build.log 2>&1 || { tail -60 build.log; exit 1; }; ls b/bin
+          mkdir winkit; cp -r b/bin winkit/A
+          git -C fk/ggml apply $H/0084.patch; cmake --build b --target ggml-cpu-alderlake > build2.log 2>&1 || { tail -60 build2.log; exit 1; }
+          cp -r b/bin winkit/B; rm -f winkit/*/*.lib winkit/*/*.exp winkit/*/*.pdb; ls winkit/A winkit/B; sha256sum winkit/*/ggml-cpu-*.dll
+          if cmp -s winkit/A/ggml-cpu-alderlake.dll winkit/B/ggml-cpu-alderlake.dll; then echo SAME LIB; exit 1; fi
+          cp h/bench_win.py winkit/; tar -czf winkit.tgz winkit; sha256sum winkit.tgz; echo "Z BUILD OK"
+      - uses: actions/upload-artifact@v4
+        with: {name: winkit, path: winkit.tgz, retention-days: 14}
+  ab:
+    needs: build
+    runs-on: windows-2022
+    timeout-minutes: 120
+    strategy: {fail-fast: false, matrix: {rep: [1, 2, 3, 4, 5, 6]}}
+    defaults: {run: {shell: bash}}
+    steps:
+      - uses: actions/download-artifact@v4
+        with: {name: winkit}
+      - run: tar -xzf winkit.tgz; python -u winkit/bench_win.py winkit out ops
+      - run: if ! grep -q '"void"' out/out.json; then ROUNDS=2 ARMS=packed_repack,packed_repack_vnni python -u winkit/bench_win.py winkit out2 renders; rm -rf out2/models; mv out2 out/renders; fi
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with: {name: 'winkit-${{ matrix.rep }}', path: out, if-no-files-found: ignore, retention-days: 14}
