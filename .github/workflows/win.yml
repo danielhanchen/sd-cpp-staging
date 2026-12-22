@@ -1,0 +1,36 @@
+name: win
+on:
+  push:
+    branches: ['cpubench-win']
+permissions:
+  contents: read
+jobs:
+  ab:
+    runs-on: windows-2022
+    timeout-minutes: 300
+    strategy: {fail-fast: false, matrix: {rep: [1, 2, 3]}}
+    defaults: {run: {shell: bash}}
+    steps:
+      - run: git config --global core.autocrlf false; git config --global core.longpaths true
+      - uses: actions/checkout@v4
+        with: {path: h}
+      - uses: ilammy/msvc-dev-cmd@0b201ec74fa43914dc39ae48a89fd1d8cb592756
+      - name: build
+        run: |
+          set -eo pipefail; mkdir -p art; H=$PWD/h
+          powershell -c "(Get-CimInstance Win32_Processor).Name"
+          git clone -q https://github.com/unslothai/stable-diffusion.cpp fk; cd fk; git checkout -q 1cffa3d4; git submodule update --init --recursive ggml; git submodule update --init --depth 1 thirdparty/cutlass
+          git apply $H/fprs.diff; for p in scripts/unsloth/ggml-patches/*.patch; do git -C ggml apply ../$p; done; cd ..
+          python $H/gate.py fk/ggml/src/ggml-cpu/tiled/tiled.cpp
+          cmake -S fk -B b -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_C_COMPILER=cl.exe -DCMAKE_CXX_COMPILER=cl.exe "-DCMAKE_CXX_FLAGS=//bigobj //EHsc" -DSD_BUILD_EXAMPLES=ON -DSD_SERVER_BUILD_FRONTEND=OFF -DSD_WEBP=OFF -DSD_WEBM=OFF -DGGML_NATIVE=OFF -DSD_BUILD_SHARED_LIBS=ON -DSD_BUILD_SHARED_GGML_LIB=ON -DBUILD_SHARED_LIBS=ON -DGGML_BACKEND_DL=ON -DGGML_CPU_ALL_VARIANTS=ON > art/cmake.log 2>&1 || { tail -30 art/cmake.log; exit 1; }
+          cmake --build b -j 4 --target sd-cli ggml-cpu-haswell ggml-cpu-alderlake > art/build.log 2>&1 || { tail -60 art/build.log; exit 1; }
+          mkdir -p arms; mk() { cp -r b/bin arms/$1; for f in arms/$1/ggml-cpu-*.dll; do case $f in *-$2.dll) ;; *) rm -f $f ;; esac; done; ls arms/$1; }
+          mk H haswell; mk A alderlake
+          git -C fk/ggml apply $H/0084-ggml-cpu-avxvnni-q4-k-repack-gemm.patch
+          cmake --build b --target ggml-cpu-alderlake > art/build2.log 2>&1 || { tail -60 art/build2.log; exit 1; }
+          mk B alderlake; sha256sum arms/*/ggml-cpu-*.dll; echo BUILD_OK
+      - name: run
+        run: python -u h/run_win.py arms art/out.json
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with: {name: 'win-${{ matrix.rep }}', path: art, retention-days: 7}
