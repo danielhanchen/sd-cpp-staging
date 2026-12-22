@@ -1,0 +1,41 @@
+name: conv
+on:
+  push:
+    branches: ['cpubench-conv']
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    strategy: {fail-fast: false, matrix: {os: [ubuntu-22.04, windows-2022]}}
+    defaults: {run: {shell: bash}}
+    env: {MSYS2_ARG_CONV_EXCL: '*'}
+    steps:
+      - run: git config --global core.autocrlf false; git config --global core.longpaths true
+      - uses: actions/checkout@v4
+        with: {path: h}
+      - uses: ilammy/msvc-dev-cmd@0b201ec74fa43914dc39ae48a89fd1d8cb592756
+        if: runner.os == 'Windows'
+      - name: build
+        run: |
+          set -eo pipefail; H=$PWD/h
+          if [ "$RUNNER_OS" = Linux ]; then sudo apt-get update -qq; sudo apt-get install -y -qq ninja-build; bash h/build.sh "$H" "" ggml-cpu-zen4 python3
+          else H=$(cygpath -m "$H"); bash h/build.sh "$H" "-DCMAKE_C_COMPILER=cl.exe -DCMAKE_CXX_COMPILER=cl.exe" ggml-cpu-icelake python; fi
+          cp h/run_op.py bin/; tar -czf bin.tgz bin
+      - uses: actions/upload-artifact@v4
+        with: {name: 'routebin-conv-${{ runner.os }}', path: bin.tgz, retention-days: 7}
+  ab:
+    needs: build
+    if: always()
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 40
+    strategy: {fail-fast: false, matrix: {os: [ubuntu-22.04, windows-2022], rep: [1, 2, 3, 4]}}
+    defaults: {run: {shell: bash}}
+    steps:
+      - uses: actions/download-artifact@v4
+        with: {name: 'routebin-conv-${{ runner.os }}'}
+      - run: tar -xzf bin.tgz; P=python3; command -v python3 >/dev/null || P=python; $P -u bin/run_op.py bin out/out.json
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with: {name: 'conv-${{ matrix.os }}-${{ matrix.rep }}', path: out/out.json, if-no-files-found: ignore, retention-days: 7}
