@@ -23,8 +23,8 @@ jobs:
           mk A alderlake; mk H haswell
           git -C fk/ggml apply $PWD/h/0084-ggml-cpu-avxvnni-q4-k-repack-gemm.patch
           cmake --build b --target ggml-cpu-alderlake > art/build_head.log 2>&1 || { tail -60 art/build_head.log; exit 1; }
-          mk B alderlake; grep -i warning art/build_head.log | head; sha256sum avxv/*/libggml-cpu-*.so
-          objdump -d avxv/B/libggml-cpu-alderlake.so | grep -c vpdpbusd; objdump -d avxv/A/libggml-cpu-alderlake.so | grep -c vpdpbusd
+          mk B alderlake; grep -i warning art/build_head.log | head || true; sha256sum avxv/*/libggml-cpu-*.so
+          objdump -d avxv/B/libggml-cpu-alderlake.so | grep -c vpdpbusd || true; objdump -d avxv/A/libggml-cpu-alderlake.so | grep -c vpdpbusd || true
           cp h/run_ab.py avxv/; tar -czf avxv.tgz avxv; ls -l avxv.tgz; sha256sum avxv.tgz
       - uses: actions/upload-artifact@v4
         if: always()
