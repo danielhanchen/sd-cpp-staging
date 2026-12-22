@@ -1,0 +1,26 @@
+name: kit
+on:
+  push:
+    branches: ['cpubench-kit']
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+        with: {path: h}
+      - run: |
+          set -eo pipefail; sudo apt-get update -qq; sudo apt-get install -y -qq ninja-build; gcc --version | head -1; ldd --version | head -1; H=$PWD/h
+          git clone -q https://github.com/unslothai/stable-diffusion.cpp fk; cd fk; git checkout -q 7fde6d68; git submodule update -q --init --recursive ggml; git submodule update -q --init --depth 1 thirdparty/cutlass; cp $H/0088.patch scripts/unsloth/ggml-patches/
+          for p in scripts/unsloth/ggml-patches/*.patch; do git -C ggml apply ../$p; done; cd ..; sha256sum $H/0088.patch
+          g++ -std=c++17 -Wall -Ifk/ggml/src/ggml-cpu/llamafile $H/test-f16-packed.cpp -o t && ./t
+          cmake -S fk -B b -G Ninja -DCMAKE_BUILD_TYPE=Release -DSD_BUILD_EXAMPLES=ON -DSD_SERVER_BUILD_FRONTEND=OFF -DSD_WEBP=OFF -DSD_WEBM=OFF -DGGML_NATIVE=OFF -DSD_BUILD_SHARED_LIBS=ON -DSD_BUILD_SHARED_GGML_LIB=ON -DBUILD_SHARED_LIBS=ON -DGGML_BACKEND_DL=ON -DGGML_CPU_ALL_VARIANTS=ON -DCMAKE_BUILD_RPATH_USE_ORIGIN=ON > cmake.log 2>&1 || { tail -30 cmake.log; exit 1; }
+          cmake --build b -j 4 > build.log 2>&1 || { grep -E 'error|FAILED' build.log | head -40; exit 1; }; echo "Z BUILD OK"; ls b/bin | grep ggml-cpu
+          mkdir -p kit/bin kit/vnni kit/zen4gate; cp -a b/bin/sd-cli b/bin/*.so* kit/bin/
+          git -C fk/ggml apply $H/0084.patch; cmake --build b -j 4 --target ggml-cpu-alderlake > b2.log 2>&1 || { tail -20 b2.log; exit 1; }; cp b/bin/libggml-cpu-alderlake.so kit/vnni/; git -C fk/ggml apply -R $H/0084.patch
+          python3 h/gate.py fk/ggml/src/ggml-cpu/arch/x86/cpu-feats.cpp; cmake --build b -j 4 --target ggml-cpu-zen4 > b3.log 2>&1 || { tail -20 b3.log; exit 1; }; cp b/bin/libggml-cpu-zen4.so kit/zen4gate/
+          if cmp -s kit/vnni/libggml-cpu-alderlake.so kit/bin/libggml-cpu-alderlake.so; then echo same; exit 1; fi; tar -czf cpukit.tgz -C kit .; ls -la cpukit.tgz
+      - uses: actions/upload-artifact@v4
+        with: {name: cpukit, path: cpukit.tgz, retention-days: 7}
