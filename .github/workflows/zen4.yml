@@ -1,0 +1,33 @@
+name: zen4
+on:
+  push:
+    branches: ['cpubench-zen4']
+permissions:
+  contents: read
+jobs:
+  ab:
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 300
+    strategy: {fail-fast: false, matrix: {os: [ubuntu-22.04, ubuntu-24.04], rep: [1, 2, 3, 4, 5, 6]}}
+    steps:
+      - uses: actions/checkout@v4
+        with: {path: h}
+      - name: run
+        run: |
+          set -eo pipefail; grep -m1 'model name' /proc/cpuinfo
+          if ! grep -q AuthenticAMD /proc/cpuinfo || ! grep -q avx512_vnni /proc/cpuinfo || grep -q avx_vnni /proc/cpuinfo; then echo NOT_ZEN4; exit 0; fi
+          mkdir -p art arms; H=$PWD/h; sudo apt-get update -qq; sudo apt-get install -y -qq ninja-build
+          git clone -q https://github.com/unslothai/stable-diffusion.cpp fk; cd fk; git checkout -q 1cffa3d4; git submodule update --init --recursive ggml; git submodule update --init --depth 1 thirdparty/cutlass
+          git apply $H/fprs.diff; for p in scripts/unsloth/ggml-patches/*.patch; do git -C ggml apply ../$p; done; cd ..
+          python3 $H/gate.py fk/ggml/src/ggml-cpu/arch/x86/cpu-feats.cpp
+          C="-G Ninja -DCMAKE_BUILD_TYPE=Release -DSD_BUILD_EXAMPLES=ON -DSD_SERVER_BUILD_FRONTEND=OFF -DSD_WEBP=OFF -DSD_WEBM=OFF"
+          cmake -S fk -B b $C -DGGML_NATIVE=OFF -DSD_BUILD_SHARED_LIBS=ON -DSD_BUILD_SHARED_GGML_LIB=ON -DBUILD_SHARED_LIBS=ON -DGGML_BACKEND_DL=ON -DGGML_CPU_ALL_VARIANTS=ON > art/cmake.log 2>&1
+          cmake --build b -j 4 --target sd-cli ggml-cpu-haswell ggml-cpu-zen4 > art/build.log 2>&1 || { tail -40 art/build.log; exit 1; }
+          mk() { cp -a b/bin arms/$1; find arms/$1 -name 'libggml-cpu-*.so' ! -name "libggml-cpu-$2.so" -delete; }; mk H haswell; mk Z zen4
+          git clone -q https://github.com/leejet/stable-diffusion.cpp up; cd up; git checkout -q 96eeca11; git submodule update --init --recursive --depth 1 ggml thirdparty/cutlass; cd ..
+          cmake -S up -B bu $C -DGGML_NATIVE=ON -DCMAKE_CXX_FLAGS=-march=native -DCMAKE_C_FLAGS=-march=native > art/cmake_u.log 2>&1
+          cmake --build bu -j 4 --target sd-cli > art/build_u.log 2>&1 || { tail -40 art/build_u.log; exit 1; }
+          cp -a bu/bin arms/U; python3 -u h/run_z4.py arms art/out.json
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with: {name: 'zen4-${{ matrix.os }}-${{ matrix.rep }}', path: art, if-no-files-found: ignore, retention-days: 7}
