@@ -1,0 +1,41 @@
+name: cand
+on:
+  push:
+    branches: ['cpubench-cand']
+permissions:
+  contents: read
+  actions: read
+jobs:
+  build:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+        with: {path: h}
+      - name: build
+        env: {GH_TOKEN: '${{ github.token }}'}
+        run: |
+          set -eo pipefail; H=$PWD/h; sudo apt-get update -qq; sudo apt-get install -y -qq ninja-build
+          git clone -q https://github.com/unslothai/stable-diffusion.cpp fk; cd fk; git checkout -q 1cffa3d4; git submodule update --init --recursive ggml; git submodule update --init --depth 1 thirdparty/cutlass; git apply $H/fprs.diff
+          for p in scripts/unsloth/ggml-patches/*.patch; do git -C ggml apply ../$p; done; git -C ggml apply $H/0086-ggml-cpu-time-q4k-kernels.patch; git -C ggml apply $H/0084-ggml-cpu-avxvnni-q4-k-repack-gemm.patch; cd ..
+          cmake -S fk -B b -G Ninja -DCMAKE_BUILD_TYPE=Release -DSD_BUILD_EXAMPLES=ON -DSD_SERVER_BUILD_FRONTEND=OFF -DSD_WEBP=OFF -DSD_WEBM=OFF -DGGML_NATIVE=OFF -DSD_BUILD_SHARED_LIBS=ON -DSD_BUILD_SHARED_GGML_LIB=ON -DBUILD_SHARED_LIBS=ON -DGGML_BACKEND_DL=ON -DGGML_CPU_ALL_VARIANTS=ON > cmake.log 2>&1
+          cmake --build b -j 4 --target sd-cli $(cmake --build b --target help | grep -oE '^ggml-cpu-[a-z0-9]+' | sort -u) > build.log 2>&1 || { tail -60 build.log; exit 1; }
+          gh run download 51022372746 -R ${{ github.repository }} -n arms -D a; tar -xzf a/arms.tgz arms/UH; mkdir pk; cp -a b/bin pk/bin; mv arms/UH pk/up; cp h/run_cand.py pk/; ls pk/bin; tar -czf pk.tgz pk
+      - uses: actions/upload-artifact@v4
+        with: {name: 'routebin-cand', path: pk.tgz, retention-days: 7}
+  ab:
+    needs: build
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 300
+    strategy: {fail-fast: false, matrix: {os: [ubuntu-22.04, ubuntu-24.04], rep: [1, 2, 3, 4, 5, 6, 7, 8]}}
+    steps:
+      - id: cpu
+        run: grep -m1 'model name' /proc/cpuinfo; grep -q GenuineIntel /proc/cpuinfo && echo go=1 >> $GITHUB_OUTPUT || echo NOT_INTEL
+      - uses: actions/download-artifact@v4
+        if: steps.cpu.outputs.go
+        with: {name: 'routebin-cand'}
+      - if: steps.cpu.outputs.go
+        run: tar -xzf pk.tgz; python3 -u pk/run_cand.py pk/bin out/out.json pk/up
+      - uses: actions/upload-artifact@v4
+        if: always() && steps.cpu.outputs.go
+        with: {name: 'cand-${{ matrix.os }}-${{ matrix.rep }}', path: out/out.json, if-no-files-found: ignore, retention-days: 7}
