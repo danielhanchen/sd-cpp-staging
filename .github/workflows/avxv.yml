@@ -26,6 +26,10 @@ jobs:
           mk B alderlake; grep -i warning art/build_head.log | head || true; sha256sum avxv/*/libggml-cpu-*.so
           objdump -d avxv/B/libggml-cpu-alderlake.so | grep -c vpdpbusd || true; objdump -d avxv/A/libggml-cpu-alderlake.so | grep -c vpdpbusd || true
           cp h/run_ab.py avxv/; tar -czf avxv.tgz avxv; ls -l avxv.tgz; sha256sum avxv.tgz
+      - name: op bench engages the repack buffer
+        run: |
+          grep -m1 'model name' /proc/cpuinfo; cd avxv
+          for e in 0 1; do echo "== tiled $e"; GGML_CPU_TILED_OVER_REPACK=$e LD_LIBRARY_PATH=$PWD/H H/mmbench 4 5 q4_K 3072 3072 512; done; echo "== default"; LD_LIBRARY_PATH=$PWD/H H/mmbench 4 5 q4_K 3072 3072 512
       - uses: actions/upload-artifact@v4
         if: always()
         with: {name: avxv, path: "avxv.tgz\nart", retention-days: 7}

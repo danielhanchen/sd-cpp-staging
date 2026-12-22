@@ -58,12 +58,15 @@ int main(int argc, char** argv) {
     ggml_build_forward_expand(gf, y);
     // weight in the CPU repack buffer type, as sd.cpp places matmul weights
     ggml_backend_buffer_t rb = nullptr;
+    fprintf(stderr, "backend %s dev %s\n", ggml_backend_name(be), ggml_backend_dev_description(ggml_backend_get_device(be)));
     auto extra = (ggml_backend_dev_get_extra_bufts_t) ggml_backend_reg_get_proc_address(reg, "ggml_backend_dev_get_extra_bufts");
     for (ggml_backend_buffer_type_t * b = extra ? extra(ggml_backend_get_device(be)) : nullptr; b && *b && !rb; b++) {
+        fprintf(stderr, "extra buft %s\n", ggml_backend_buft_name(*b));
         if (strcmp(ggml_backend_buft_name(*b), "CPU_REPACK") != 0) continue;
         rb = ggml_backend_buft_alloc_buffer(*b, ggml_backend_buft_get_alloc_size(*b, w) + 256);
         ggml_tallocr ta = ggml_tallocr_new(rb);
         ggml_tallocr_alloc(&ta, w);
+        fprintf(stderr, "w type %s ne1 %lld extra %p\n", ggml_type_name(w->type), (long long) w->ne[1], w->extra);
         if (!w->extra) { ggml_backend_buffer_free(rb); rb = nullptr; w->buffer = nullptr; w->data = nullptr; break; }
     }
     printf("weight buffer %s\n", rb ? "CPU_REPACK" : "plain");
