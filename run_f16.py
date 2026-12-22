@@ -57,4 +57,12 @@ if "AMD" in cpu and not NT and os.environ.get("F16_SEEDS") == "1":   # AVX2 on A
     for s in PR:
         for c, q, f in (("zimage-Q4_K_M", ["--steps", "8"], ["--tensor-type-rules", V32 + ",^text_encoders.*=f32"]), ("sd15-f16", ["--steps", "8", "--cfg-scale", "7"], ["--type", "f32", "--tensor-type-rules", ".*=f32"]), ("klein-Q4_K_M", ["--steps", "8"], ["--tensor-type-rules", V32])):
             if c in CELLS and (c[0] != "z" or os.sysconf("SC_PHYS_PAGES") * 4096 > 24e9): go(c, a0, "old", s, q); go(c, a1, "new", s, q); go(c, a0, "f32", s, [*q, *f])
+import platform
+if NT: fm = tuple(int(x) for x in re.search(r"Family (\d+) Model (\d+)", platform.processor() + os.environ.get("PROCESSOR_IDENTIFIER", "")).groups())
+else: c0 = Path("/proc/cpuinfo").read_text(); fm = tuple(int(re.search(k + r"\s*: (\d+)", c0)[1]) for k in ("cpu family", "model"))
+print("Z FAMILY", fm, flush=True)
+DONE147 = {(6, 79), (6, 207)} | {(25, m) for m in range(256)} if not NT else {(25, m) for m in range(256)}   # #147: families that already have whole renders
+if fm not in DONE147 and not (NT and fm[0] == 26):   # tiled (K1) against repacked (K0) for Q4_K
+    ARMS["K0"], ARMS["K1"] = (B, {"GGML_CPU_TILED_OVER_REPACK": "0"}), (B, {"GGML_CPU_TILED_OVER_REPACK": "1"})
+    for i, a in enumerate(["K0", "K1", "K1", "K0"]): go("klein-Q4_K_M", a, f"route{i}")
 print("DONE", cpu)
