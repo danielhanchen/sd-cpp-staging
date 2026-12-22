@@ -1,0 +1,35 @@
+name: img
+on:
+  push:
+    branches: ['cpubench-img']
+permissions:
+  contents: read
+jobs:
+  img:
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 340
+    strategy: {fail-fast: false, matrix: {os: [windows-2022, ubuntu-22.04]}}
+    defaults: {run: {shell: bash}}
+    env: {MSYS2_ARG_CONV_EXCL: '*'}
+    steps:
+      - run: git config --global core.autocrlf false; git config --global core.longpaths true
+      - uses: actions/checkout@v4
+        with: {path: h}
+      - uses: actions/setup-python@v5
+        with: {python-version: '3.12'}
+      - uses: ilammy/msvc-dev-cmd@0b201ec74fa43914dc39ae48a89fd1d8cb592756
+        if: runner.os == 'Windows'
+      - name: build
+        run: |
+          set -eo pipefail; H=$PWD/h; X=""
+          if [ "$RUNNER_OS" = Linux ]; then sudo apt-get update -qq; sudo apt-get install -y -qq ninja-build; else X="-DCMAKE_C_COMPILER=cl.exe -DCMAKE_CXX_COMPILER=cl.exe"; F='-DCMAKE_CXX_FLAGS=/bigobj /EHsc'; fi
+          git clone -q https://github.com/unslothai/stable-diffusion.cpp fk; cd fk; git checkout -q 1cffa3d4; git submodule update --init --recursive ggml; git submodule update --init --depth 1 thirdparty/cutlass; git apply $H/fprs.diff
+          for p in scripts/unsloth/ggml-patches/*.patch; do git -C ggml apply ../$p; done; git -C ggml apply $H/0086-ggml-cpu-time-q4k-kernels.patch; cd ..
+          cmake -S fk -B b -G Ninja $X ${F:+"$F"} -DCMAKE_BUILD_TYPE=Release -DSD_BUILD_EXAMPLES=ON -DSD_SERVER_BUILD_FRONTEND=OFF -DSD_WEBP=OFF -DSD_WEBM=OFF -DGGML_NATIVE=OFF -DSD_BUILD_SHARED_LIBS=ON -DSD_BUILD_SHARED_GGML_LIB=ON -DBUILD_SHARED_LIBS=ON -DGGML_BACKEND_DL=ON -DGGML_CPU_ALL_VARIANTS=ON > cmake.log 2>&1 || { tail -30 cmake.log; exit 1; }
+          cmake --build b -j 4 --target sd-cli ggml-cpu-haswell > build.log 2>&1 || { tail -60 build.log; exit 1; }
+          pip install -q torch torchvision --index-url https://download.pytorch.org/whl/cpu; pip install -q lpips pillow numpy
+      - name: images
+        run: python -u h/run_img.py b/bin art flux-3-image-klein-BF16.gguf
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with: {name: 'img-${{ runner.os }}', path: art, retention-days: 7}
