@@ -16,7 +16,7 @@ jobs:
       - run: gh run download 51080712614 -R ${{ github.repository }} -n routebin-f16r-${{ runner.os }} && tar -xzf pk.tgz && cp run_*.py pk/
         env: {GH_TOKEN: '${{ github.token }}'}
       - run: |
-          if grep -q 'EPYC 7' /proc/cpuinfo; then rm -rf "${AGENT_TOOLSDIRECTORY:?}"/* || true; H3_THREADS=2 H3_ORDER=TVPPVT python3 -u pk/run_h3.py pk/bin out/h3.json m; rm -rf m; fi
+          if grep -q 'EPYC 7' /proc/cpuinfo; then rm -rf "${AGENT_TOOLSDIRECTORY:?}"/* || true; H3_THREADS=2 H3_ORDER=VPPV python3 -u pk/run_h3.py pk/bin out/h3.json m; rm -rf m; fi
         if: runner.os == 'Linux'
         timeout-minutes: 130
         continue-on-error: true
