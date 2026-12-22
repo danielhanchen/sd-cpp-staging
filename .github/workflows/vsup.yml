@@ -1,0 +1,24 @@
+name: vsup
+on:
+  push:
+    branches: ['cpubench-vsup']
+permissions:
+  contents: read
+jobs:
+  ab:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 350
+    strategy: {fail-fast: false, matrix: {rep: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]}}
+    defaults: {run: {shell: bash}}
+    steps:
+      - uses: actions/checkout@v4
+        with: {path: h}
+      - name: run
+        run: |
+          set -o pipefail; grep -m1 'model name' /proc/cpuinfo; if ! grep -q 9V74 /proc/cpuinfo; then echo "not Zen 4"; exit 0; fi
+          rm -rf "${AGENT_TOOLSDIRECTORY:?}"/* || true; python3 -m pip install -q ninja huggingface_hub numpy pillow; gcc -dumpfullversion; free -g; df -h .; mkdir j; cd j; export JOBDIR=$PWD LIMIT_MIN=140
+          O="zimage qwen21"; [ $((REP % 2)) = 0 ] && O="qwen21 zimage"; { python3 -u ../h/vs_up.py build && for m in $O; do python3 -u ../h/vs_up.py run $m 8; rm -rf ~/.cache/huggingface/hub/models--*; done; } 2>&1 | tee run.log; rm -f art/srv_*.log.gz
+        env: {REP: '${{ matrix.rep }}'}
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with: {name: 'vsup-${{ matrix.rep }}', path: "j/art\nj/run.log", if-no-files-found: ignore, retention-days: 14}
