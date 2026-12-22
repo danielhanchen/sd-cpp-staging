@@ -1,0 +1,52 @@
+name: route
+on:
+  push:
+    branches: ['cpubench-route']
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 90
+    strategy: {fail-fast: false, matrix: {os: [ubuntu-22.04, windows-2022]}}
+    defaults: {run: {shell: bash}}
+    env: {MSYS2_ARG_CONV_EXCL: '*'}
+    steps:
+      - run: git config --global core.autocrlf false
+      - uses: actions/checkout@v4
+        with: {path: h}
+      - uses: ilammy/msvc-dev-cmd@0b201ec74fa43914dc39ae48a89fd1d8cb592756
+        if: runner.os == 'Windows'
+      - name: build
+        run: |
+          set -eo pipefail; H=$PWD/h; [ "$RUNNER_OS" = Linux ] && { sudo apt-get update -qq; sudo apt-get install -y -qq ninja-build; }
+          git clone -q https://github.com/unslothai/stable-diffusion.cpp fk; cd fk; git checkout -q 1cffa3d4; git submodule update --init --recursive ggml; git apply $H/fprs.diff
+          for p in scripts/unsloth/ggml-patches/*.patch; do git -C ggml apply ../$p; done; git -C ggml apply $H/0086-ggml-cpu-time-q4k-kernels.patch; git -C ggml apply $H/0084-ggml-cpu-avxvnni-q4-k-repack-gemm.patch; cd ..
+          X=""; [ "$RUNNER_OS" = Windows ] && X="-DCMAKE_C_COMPILER=cl.exe -DCMAKE_CXX_COMPILER=cl.exe"
+          cat >> fk/ggml/CMakeLists.txt <<'C'
+          add_executable(mmbench ${ROUTE}/mmbench.cpp)
+          target_link_libraries(mmbench PRIVATE ggml)
+          add_executable(start ${ROUTE}/start.cpp)
+          target_link_libraries(start PRIVATE ggml)
+          C
+          sed -i 's/^          //' fk/ggml/CMakeLists.txt
+          [ "$RUNNER_OS" = Windows ] && H=$(cygpath -m "$H")
+          cmake -S fk/ggml -B b -G Ninja $X -DROUTE=$H -DCMAKE_BUILD_TYPE=Release -DGGML_NATIVE=OFF -DBUILD_SHARED_LIBS=ON -DGGML_BACKEND_DL=ON -DGGML_CPU_ALL_VARIANTS=ON -DGGML_BUILD_TESTS=OFF -DGGML_BUILD_EXAMPLES=OFF -DCMAKE_BUILD_RPATH_USE_ORIGIN=ON
+          cmake --build b -j 4 2>&1 | tail -60
+          mkdir bin; find b \( -name '*.so*' -o -name '*.dll' -o -name 'mmbench*' -o -name 'start*' \) \( -type f -o -type l \) ! -name '*.o' ! -name '*.obj' ! -name '*.cpp*' -exec cp -a {} bin/ \; ; cp h/run_route.py bin/; ls bin; tar -czf bin.tgz bin
+      - uses: actions/upload-artifact@v4
+        with: {name: 'routebin-${{ runner.os }}', path: bin.tgz, retention-days: 7}
+  ab:
+    needs: build
+    if: always()
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 40
+    strategy: {fail-fast: false, matrix: {os: [ubuntu-22.04, ubuntu-24.04, windows-2022], rep: [1, 2, 3, 4, 5, 6]}}
+    defaults: {run: {shell: bash}}
+    steps:
+      - uses: actions/download-artifact@v4
+        with: {name: 'routebin-${{ runner.os }}'}
+      - run: tar -xzf bin.tgz; P=python3; command -v python3 >/dev/null || P=python; $P -u bin/run_route.py bin out/out.json
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with: {name: 'route-${{ matrix.os }}-${{ matrix.rep }}', path: out/out.json, if-no-files-found: ignore, retention-days: 7}
