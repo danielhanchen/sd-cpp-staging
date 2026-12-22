@@ -1,14 +1,14 @@
 name: img
 on:
   push:
-    branches: ['cpubench-img']
+    branches: ['cpubench-img-win']
 permissions:
   contents: read
 jobs:
   img:
     runs-on: ${{ matrix.os }}
     timeout-minutes: 340
-    strategy: {fail-fast: false, matrix: {os: [windows-2022, ubuntu-22.04]}}
+    strategy: {fail-fast: false, matrix: {os: [windows-2022]}}
     defaults: {run: {shell: bash}}
     env: {MSYS2_ARG_CONV_EXCL: '*'}
     steps:
@@ -21,7 +21,7 @@ jobs:
         if: runner.os == 'Windows'
       - name: build
         run: |
-          set -eo pipefail; H=$PWD/h; X=""
+          set -eo pipefail; H=$PWD/h; if [ "$RUNNER_OS" = Windows ]; then H=$(cygpath -m "$H"); fi; X=""
           if [ "$RUNNER_OS" = Linux ]; then sudo apt-get update -qq; sudo apt-get install -y -qq ninja-build; else X="-DCMAKE_C_COMPILER=cl.exe -DCMAKE_CXX_COMPILER=cl.exe"; F='-DCMAKE_CXX_FLAGS=/bigobj /EHsc'; fi
           git clone -q https://github.com/unslothai/stable-diffusion.cpp fk; cd fk; git checkout -q 1cffa3d4; git submodule update --init --recursive ggml; git submodule update --init --depth 1 thirdparty/cutlass; git apply $H/fprs.diff
           for p in scripts/unsloth/ggml-patches/*.patch; do git -C ggml apply ../$p; done; git -C ggml apply $H/0086-ggml-cpu-time-q4k-kernels.patch; cd ..
