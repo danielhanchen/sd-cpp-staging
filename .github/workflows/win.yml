@@ -1,14 +1,14 @@
 name: LLM prompts as typed, before and after
 on:
   push:
-    branches: ['cpubench-prompt-typed']
+    branches: ['cpubench-prompt-win']
 permissions:
   contents: read
 jobs:
   build:
     runs-on: ${{ matrix.os }}
     timeout-minutes: 120
-    strategy: {fail-fast: false, matrix: {os: [ubuntu-24.04, windows-2022]}}
+    strategy: {fail-fast: false, matrix: {os: [windows-2022]}}
     defaults: {run: {shell: bash}}
     env: {MSYS2_ARG_CONV_EXCL: '*', PYTHONUTF8: '1'}
     steps:
@@ -30,19 +30,5 @@ jobs:
         with: {name: bin, path: "before\nafter", retention-days: 7}
       - run: |
           PY=python3; X=""; [ "$RUNNER_OS" = Windows ] && { PY=python; X=.exe; }
-          $PY -m pip install -q --break-system-packages huggingface_hub hf_xet tokenizers; for a in before after; do for e in sd-cli sd-server; do echo "Z HELP $a $e $(./$a/$e$X --help 2>&1 | grep -c 'LLM text encoders read it as typed')"; done; done
+          $PY -m pip install -q --break-system-packages huggingface_hub hf_xet tokenizers==0.23.3; for a in before after; do for e in sd-cli sd-server; do echo "Z HELP $a $e $(./$a/$e$X --help 2>&1 | grep -c 'LLM text encoders read it as typed')"; done; done
           $PY h/tok.py ./before/ptest$X ./after/ptest$X
-  render:
-    needs: build
-    if: ${{ !cancelled() }}
-    runs-on: ubuntu-24.04
-    timeout-minutes: 180
-    strategy: {fail-fast: false, matrix: {m: [zimage, klein4b]}}
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/download-artifact@v4
-        with: {name: bin}
-      - run: chmod +x before/* after/*; python3 -m pip install -q --break-system-packages huggingface_hub hf_xet pillow; lscpu | grep Model.name; python3 render.py ${{ matrix.m }}
-      - uses: actions/upload-artifact@v4
-        if: always()
-        with: {name: "pics-${{ matrix.m }}", path: out, retention-days: 7}
