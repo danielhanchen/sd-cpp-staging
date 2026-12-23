@@ -5,13 +5,13 @@ jobs:
   decode:
     runs-on: ubuntu-24.04
     timeout-minutes: 180
-    strategy: { fail-fast: false, matrix: { vae: [flux2, flux1, qwen21], pic: [fox.png, room.png] } }
+    strategy: { fail-fast: false, matrix: { vae: [flux2, flux1], pic: [fox.png, room.png] } }
     steps:
       - uses: actions/checkout@v4
       - run: |
           python3 -m venv v; v/bin/pip install -q torch --index-url https://download.pytorch.org/whl/cpu; v/bin/pip install -q "diffusers @ git+https://github.com/huggingface/diffusers" transformers accelerate safetensors pillow numpy einops tqdm psutil torchsde aiohttp scipy
           git clone -q --depth 1 https://github.com/comfyanonymous/ComfyUI; grep -n -A14 'def decode_tiled_(' ComfyUI/comfy/sd.py
-          v/bin/python -u proto.py ${{ matrix.vae }} ${{ matrix.pic }}
+          ONLY=1 v/bin/python -u proto.py ${{ matrix.vae }} ${{ matrix.pic }}
       - uses: actions/upload-artifact@v4
         if: always()
         with: { name: "${{ matrix.vae }}-${{ matrix.pic }}", path: out }

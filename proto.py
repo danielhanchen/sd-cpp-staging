@@ -50,6 +50,9 @@ def off(): MODE["m"] = None; ST.clear()
 
 def small(z, px):   # nearest picks keep each value's spread, unlike an average
     n = px // S; i = lambda d: torch.linspace(0, d - 1, n).round().long(); return z[..., i(z.shape[-2]), :][..., i(z.shape[-1])]  # noqa: E731
+def mosaic(z, px, b):   # whole b x b blocks, spread evenly: local structure and overall spread both stay
+    n = px // S // b; H, W = z.shape[-2:]; f = lambda d: [round(i * (d - b) / max(n - 1, 1)) for i in range(n)]  # noqa: E731
+    return torch.cat([torch.cat([z[..., y:y + b, x:x + b] for x in f(W)], -1) for y in f(H)], -2)
 def small_area(z, px): n = px // S; q = z.reshape(-1, 1, *z.shape[-2:]); q = torch.nn.functional.adaptive_avg_pool2d(q, n); return q.reshape(*z.shape[:-2], n, n)
 FA = os.environ.get("REF", "ComfyUI")
 def reference(z, t, o):
@@ -69,9 +72,14 @@ def go(tag, f):
     except Exception as e: print("RES_ERR", tag, repr(e)[:400], flush=True)  # noqa: BLE001
     off()
 os.makedirs("out", exist_ok=True); t = time.time(); W0 = dec(z); print("whole", round(time.time() - t, 1), "s", "group norms", len(GN), flush=True); score("whole", W0, time.time() - t)
-for px in (256, 512, 768):
+for px in (256, 512, 768) if not os.environ.get("ONLY") else ():
     for ov in ((.5,) if QUICK else (.25, .5)): go(f"t{px}_o{int(ov * 100)}", lambda: tiled(z, px, ov))
+ONLY = os.environ.get("ONLY", "")
 if GN:
+    for px in (256, 512):
+        for b in (2, 4, 8, 16):
+            if b * S < px and px < PX: go(f"mosaic{px}b{b}_t256", lambda: (stats(lambda: dec(mosaic(z, px, b))), tiled(z, 256, .5))[1])
+if GN and not ONLY:
     for px in (256, 512):
         go(f"small{px}_t256", lambda: (stats(lambda: dec(small(z, px))), tiled(z, 256, .5))[1]); go(f"area{px}_t256", lambda: (stats(lambda: dec(small_area(z, px))), tiled(z, 256, .5))[1])
         go(f"small{px}_t512", lambda: (stats(lambda: dec(small(z, px))), tiled(z, 512, .5))[1]) if px == 512 or not QUICK else None
