@@ -1,0 +1,60 @@
+name: loader-wait
+on: { push: { branches: [cpubench-loader-wait] } }
+permissions: { contents: read }
+defaults: { run: { shell: bash } }
+jobs:
+  linux:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 75
+    steps:
+      - uses: actions/checkout@v4
+      - run: |
+          set -eux
+          git clone -q https://github.com/unslothai/stable-diffusion.cpp src; cd src; git checkout -q 88a9e358a0e949e5bc55ca72ecf4513a2a359805; git submodule update --init --recursive --depth 1 ggml
+          for p in scripts/unsloth/ggml-patches/*.patch; do git -C ggml apply "../$p"; done
+      - run: |
+          set -eux
+          cmake -B b -DSD_SRC=$PWD/src -DCMAKE_BUILD_TYPE=Release -DCMAKE_C_FLAGS=-march=x86-64-v3 -DCMAKE_CXX_FLAGS=-march=x86-64-v3 > cfg.log
+          for a in base head; do
+            [ $a = base ] || git -C src apply ../head.patch
+            cmake --build b -j 4 --target sd-cli loader_wait > build_$a.log 2>&1 || { grep -A8 error build_$a.log | head -60; exit 1; }
+            grep -A4 'model_loader.cpp.*warning' build_$a.log | head -20 || true
+            mkdir -p $a; cp $(find b -name sd-cli -type f) $(find b -name loader_wait -type f) $a/; echo "Z BUILT linux $a"
+          done
+      - run: |
+          set -x; for i in 1 2 3; do ./base/loader_wait . | sed "s/^/Z T linux base $i /"; ./head/loader_wait . | sed "s/^/Z T linux head $i /"; done; ./head/loader_wait .
+      - run: python3 -m venv v && v/bin/pip install -q huggingface_hub && v/bin/python -u pics.py
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with: { name: logs, path: "log_*.txt" }
+  tsan:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 75
+    steps:
+      - uses: actions/checkout@v4
+      - run: |
+          set -eux
+          git clone -q https://github.com/unslothai/stable-diffusion.cpp src; cd src; git checkout -q 88a9e358a0e949e5bc55ca72ecf4513a2a359805; git submodule update --init --recursive --depth 1 ggml
+          for p in scripts/unsloth/ggml-patches/*.patch; do git -C ggml apply "../$p"; done
+      - run: |
+          set -eux
+          git -C src apply ../head.patch
+          cmake -B b -DSD_SRC=$PWD/src -DCMAKE_BUILD_TYPE=RelWithDebInfo -DGGML_OPENMP=OFF -DCMAKE_C_COMPILER=clang-18 -DCMAKE_CXX_COMPILER=clang++-18 "-DCMAKE_C_FLAGS=-fsanitize=thread" "-DCMAKE_CXX_FLAGS=-fsanitize=thread" > cfg.log
+          cmake --build b -j 4 --target loader_wait > build.log 2>&1 || { grep -A8 error build.log | head -60; exit 1; }
+          set +e; T=$(find b -name loader_wait -type f); echo "Z TSAN symbols $(nm $T | grep -c __tsan_)"; r=0
+          for i in $(seq 1 10); do TSAN_OPTIONS="exitcode=66" setarch -R $T . 3500 > t.log 2>&1; e=$?; echo "Z TSAN head $i rc $e races $(grep -c 'WARNING: ThreadSanitizer' t.log) $(grep 'failed$' t.log | tail -1)"; [ $e = 0 ] || { r=1; head -80 t.log; }; done; exit $r
+  windows:
+    runs-on: windows-2022
+    timeout-minutes: 100
+    steps:
+      - uses: actions/checkout@v4
+      - run: |
+          set -eux; git config --global core.autocrlf false
+          git clone -q https://github.com/unslothai/stable-diffusion.cpp src; cd src; git checkout -q 88a9e358a0e949e5bc55ca72ecf4513a2a359805; git submodule update --init --recursive --depth 1 ggml
+          for p in scripts/unsloth/ggml-patches/*.patch; do git -C ggml apply "../$p"; done
+      - run: |
+          set -eux; tr -d '\r' < head.patch > h.patch; git -C src apply ../h.patch
+          cmake -B b -A x64 -DSD_SRC=$(cygpath -m "$PWD/src") > cfg.log; grep -i 'C++ compiler' cfg.log || true
+          cmake --build b --config Release --target sd-cli loader_wait -j 4 > build.log 2>&1 || { grep -iE 'error' build.log | head -40; exit 1; }
+          echo "Z BUILT windows head"; "$(find b -name sd-cli.exe | head -1)" --version
+          for i in 1 2 3; do "$(find b -name loader_wait.exe | head -1)" . 2500 | sed "s/^/Z T windows head $i /"; done; "$(find b -name loader_wait.exe | head -1)" . 2500
