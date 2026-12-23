@@ -15,7 +15,7 @@ jobs:
       - run: |
           set -eux
           cmake -B b -DSD_SRC=$PWD/src -DCMAKE_BUILD_TYPE=Release -DCMAKE_C_FLAGS=-march=x86-64-v3 -DCMAKE_CXX_FLAGS=-march=x86-64-v3 > cfg.log
-          for a in base head; do
+          for a in base head; do [ $a = head ] || cmake --build b --target help | grep -c sd-cli
             [ $a = base ] || git -C src apply ../head.patch
             cmake --build b -j 4 --target sd-cli loader_wait > build_$a.log 2>&1 || { grep -A8 error build_$a.log | head -60; exit 1; }
             grep -A4 'model_loader.cpp.*warning' build_$a.log | head -20 || true
