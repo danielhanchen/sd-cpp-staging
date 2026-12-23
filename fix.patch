@@ -1,0 +1,82 @@
+diff --git a/docs/tokenizers.md b/docs/tokenizers.md
+index 0dffcec..73c8aae 100644
+--- a/docs/tokenizers.md
++++ b/docs/tokenizers.md
+@@ -99,6 +99,11 @@ JSON single-sequence template once per sequence or CLIP chunk. Padding ID,
+ direction, length limits and attention masks remain text encoder policies.
+ CLIP requires both BOS and EOS because its chunking reserves those positions.
+ 
++LLM text encoders (Z-Image, FLUX.2, FLUX.3, Qwen-Image, Krea-2, LTX and others)
++get the prompt as typed: brackets and BREAK are text, and `\(` still reads as
++`(`. Set `SD_LLM_PROMPT_WEIGHTS=1` to use prompt weights there too. CLIP and T5
++encoders always use them.
++
+ When prompt weighting is enabled, use `\(`, `\)`, `\[`, and `\]` for literal
+ brackets and `\\` for a literal backslash. For example, `name \(series\)` is
+ tokenized as `name (series)` with the default weight. A weight may have spaces
+diff --git a/src/conditioning/conditioner.hpp b/src/conditioning/conditioner.hpp
+index 25f38cc..270e3f4 100644
+--- a/src/conditioning/conditioner.hpp
++++ b/src/conditioning/conditioner.hpp
+@@ -2277,7 +2277,7 @@ struct LLMEmbedder : public Conditioner {
+                 parsed_attention.emplace_back(text.substr(0, attn_range.first), 1.f);
+             }
+             if (attn_range.second - attn_range.first > 0) {
+-                auto new_parsed_attention = parse_prompt_attention(text.substr(attn_range.first, attn_range.second - attn_range.first));
++                auto new_parsed_attention = parse_llm_prompt(text.substr(attn_range.first, attn_range.second - attn_range.first));
+                 if (spell_quotes) {
+                     new_parsed_attention = split_quotation_attention(new_parsed_attention);
+                 }
+@@ -3937,7 +3937,7 @@ struct LTXAVEmbedder : public Conditioner {
+                 parsed_attention.emplace_back(text.substr(0, attn_range.first), 1.f);
+             }
+             if (attn_range.second - attn_range.first > 0) {
+-                auto new_parsed_attention = parse_prompt_attention(text.substr(attn_range.first, attn_range.second - attn_range.first));
++                auto new_parsed_attention = parse_llm_prompt(text.substr(attn_range.first, attn_range.second - attn_range.first));
+                 parsed_attention.insert(parsed_attention.end(), new_parsed_attention.begin(), new_parsed_attention.end());
+             }
+             if (static_cast<size_t>(attn_range.second) < text.size()) {
+diff --git a/src/core/util.cpp b/src/core/util.cpp
+index 7bd002f..c789133 100644
+--- a/src/core/util.cpp
++++ b/src/core/util.cpp
+@@ -1082,6 +1082,26 @@ std::vector<std::pair<std::string, float>> parse_prompt_attention(const std::str
+     return res;
+ }
+ 
++// The reference pipelines give LLM text encoders the prompt as typed: "(at 10:30)" is a clock, not weight 30,
++// and BREAK is a word. SD_LLM_PROMPT_WEIGHTS=1 brings the (word:1.2) syntax back.
++std::vector<std::pair<std::string, float>> parse_llm_prompt(const std::string& text) {
++    const char* weights = std::getenv("SD_LLM_PROMPT_WEIGHTS");
++    if (weights != nullptr && std::strcmp(weights, "1") == 0) {
++        return parse_prompt_attention(text);
++    }
++    const std::string brackets = "()[]";
++    std::string literal;
++    literal.reserve(text.size());
++    for (size_t i = 0; i < text.size(); ++i) {
++        // Prompts written for the weight syntax escape the brackets they mean literally.
++        if (text[i] == '\\' && i + 1 < text.size() && brackets.find(text[i + 1]) != std::string::npos) {
++            ++i;
++        }
++        literal += text[i];
++    }
++    return {{literal, 1.0f}};
++}
++
+ static size_t get_utf8_char_len(char c) {
+     unsigned char uc = static_cast<unsigned char>(c);
+     if ((uc & 0x80) == 0) {
+diff --git a/src/core/util.h b/src/core/util.h
+index a49d0a0..49fe6fe 100644
+--- a/src/core/util.h
++++ b/src/core/util.h
+@@ -100,6 +100,8 @@ bool validate_tensor_types(sd_type_t type, const char* tensor_type_rules);
+ std::string trim(const std::string& s);
+ 
+ std::vector<std::pair<std::string, float>> parse_prompt_attention(const std::string& text);
++// For LLM text encoders: the prompt as typed, one piece at weight 1.
++std::vector<std::pair<std::string, float>> parse_llm_prompt(const std::string& text);
+ std::vector<std::pair<std::string, float>> split_quotation_attention(
+     const std::vector<std::pair<std::string, float>>& parsed_attention);
+ 
