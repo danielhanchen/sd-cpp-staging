@@ -18,12 +18,12 @@ jobs:
       - if: runner.os == 'Windows'
         uses: ilammy/msvc-dev-cmd@0b201ec74fa43914dc39ae48a89fd1d8cb592756
       - run: |
-          set -eo pipefail; H="$PWD/h"; CC=""; T="pwtest sd-cli"; if [ "$RUNNER_OS" = Windows ]; then H=$(cygpath -m "$H"); CC="-DCMAKE_C_COMPILER=cl.exe -DCMAKE_CXX_COMPILER=cl.exe"; T=pwtest; fi
+          set -eo pipefail; H="$PWD/h"; CC=""; T="pwtest sd-cli"; if [ "$RUNNER_OS" = Windows ]; then H=$(cygpath -m "$H"); CC="-DCMAKE_C_COMPILER=cl.exe -DCMAKE_CXX_COMPILER=cl.exe"; T=pwtest; export CXXFLAGS="/bigobj /EHsc"; fi
           git clone -q https://github.com/unslothai/stable-diffusion.cpp fk; cd fk; git checkout -q 2c9a4aa00dd0ef77bb89abdf001f7fdb8fcec1a0; git submodule update --init --recursive ggml; git submodule update --init --depth 1 thirdparty/cutlass
           for p in scripts/unsloth/ggml-patches/*.patch; do git -C ggml apply ../$p; done
           printf '\nadd_executable(pwtest %s/pw.cpp)\ntarget_link_libraries(pwtest PRIVATE stable-diffusion)\ntarget_compile_features(pwtest PRIVATE cxx_std_17)\n' "$H" >> CMakeLists.txt; cd ..
           b(){ cmake --build b -j 4 --target $T > build.log 2>&1 || { tail -40 build.log; exit 1; }; mkdir -p $1; find b -type f \( -name 'pwtest*' -o -name 'sd-cli*' \) -perm -u+x -exec cp {} $1/ \; ; }
-          cmake -S fk -B b -G Ninja -DCMAKE_BUILD_TYPE=Release -DSD_BUILD_EXAMPLES=ON -DSD_SERVER_BUILD_FRONTEND=OFF -DSD_WEBP=OFF -DSD_WEBM=OFF $CC $([ "$RUNNER_OS" = Windows ] && echo "-DCMAKE_CXX_FLAGS=/bigobj /EHsc" | tr ' ' '\n' | head -1) > cmake.log 2>&1 || { tail -30 cmake.log; exit 1; }
+          cmake -S fk -B b -G Ninja -DCMAKE_BUILD_TYPE=Release -DSD_BUILD_EXAMPLES=ON -DSD_SERVER_BUILD_FRONTEND=OFF -DSD_WEBP=OFF -DSD_WEBM=OFF $CC > cmake.log 2>&1 || { tail -30 cmake.log; exit 1; }
           b before; git -C fk apply $H/fix.patch; b after; ls before after
           for a in before after; do echo "Z PW == $a"; ./$a/pwtest; done
       - if: runner.os == 'Linux'
