@@ -1,0 +1,54 @@
+name: attention kernel, master against fix
+on:
+  push:
+    branches: ['cpubench-fagemm']
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 150
+    strategy: {fail-fast: false, matrix: {os: [ubuntu-22.04, windows-2022]}}
+    defaults: {run: {shell: bash}}
+    env: {MSYS2_ARG_CONV_EXCL: '*'}
+    steps:
+      - run: git config --global core.autocrlf false; git config --global core.longpaths true
+      - uses: actions/checkout@v4
+        with: {path: h}
+      - if: runner.os == 'Windows'
+        uses: ilammy/msvc-dev-cmd@0b201ec74fa43914dc39ae48a89fd1d8cb592756
+      - name: build master, then the fix
+        run: |
+          set -eo pipefail; H="$PWD/h"; CC="-DCMAKE_C_COMPILER=gcc -DCMAKE_CXX_COMPILER=g++"; FL=""; if [ "$RUNNER_OS" = Windows ]; then H=$(cygpath -m "$H"); CC="-DCMAKE_C_COMPILER=cl.exe -DCMAKE_CXX_COMPILER=cl.exe"; FL="/bigobj /EHsc"; fi
+          git clone -q https://github.com/unslothai/stable-diffusion.cpp fk; cd fk; git checkout -q 948a8f05; git submodule update --init --recursive ggml; git submodule update --init --depth 1 thirdparty/cutlass
+          [ "$RUNNER_OS" != Windows ] || rm scripts/unsloth/ggml-patches/0008*   # lets Zen 4 load the AVX-512 library
+          for p in scripts/unsloth/ggml-patches/*.patch; do git -C ggml apply ../$p; done; cp ggml/src/ggml-cpu/simd-gemm.h ../old.h; cd ..
+          printf 'add_executable(fabench %s/fabench.cpp)\ntarget_link_libraries(fabench PRIVATE ggml)\ntarget_compile_features(fabench PRIVATE cxx_std_17)\nset_target_properties(fabench PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin")\n' "$H" >> fk/ggml/CMakeLists.txt
+          cmake -S fk -B b -G Ninja -DCMAKE_BUILD_TYPE=Release -DSD_BUILD_EXAMPLES=ON -DSD_SERVER_BUILD_FRONTEND=OFF -DSD_WEBP=OFF -DSD_WEBM=OFF $CC "-DCMAKE_CXX_FLAGS=$FL" -DGGML_NATIVE=OFF -DSD_BUILD_SHARED_LIBS=ON -DSD_BUILD_SHARED_GGML_LIB=ON -DBUILD_SHARED_LIBS=ON -DGGML_BACKEND_DL=ON -DGGML_CPU_ALL_VARIANTS=ON > cmake.log 2>&1 || { tail -30 cmake.log; exit 1; }
+          cmake --build b -j 4 > build.log 2>&1 || { tail -60 build.log; exit 1; }; cp -a b/bin base
+          git -C fk/ggml apply $H/fix.patch; cp fk/ggml/src/ggml-cpu/simd-gemm.h new.h; cmake --build b -j 4 > build2.log 2>&1 || { tail -60 build2.log; exit 1; }; cp -a b/bin fix
+          for v in old new; do cp $v.h fk/ggml/src/ggml-cpu/simd-gemm.h; I="-Ifk/ggml/include -Ifk/ggml/src -Ifk/ggml/src/ggml-cpu"
+            if [ "$RUNNER_OS" = Windows ]; then cl.exe /nologo /O2 /std:c++17 /EHsc /arch:AVX512 $I $H/gemm_bits.cpp /Fe:gemm_$v.exe; else g++ -O3 -std=c++17 -mavx512f -mavx512bw -mavx512dq -mavx512vl -mfma -mf16c -mavx2 $I $H/gemm_bits.cpp -o gemm_$v.exe; fi; done
+          if cmp -s gemm_old.exe gemm_new.exe; then echo "SAME PROGRAM"; exit 1; fi
+          rm -f base/*.lib base/*.exp fix/*.lib fix/*.exp; tar -czf kit.tgz base fix gemm_old.exe gemm_new.exe; ls -la kit.tgz; echo "Z BUILD OK"
+      - uses: actions/upload-artifact@v4
+        with: {name: 'kit-${{ matrix.os }}', path: kit.tgz, retention-days: 7}
+  ab:
+    needs: build
+    if: ${{ !cancelled() }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 350
+    strategy: {fail-fast: false, matrix: {os: [ubuntu-22.04, windows-2022], rep: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]}}
+    defaults: {run: {shell: bash}}
+    steps:
+      - uses: actions/checkout@v4
+        with: {path: h}
+      - uses: actions/download-artifact@v4
+        with: {name: 'kit-${{ matrix.os }}'}
+      - env: {REP: '${{ matrix.rep }}'}
+        run: |
+          tar -xzf kit.tgz; a=$(./gemm_old.exe) && b=$(./gemm_new.exe) && { [ "$a" = "$b" ] && echo "Z GEMM BITS equal $a" || { echo "Z GEMM BITS DIFFER $a $b"; exit 1; }; } || echo "Z GEMM not run (no AVX-512) or failed"
+          $(command -v python || command -v python3) -u h/ab.py base fix
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with: {name: 'fa-${{ matrix.os }}-${{ matrix.rep }}', path: out, if-no-files-found: ignore, retention-days: 14}
