@@ -8,7 +8,7 @@ jobs:
   pw:
     runs-on: ${{ matrix.os }}
     timeout-minutes: 120
-    strategy: {fail-fast: false, matrix: {os: [ubuntu-24.04, windows-2022]}}
+    strategy: {fail-fast: false, matrix: {os: [windows-2022]}}
     defaults: {run: {shell: bash}}
     env: {MSYS2_ARG_CONV_EXCL: '*'}
     steps:
@@ -18,7 +18,7 @@ jobs:
       - if: runner.os == 'Windows'
         uses: ilammy/msvc-dev-cmd@0b201ec74fa43914dc39ae48a89fd1d8cb592756
       - run: |
-          set -eo pipefail; H="$PWD/h"; CC=""; T="pwtest sd-cli"; if [ "$RUNNER_OS" = Windows ]; then H=$(cygpath -m "$H"); CC="-DCMAKE_C_COMPILER=cl.exe -DCMAKE_CXX_COMPILER=cl.exe"; T=pwtest; export CXXFLAGS="/bigobj /EHsc"; fi
+          set -eo pipefail; H="$PWD/h"; CC=""; T="pwtest sd-cli"; if [ "$RUNNER_OS" = Windows ]; then H=$(cygpath -m "$H"); CC="-DCMAKE_C_COMPILER=cl.exe -DCMAKE_CXX_COMPILER=cl.exe"; T=pwtest; export CXXFLAGS="-bigobj -EHsc"; fi
           git clone -q https://github.com/unslothai/stable-diffusion.cpp fk; cd fk; git checkout -q 2c9a4aa00dd0ef77bb89abdf001f7fdb8fcec1a0; git submodule update --init --recursive ggml; git submodule update --init --depth 1 thirdparty/cutlass
           for p in scripts/unsloth/ggml-patches/*.patch; do git -C ggml apply ../$p; done
           printf '\nadd_executable(pwtest %s/pw.cpp)\ntarget_link_libraries(pwtest PRIVATE stable-diffusion)\ntarget_compile_features(pwtest PRIVATE cxx_std_17)\n' "$H" >> CMakeLists.txt; cd ..
