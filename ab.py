@@ -22,7 +22,7 @@ for nt in MODES:
         eq = len({h for a in ("Z0", "Z1") for _, h in v[a]}) == 1; bad += not eq; m = {a: min(x[0] for x in v[a]) for a in v}
         P(f"op {nt} threads {n}: AVX2 {m['H']:.2f} AVX-512 {m['Z0']:.2f} fix {m['Z1']:.2f} ms | fix against AVX-512 {m['Z0']/m['Z1']:.2f}x, against AVX2 {m['H']/m['Z1']:.2f}x | bits {'equal' if eq else 'DIFFER'}")
 P("OP BITS", "PASS" if not bad else f"FAIL {bad}")
-if "9V74" not in cpu and REP > 5: P("renders only on Zen 4 and the first 5 runners"); sys.exit(bool(bad))
+if "9V74" not in cpu or not NT: P("renders only on Zen 4 with Windows"); sys.exit(bool(bad))
 MD = Path("models").resolve(); MD.mkdir(exist_ok=True)
 def get(r, n):
     p = MD / n.replace("/", "_")
@@ -41,7 +41,7 @@ def go(c, k, nt, tag):
 for c in ("sd15-f16", "sd15-q8_0", "sd15-q3_K", "klein-Q4_K_M"):
     go(c, "H", MODES[-1], "warm")
     for nt in MODES:
-        for i, k in enumerate(ORDER): go(c, k, nt, f"r{i}")
+        for i, k in enumerate(ORDER[:6]): go(c, k, nt, f"r{i}")
         v = {k: [x for x in rec if (x["model"], x["threads"], x["arm"]) == (c, nt, k)] for k in dirs}; ok = all(x["rc"] == 0 and x["lib"] == L[k] for k in v for x in v[k]); same = len({x["png"] for k in ("Z0", "Z1") for x in v[k]}) == 1; bad += not (ok and same)
         M = {k: S.median(x["wall"] for x in v[k]) for k in v}; R = {k: f"{min(x['wall'] for x in v[k]):.1f}-{max(x['wall'] for x in v[k]):.1f}" for k in v}; s = {k: S.median(x["sampling"] or 0 for x in v[k]) for k in v}
         P(f"render {c} {nt} threads: AVX2 {M['H']:.1f} ({R['H']}) AVX-512 {M['Z0']:.1f} ({R['Z0']}) fix {M['Z1']:.1f} ({R['Z1']}) s | fix against AVX-512 {M['Z0']/M['Z1']:.3f}x, against AVX2 {M['H']/M['Z1']:.3f}x | sampling {s['H']:.1f} / {s['Z0']:.1f} / {s['Z1']:.1f} | picture {'identical' if same else 'DIFFERS'} | {'ok' if ok else 'RUN FAILED'}")

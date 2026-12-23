@@ -1,5 +1,5 @@
 diff --git a/src/ggml-cpu/simd-gemm.h b/src/ggml-cpu/simd-gemm.h
-index 0d0c40c..7154c55 100644
+index 0d0c40c..c3711d5 100644
 --- a/src/ggml-cpu/simd-gemm.h
 +++ b/src/ggml-cpu/simd-gemm.h
 @@ -136,6 +136,49 @@ static inline void simd_gemm_ukernel_tail(
@@ -7,7 +7,7 @@ index 0d0c40c..7154c55 100644
  }
  
 +#if defined(__AVX512F__)
-+// The last cols columns (1 to GEMM_RN * 16 - 1) in one pass, the last vector masked: one vector per pass leaves only
++// The last cols columns (17 to GEMM_RN * 16 - 1) in one pass, the last vector masked: one vector per pass leaves only
 +// RM FMA chains in flight and loads every A element again for each pass (40 columns are the head size of SD1.5).
 +// Each C element is the same FMA chain as before.
 +template <int RM, int RN>
@@ -52,49 +52,39 @@ index 0d0c40c..7154c55 100644
  // C[RM x N] += A[RM x K] * B[K x N], for RM rows at once
  template <int RM>
  static inline void simd_gemm_rows(
-@@ -150,12 +193,22 @@ static inline void simd_gemm_rows(
+@@ -150,6 +193,17 @@ static inline void simd_gemm_rows(
      for (; jj + GEMM_RN * KN <= N; jj += GEMM_RN * KN) {
          simd_gemm_ukernel<RM, GEMM_RN>(C + jj, A, B + jj, K, N);
      }
 +#if defined(__AVX512F__)
-+    switch ((N - jj + KN - 1) / KN) {
-+        case 1: simd_gemm_ukernel_last<RM, 1>(C + jj, A, B + jj, K, N, N - jj); break;
-+        case 2: simd_gemm_ukernel_last<RM, 2>(C + jj, A, B + jj, K, N, N - jj); break;
-+        case 3: simd_gemm_ukernel_last<RM, 3>(C + jj, A, B + jj, K, N, N - jj); break;
-+        case 4: simd_gemm_ukernel_last<RM, 4>(C + jj, A, B + jj, K, N, N - jj); break;
-+        default: break;
++    if (N - jj > KN) {
++        switch ((N - jj + KN - 1) / KN) {
++            case 2: simd_gemm_ukernel_last<RM, 2>(C + jj, A, B + jj, K, N, N - jj); break;
++            case 3: simd_gemm_ukernel_last<RM, 3>(C + jj, A, B + jj, K, N, N - jj); break;
++            case 4: simd_gemm_ukernel_last<RM, 4>(C + jj, A, B + jj, K, N, N - jj); break;
++            default: break;
++        }
++        jj = N;
 +    }
-+#else
++#endif
      for (; jj + KN <= N; jj += KN) {
          simd_gemm_ukernel<RM, 1>(C + jj, A, B + jj, K, N);
      }
-     if (jj < N) {
-         simd_gemm_ukernel_tail<RM>(C + jj, A, B + jj, K, N, N - jj);
-     }
-+#endif
- }
- 
- // C[M x N] += A[M x K] * B[K x N]
-@@ -173,12 +226,22 @@ static void simd_gemm(
+@@ -173,6 +227,17 @@ static void simd_gemm(
          for (; jj + GEMM_RN * KN <= N; jj += GEMM_RN * KN) {
              simd_gemm_ukernel<GEMM_RM, GEMM_RN>(C + jj, A, B + jj, K, N);
          }
 +#if defined(__AVX512F__)
-+        switch ((N - jj + KN - 1) / KN) {
-+            case 1: simd_gemm_ukernel_last<GEMM_RM, 1>(C + jj, A, B + jj, K, N, N - jj); break;
-+            case 2: simd_gemm_ukernel_last<GEMM_RM, 2>(C + jj, A, B + jj, K, N, N - jj); break;
-+            case 3: simd_gemm_ukernel_last<GEMM_RM, 3>(C + jj, A, B + jj, K, N, N - jj); break;
-+            case 4: simd_gemm_ukernel_last<GEMM_RM, 4>(C + jj, A, B + jj, K, N, N - jj); break;
-+            default: break;
++        if (N - jj > KN) {
++            switch ((N - jj + KN - 1) / KN) {
++                case 2: simd_gemm_ukernel_last<GEMM_RM, 2>(C + jj, A, B + jj, K, N, N - jj); break;
++                case 3: simd_gemm_ukernel_last<GEMM_RM, 3>(C + jj, A, B + jj, K, N, N - jj); break;
++                case 4: simd_gemm_ukernel_last<GEMM_RM, 4>(C + jj, A, B + jj, K, N, N - jj); break;
++                default: break;
++            }
++            jj = N;
 +        }
-+#else
++#endif
          for (; jj + KN <= N; jj += KN) {
              simd_gemm_ukernel<GEMM_RM, 1>(C + jj, A, B + jj, K, N);
          }
-         if (jj < N) {
-             simd_gemm_ukernel_tail<GEMM_RM>(C + jj, A, B + jj, K, N, N - jj);
-         }
-+#endif
- 
-         A += GEMM_RM * K;
-         C += GEMM_RM * N;

@@ -1,7 +1,7 @@
 name: attention kernel, master against fix
 on:
   push:
-    branches: ['cpubench-fagemm']
+    branches: ['cpubench-fagemm2']
 permissions:
   contents: read
 jobs:
@@ -38,7 +38,7 @@ jobs:
     if: ${{ !cancelled() }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 350
-    strategy: {fail-fast: false, matrix: {os: [ubuntu-22.04, windows-2022], rep: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]}}
+    strategy: {fail-fast: false, matrix: {os: [ubuntu-22.04, windows-2022], rep: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]}}
     defaults: {run: {shell: bash}}
     steps:
       - uses: actions/checkout@v4

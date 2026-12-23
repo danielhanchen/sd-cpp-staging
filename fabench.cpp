@@ -22,7 +22,7 @@ int main(int argc, char ** argv) {
     typedef std::function<ggml_tensor *(ggml_context *)> F;
     std::vector<std::pair<std::string, F>> L;
     // flash attention: queries, keys, head size, heads
-    for (auto d : std::vector<std::vector<int64_t>>{ { 4096, 4096, 40, 8 }, { 4096, 77, 40, 8 }, { 1024, 1024, 80, 8 }, { 1024, 77, 80, 8 }, { 256, 256, 160, 8 }, { 4096, 4096, 512, 1 }, { 1024, 1024, 128, 8 }, { 1000, 333, 64, 5 }, { 333, 1000, 72, 3 }, { 129, 65, 17, 2 } })
+    for (auto d : std::vector<std::vector<int64_t>>{ { 4096, 4096, 40, 8 }, { 4096, 4096, 64, 8 }, { 4096, 4096, 80, 8 }, { 4096, 4096, 128, 8 }, { 1024, 1024, 40, 8 }, { 1024, 1024, 64, 8 }, { 4096, 77, 40, 8 }, { 1024, 1024, 80, 8 }, { 1024, 77, 80, 8 }, { 256, 256, 160, 8 }, { 4096, 4096, 512, 1 }, { 1024, 1024, 128, 8 }, { 1000, 333, 64, 5 }, { 333, 1000, 72, 3 }, { 129, 65, 17, 2 } })
         L.push_back({ "fa_" + std::to_string(d[0]) + "_" + std::to_string(d[1]) + "_" + std::to_string(d[2]) + "x" + std::to_string(d[3]), [=](ggml_context * c) {
             return ggml_flash_attn_ext(c, ggml_new_tensor_4d(c, GGML_TYPE_F32, d[2], d[0], d[3], 1), ggml_new_tensor_4d(c, GGML_TYPE_F32, d[2], d[1], d[3], 1), ggml_new_tensor_4d(c, GGML_TYPE_F32, d[2], d[1], d[3], 1), nullptr, 1.f, 0.f, 0.f); } });
     for (auto & [name, f] : L) {
