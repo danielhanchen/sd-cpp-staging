@@ -1,0 +1,20 @@
+name: win-pair
+on: { push: { branches: [cpubench-win-pair] } }
+permissions: { contents: read }
+jobs:
+  pair:
+    runs-on: windows-latest
+    timeout-minutes: 60
+    defaults: { run: { shell: bash } }
+    steps:
+      - uses: actions/checkout@v4
+      - run: python -m pip install -q huggingface_hub
+      - run: |
+          python - <<'P'
+          from huggingface_hub import hf_hub_download as d
+          for r, f in (("unsloth/flux-3-image-klein-base-GGUF", "flux-3-image-klein-base-Q4_K_M.gguf"), ("unsloth/Qwen3-VL-4B-Instruct-GGUF", "Qwen3-VL-4B-Instruct-Q8_0.gguf"), ("unsloth/flux-3-image-klein-FP8", "vae/diffusion_pytorch_model.safetensors")): print(d(r, f))
+          P
+      - run: STEPS=1 IMAGES=2 THREADS=2 MASK=0x5 LIMIT_MIN=40 python -u klein_cpu_pair.py head.diff out
+      - if: always()
+        uses: actions/upload-artifact@v4
+        with: { name: out, path: "out/*.log\nout/*.png\nout/*.json" }
