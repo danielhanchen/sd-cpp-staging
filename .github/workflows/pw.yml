@@ -1,0 +1,44 @@
+name: prompt weight spaces, before and after
+on:
+  push:
+    branches: ['cpubench-prompt-weight']
+permissions:
+  contents: read
+jobs:
+  pw:
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 120
+    strategy: {fail-fast: false, matrix: {os: [ubuntu-24.04, windows-2022]}}
+    defaults: {run: {shell: bash}}
+    env: {MSYS2_ARG_CONV_EXCL: '*'}
+    steps:
+      - run: git config --global core.autocrlf false; git config --global core.longpaths true
+      - uses: actions/checkout@v4
+        with: {path: h}
+      - if: runner.os == 'Windows'
+        uses: ilammy/msvc-dev-cmd@0b201ec74fa43914dc39ae48a89fd1d8cb592756
+      - run: |
+          set -eo pipefail; H="$PWD/h"; CC=""; T="pwtest sd-cli"; if [ "$RUNNER_OS" = Windows ]; then H=$(cygpath -m "$H"); CC="-DCMAKE_C_COMPILER=cl.exe -DCMAKE_CXX_COMPILER=cl.exe"; T=pwtest; fi
+          git clone -q https://github.com/unslothai/stable-diffusion.cpp fk; cd fk; git checkout -q 2c9a4aa00dd0ef77bb89abdf001f7fdb8fcec1a0; git submodule update --init --recursive ggml; git submodule update --init --depth 1 thirdparty/cutlass
+          for p in scripts/unsloth/ggml-patches/*.patch; do git -C ggml apply ../$p; done
+          printf '\nadd_executable(pwtest %s/pw.cpp)\ntarget_link_libraries(pwtest PRIVATE stable-diffusion)\ntarget_compile_features(pwtest PRIVATE cxx_std_17)\n' "$H" >> CMakeLists.txt; cd ..
+          b(){ cmake --build b -j 4 --target $T > build.log 2>&1 || { tail -40 build.log; exit 1; }; mkdir -p $1; find b -type f \( -name 'pwtest*' -o -name 'sd-cli*' \) -perm -u+x -exec cp {} $1/ \; ; }
+          cmake -S fk -B b -G Ninja -DCMAKE_BUILD_TYPE=Release -DSD_BUILD_EXAMPLES=ON -DSD_SERVER_BUILD_FRONTEND=OFF -DSD_WEBP=OFF -DSD_WEBM=OFF $CC $([ "$RUNNER_OS" = Windows ] && echo "-DCMAKE_CXX_FLAGS=/bigobj /EHsc" | tr ' ' '\n' | head -1) > cmake.log 2>&1 || { tail -30 cmake.log; exit 1; }
+          b before; git -C fk apply $H/fix.patch; b after; ls before after
+          for a in before after; do echo "Z PW == $a"; ./$a/pwtest; done
+      - if: runner.os == 'Linux'
+        run: |
+          set -eo pipefail; python3 -m pip install -q --break-system-packages huggingface_hub hf_xet pillow; M=$PWD/m
+          python3 -c "from huggingface_hub import hf_hub_download as g; [print(g(r, f, local_dir='m')) for r, f in (('unsloth/Z-Image-Turbo-GGUF','z-image-turbo-Q4_K_M.gguf'),('unsloth/Qwen3-4B-GGUF','Qwen3-4B-Q4_K_M.gguf'),('Comfy-Org/z_image_turbo','split_files/vae/ae.safetensors'))]"
+          r(){ ./$1/sd-cli --diffusion-model m/z-image-turbo-Q4_K_M.gguf --llm m/Qwen3-4B-Q4_K_M.gguf --vae m/split_files/vae/ae.safetensors --cfg-scale 1 --steps 6 -W 384 -H 384 -s 42 --rng cpu -p "$3" -o out/$1_$2.png > out/$1_$2.log 2>&1 || { tail -30 out/$1_$2.log; echo "Z PW RENDER FAILED $1 $2"; }; }
+          mkdir -p out; for a in before after; do r $a plain "a red fox in fresh snow, photo"; r $a plain2 "a red fox in fresh snow, photo"; r $a compact "a (red:0.5) fox in fresh snow, photo"; r $a spaced "a (red: 0.5) fox in fresh snow, photo"; r $a lone "a red fox in fresh snow, photo 2:1)"; done
+          python3 - <<'P'
+          import hashlib, glob, os
+          from PIL import Image
+          h = {os.path.basename(f)[:-4]: hashlib.sha256(Image.open(f).convert("RGB").tobytes()).hexdigest()[:12] for f in sorted(glob.glob("out/*.png"))}
+          for k, v in h.items(): print("Z PW IMG", k, v)
+          for t, a, b in (("control: same prompt twice", "before_plain", "before_plain2"), ("plain prompt, before = after", "before_plain", "after_plain"), ("(red:0.5), before = after", "before_compact", "after_compact"), ("after: both spellings the same", "after_compact", "after_spaced"), ("before: both spellings the same", "before_compact", "before_spaced"), ("weight 0.5 changes the picture", "after_plain", "after_compact"), ("lone 2:1), before = after", "before_lone", "after_lone")): print("Z PW", t, h.get(a) == h.get(b) and a in h)
+          P
+      - uses: actions/upload-artifact@v4
+        if: always() && runner.os == 'Linux'
+        with: {name: out, path: out, retention-days: 7}
