@@ -1,0 +1,92 @@
+name: mapped weights through page-locked slots
+on: { push: { branches: [cpubench-mmap-ring] } }
+permissions: { contents: write }
+env: { SHA: 8eda82bd8b0a984112b4c000fb22564171ed9b07, CUDA_VERSION: "12.8.0" }
+defaults: { run: { shell: bash } }
+jobs:
+  cuda:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 340
+    steps:
+      - uses: actions/checkout@v4
+        with: { path: h }
+      - name: Install CUDA toolkit ${{ env.CUDA_VERSION }} (NVIDIA redist)
+        run: |
+          set -eux
+          case "$CUDA_VERSION" in
+            12.8.0) COMPONENTS="cuda_cudart:12.8.90 cuda_nvcc:12.8.93 cuda_nvrtc:12.8.93 libcublas:12.8.4.1 cuda_nvtx:12.8.90 cuda_profiler_api:12.8.90 cuda_cccl:12.8.90" ;;
+            13.3)   COMPONENTS="cuda_crt:13.3.33 cuda_cudart:13.3.29 cuda_nvcc:13.3.33 cuda_nvrtc:13.3.33 libcublas:13.5.1.27 libnvvm:13.3.33 cuda_nvtx:13.3.29 cuda_profiler_api:13.3.27 cccl:13.3.3.3.1" ;;
+            *) echo "no redist component table for CUDA $CUDA_VERSION" >&2; exit 1 ;;
+          esac
+          PREFIX="$HOME/cuda-$CUDA_VERSION"
+          mkdir -p "$PREFIX"
+          BASE="https://developer.download.nvidia.com/compute/cuda/redist"
+          for cv in $COMPONENTS; do
+            comp="${cv%:*}"; ver="${cv#*:}"
+            name="${comp}-linux-x86_64-${ver}-archive"
+            curl -fsSL --retry 3 -o comp.tar.xz "$BASE/${comp}/linux-x86_64/${name}.tar.xz"
+            tar -xf comp.tar.xz
+            cp -a "${name}/." "$PREFIX"/
+            rm -rf comp.tar.xz "${name}"
+          done
+          ln -sfn lib "$PREFIX/lib64"
+          {
+            echo "CUDA_PATH=$PREFIX"
+            echo "CUDA_HOME=$PREFIX"
+            echo "LD_LIBRARY_PATH=$PREFIX/lib:${LD_LIBRARY_PATH:-}"
+          } >> "$GITHUB_ENV"
+          echo "$PREFIX/bin" >> "$GITHUB_PATH"
+          "$PREFIX/bin/nvcc" --version
+      - name: Source with the release's patches and the two changes
+        run: |
+          set -eux
+          git config --global --add safe.directory '*'
+          git clone -q https://github.com/unslothai/stable-diffusion.cpp src; cd src; git checkout -q $SHA; git submodule update --init --recursive --depth 1 ggml
+          for p in scripts/unsloth/ggml-patches/*.patch; do git -C ggml apply "../$p"; done
+          git apply ../h/ring.patch; git apply ../h/nan.patch; git diff --stat
+      - name: CUDA build
+        run: |
+          set -euxo pipefail; cd src
+          cmake -B build -DCMAKE_BUILD_TYPE=Release -DSD_BUILD_EXAMPLES=ON -DSD_SERVER_BUILD_FRONTEND=OFF -DSD_WEBP=OFF -DSD_WEBM=OFF -DGGML_NATIVE=OFF -DSD_BUILD_SHARED_LIBS=ON -DSD_BUILD_SHARED_GGML_LIB=ON -DCMAKE_BUILD_WITH_INSTALL_RPATH=ON -DCMAKE_INSTALL_RPATH='$ORIGIN' -DSD_CUDA=ON -DCMAKE_CUDA_COMPILER="$CUDA_PATH/bin/nvcc" -DCMAKE_CUDA_ARCHITECTURES="75-real;86-real;89"
+          cmake --build build -j "$(nproc)" --target sd-cli sd-server; ls -la build/bin; echo "Z BUILT cuda"
+          cd build/bin; tar -czf ../../../ring.tar.gz sd-cli sd-server lib*.so*
+      - name: Publish as a throw-away prerelease
+        env: { GH_TOKEN: '${{ github.token }}' }
+        run: gh release upload r15b-bins ring.tar.gz -R "$GITHUB_REPOSITORY" --clobber
+  vulkan:
+    runs-on: ubuntu-24.04
+    container: ubuntu:24.04
+    timeout-minutes: 90
+    steps:
+      - name: Tools
+        run: apt-get update -q && apt-get install -y -q git cmake build-essential libvulkan-dev glslc spirv-headers python3 ca-certificates
+      - uses: actions/checkout@v4
+        with: { path: h }
+      - name: Source with the release's patches and the two changes
+        run: |
+          set -eux
+          git config --global --add safe.directory '*'
+          git clone -q https://github.com/unslothai/stable-diffusion.cpp src; cd src; git checkout -q $SHA; git submodule update --init --recursive --depth 1 ggml
+          for p in scripts/unsloth/ggml-patches/*.patch; do git -C ggml apply "../$p"; done
+          git apply ../h/ring.patch; git apply ../h/nan.patch; git diff --stat
+      - name: Vulkan build
+        run: |
+          set -eux; cd src
+          cmake -B build -DCMAKE_BUILD_TYPE=Release -DSD_BUILD_EXAMPLES=ON -DSD_SERVER_BUILD_FRONTEND=OFF -DSD_WEBP=OFF -DSD_WEBM=OFF -DGGML_NATIVE=OFF -DSD_BUILD_SHARED_LIBS=ON -DSD_BUILD_SHARED_GGML_LIB=ON -DCMAKE_BUILD_WITH_INSTALL_RPATH=ON -DSD_VULKAN=ON; cmake --build build -j "$(nproc)" --target sd-cli; build/bin/sd-cli --version; echo "Z BUILT vulkan"
+  metal:
+    runs-on: macos-15
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+        with: { path: h }
+      - name: Source with the release's patches and the two changes
+        run: |
+          set -eux
+          git config --global --add safe.directory '*'
+          git clone -q https://github.com/unslothai/stable-diffusion.cpp src; cd src; git checkout -q $SHA; git submodule update --init --recursive --depth 1 ggml
+          for p in scripts/unsloth/ggml-patches/*.patch; do git -C ggml apply "../$p"; done
+          git apply ../h/ring.patch; git apply ../h/nan.patch; git diff --stat
+      - name: Metal build
+        run: |
+          set -eux; cd src
+          cmake -B build -DCMAKE_BUILD_TYPE=Release -DSD_BUILD_EXAMPLES=ON -DSD_SERVER_BUILD_FRONTEND=OFF -DSD_WEBP=OFF -DSD_WEBM=OFF -DGGML_NATIVE=OFF -DSD_BUILD_SHARED_LIBS=ON -DSD_BUILD_SHARED_GGML_LIB=ON -DCMAKE_BUILD_WITH_INSTALL_RPATH=ON -DCMAKE_INSTALL_RPATH=@loader_path -DSD_METAL=ON -DGGML_METAL_EMBED_LIBRARY=ON -DCMAKE_OSX_DEPLOYMENT_TARGET=14.0; cmake --build build -j "$(sysctl -n hw.logicalcpu)" --target sd-cli; build/bin/sd-cli --version; echo "Z BUILT metal"

@@ -1,0 +1,26 @@
+diff --git a/src/core/cuda/convrot_kernel.h b/src/core/cuda/convrot_kernel.h
+index 04abf97a..4359f988 100644
+--- a/src/core/cuda/convrot_kernel.h
++++ b/src/core/cuda/convrot_kernel.h
+@@ -174,7 +174,7 @@ namespace SD_CUDA_NAMESPACE {
+                     }
+                     mean_var             = block_sum(mean_var, sums);
+                     const float mean     = mean_var.x / k;
+-                    const float variance = mean_var.y / k - mean * mean;
++                    const float variance = fmaxf(0.0f, mean_var.y / k - mean * mean);
+                     const float inv_std  = rsqrtf(variance + eps);
+                     for (int64_t i = tid; i < k; i += 1024) {
+                         const float normalized = __fmul_rn(__fsub_rn(src_row[i], mean), inv_std);
+diff --git a/src/core/vulkan/shaders/modulate_convrot.comp b/src/core/vulkan/shaders/modulate_convrot.comp
+index 4e85b1d0..d47652dc 100644
+--- a/src/core/vulkan/shaders/modulate_convrot.comp
++++ b/src/core/vulkan/shaders/modulate_convrot.comp
+@@ -100,7 +100,7 @@ void main() {
+             }
+             mean = sums[0].x / p.k;
+             // Match NORM's contraction even when precise propagates from the quantized output.
+-            const float variance = fma(-mean, mean, sums[0].y / p.k);
++            const float variance = max(fma(-mean, mean, sums[0].y / p.k), 0.0);
+             inv_std              = inversesqrt(variance + p.eps);
+         }
+ #endif

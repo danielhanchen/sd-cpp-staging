@@ -1,0 +1,188 @@
+diff --git a/src/model_manager.h b/src/model_manager.h
+index 82b777cd..13d58953 100644
+--- a/src/model_manager.h
++++ b/src/model_manager.h
+@@ -85,6 +85,16 @@ private:
+         std::vector<std::unique_ptr<ComputeStagingBlock>> staging_blocks;
+     };
+ 
++    // Two page-locked slots a CUDA upload of ordinary host memory (weights under --mmap) goes through.
++    struct HostUploadRing {
++        ggml_backend_buffer_t buffer    = nullptr;
++        ggml_backend_event_t events[2]  = {nullptr, nullptr};
++        size_t slot_size                = 0;
++        size_t slot                     = 0;
++        size_t used                     = 0;
++        bool failed                     = false;
++    };
++
+     struct FileReadJob {
+         std::vector<TensorState*> states;
+         std::vector<ParamsStorageBlock*> storage_blocks;
+@@ -117,6 +127,7 @@ private:
+     std::map<ggml_backend_buffer_type_t, std::vector<std::pair<ggml_backend_t, size_t>>> split_buffer_devices_;
+     std::map<uintptr_t, std::unique_ptr<PrefetchBlock>> prefetch_blocks_;
+     std::map<ggml_backend_t, ggml_backend_t> prefetch_backends_;
++    std::map<ggml_backend_t, HostUploadRing> upload_rings_;
+     // Declared before the queue so the worker stops (and lets go of the loader) before these go away.
+     std::recursive_mutex file_read_mutex_;
+     std::list<std::unique_ptr<FileReadJob>> file_read_jobs_;
+@@ -146,6 +157,10 @@ private:
+     ggml_backend_t prefetch_backend_for(ggml_backend_t compute_backend);
+     bool populate_prefetch_block(PrefetchBlock& block);
+     void synchronize_prefetch_block(PrefetchBlock& block);
++    HostUploadRing* upload_ring_for(ggml_backend_t transfer_backend, const ggml_tensor* source);
++    void finish_upload_slot(ggml_backend_t transfer_backend, HostUploadRing& ring);
++    void upload_through_ring(ggml_backend_t transfer_backend, HostUploadRing& ring, const ggml_tensor* source, ggml_tensor* target);
++    void release_upload_rings();
+     void free_prefetch_block(PrefetchBlock& block);
+     void clear_all_prefetched_params();
+     void release_prefetch();
+diff --git a/src/model_manager_prefetch.cpp b/src/model_manager_prefetch.cpp
+index 2237331b..b6d43e61 100644
+--- a/src/model_manager_prefetch.cpp
++++ b/src/model_manager_prefetch.cpp
+@@ -1,6 +1,8 @@
+ #include "model_manager.h"
+ 
+ #include <algorithm>
++#include <cstdlib>
++#include <cstring>
+ #include <system_error>
+ #include <unordered_set>
+ #include <utility>
+@@ -159,6 +161,97 @@ bool ModelManager::populate_prefetch_block(PrefetchBlock& block) {
+     return true;
+ }
+ 
++// An asynchronous CUDA copy from memory that is not page-locked holds the calling thread for the whole transfer, so
++// weights under --mmap are copied through page-locked slots. Weights in the device's own host buffer never come here.
++// The slots follow leejet/stable-diffusion.cpp's WeightTransfer::submit_host_staged. SD_MMAP_UPLOAD_RING=0 turns it off.
++ModelManager::HostUploadRing* ModelManager::upload_ring_for(ggml_backend_t transfer_backend, const ggml_tensor* source) {
++    static const bool enabled = [] {
++        const char* v = std::getenv("SD_MMAP_UPLOAD_RING");
++        return v == nullptr || !(v[0] == '0' && v[1] == '\0');
++    }();
++    constexpr size_t SLOT_BYTES = 64ULL * 1024ULL * 1024ULL;
++    if (!enabled || !sd_backend_is(transfer_backend, "CUDA") || ggml_nbytes(source) == 0) {
++        return nullptr;
++    }
++    ggml_backend_dev_t device            = ggml_backend_get_device(transfer_backend);
++    ggml_backend_buffer_type_t host_type = ggml_backend_dev_host_buffer_type(device);
++    if (host_type == nullptr || ggml_backend_buffer_get_type(source->buffer) == host_type) {
++        return nullptr;
++    }
++    HostUploadRing& ring = upload_rings_[transfer_backend];
++    if (ring.buffer == nullptr && !ring.failed) {
++        ring.slot_size = SLOT_BYTES;
++        ring.buffer    = ggml_backend_buft_alloc_buffer(host_type, 2 * SLOT_BYTES);
++        // CUDA's host allocator falls back to ordinary memory without an error.
++        if (ring.buffer != nullptr && ggml_backend_buffer_get_type(ring.buffer) != host_type) {
++            ggml_backend_buffer_free(ring.buffer);
++            ring.buffer = nullptr;
++        }
++        ring.failed = ring.buffer == nullptr;
++        if (!ring.failed) {
++            LOG_DEBUG("model manager uploads mapped weights to %s through two %zu MB page-locked slots",
++                      ggml_backend_name(transfer_backend), SLOT_BYTES >> 20);
++        }
++    }
++    return ring.failed ? nullptr : &ring;
++}
++
++// Queues the end of the current slot's copies and moves on to the other slot.
++void ModelManager::finish_upload_slot(ggml_backend_t transfer_backend, HostUploadRing& ring) {
++    if (ring.used == 0) {
++        return;
++    }
++    ggml_backend_event_t& event = ring.events[ring.slot];
++    if (event == nullptr) {
++        event = ggml_backend_event_new(ggml_backend_get_device(transfer_backend));
++    }
++    if (event != nullptr) {
++        ggml_backend_event_record(event, transfer_backend);
++    } else {
++        ggml_backend_synchronize(transfer_backend);
++    }
++    ring.slot = 1 - ring.slot;
++    ring.used = 0;
++}
++
++void ModelManager::upload_through_ring(ggml_backend_t transfer_backend,
++                                       HostUploadRing& ring,
++                                       const ggml_tensor* source,
++                                       ggml_tensor* target) {
++    const char* data   = static_cast<const char*>(source->data);
++    const size_t bytes = ggml_nbytes(source);
++    for (size_t offset = 0; offset < bytes;) {
++        if (ring.used == ring.slot_size) {
++            finish_upload_slot(transfer_backend, ring);
++        }
++        if (ring.used == 0 && ring.events[ring.slot] != nullptr) {
++            ggml_backend_event_synchronize(ring.events[ring.slot]);  // the slot's last copies must be done
++        }
++        const size_t n = std::min(bytes - offset, ring.slot_size - ring.used);
++        char* slot     = static_cast<char*>(ggml_backend_buffer_get_base(ring.buffer)) + ring.slot * ring.slot_size + ring.used;
++        std::memcpy(slot, data + offset, n);
++        ggml_backend_tensor_set_async(transfer_backend, target, slot, offset, n);
++        ring.used = std::min(ring.slot_size, ring.used + GGML_PAD(n, 64));
++        offset += n;
++    }
++}
++
++void ModelManager::release_upload_rings() {
++    for (auto& entry : upload_rings_) {
++        HostUploadRing& ring = entry.second;
++        if (ring.buffer != nullptr) {
++            ggml_backend_synchronize(entry.first);
++            ggml_backend_buffer_free(ring.buffer);
++        }
++        for (ggml_backend_event_t event : ring.events) {
++            if (event != nullptr) {
++                ggml_backend_event_free(event);
++            }
++        }
++    }
++    upload_rings_.clear();
++}
++
+ void ModelManager::submit_prefetched_params(uintptr_t owner_id) {
+     auto existing = prefetch_blocks_.find(owner_id);
+     if (existing == prefetch_blocks_.end() || existing->second->submitted) {
+@@ -166,11 +259,17 @@ void ModelManager::submit_prefetched_params(uintptr_t owner_id) {
+     }
+     auto& block     = *existing->second;
+     block.submitted = true;
++    HostUploadRing* used_ring = nullptr;
+     for (const auto& staging_block : block.staging_blocks) {
+         for (const auto& pair : staging_block->staged_tensors) {
+             TensorState* state          = pair.first;
+             ggml_tensor* staging_tensor = pair.second;
+             if (ggml_backend_buffer_is_host(state->tensor->buffer)) {
++                if (HostUploadRing* ring = upload_ring_for(block.transfer_backend, state->tensor)) {
++                    upload_through_ring(block.transfer_backend, *ring, state->tensor, staging_tensor);
++                    used_ring = ring;
++                    continue;
++                }
+                 ggml_backend_tensor_set_async(block.transfer_backend,
+                                               staging_tensor,
+                                               state->tensor->data,
+@@ -185,6 +284,10 @@ void ModelManager::submit_prefetched_params(uintptr_t owner_id) {
+         }
+     }
+ 
++    if (used_ring != nullptr) {
++        finish_upload_slot(block.transfer_backend, *used_ring);
++    }
++
+     ggml_backend_dev_t device = ggml_backend_get_device(block.transfer_backend);
+     block.event               = ggml_backend_event_new(device);
+     if (block.event != nullptr) {
+@@ -371,6 +474,7 @@ void ModelManager::clear_all_prefetched_params() {
+ 
+ void ModelManager::release_prefetch() {
+     clear_all_prefetched_params();
++    release_upload_rings();
+     for (auto& entry : prefetch_backends_) {
+         if (entry.second != nullptr) {
+             ggml_backend_free(entry.second);
