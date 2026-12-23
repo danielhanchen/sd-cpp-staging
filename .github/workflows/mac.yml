@@ -1,0 +1,72 @@
+name: mac-release-build
+on: { push: { branches: [cpubench-mac-release] } }
+permissions: { contents: read }
+env: { SHA: 655869e771c24f97ae1d0a7dc20ca89869b188ff, TAG: master-982-test-u655869e }
+jobs:
+  mac:
+    name: ${{ matrix.label }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { label: Darwin-macOS-arm64, runner: macos-15, arch: arm64, dt: "14.0", defines: "-DSD_METAL=ON -DGGML_METAL_EMBED_LIBRARY=ON -DGGML_BLAS=ON -DGGML_BLAS_VENDOR=Apple -DCMAKE_OSX_DEPLOYMENT_TARGET=14.0" }
+          - { label: Darwin-macOS-x86_64, runner: macos-15-intel, arch: x86_64, dt: "13.3", defines: "-DSD_METAL=OFF -DGGML_METAL=OFF -DGGML_BLAS=OFF -DCMAKE_OSX_DEPLOYMENT_TARGET=13.3" }
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 100
+    steps:
+      - uses: actions/checkout@v4
+        with: { path: h }
+      - name: Source with the release's patches
+        run: |
+          set -eux
+          sw_vers; xcodebuild -version | head -1
+          git clone -q https://github.com/unslothai/stable-diffusion.cpp src; cd src; git checkout -q $SHA; git submodule update --init --recursive --depth 1 ggml
+          for p in scripts/unsloth/ggml-patches/*.patch; do git -C ggml apply "../$p"; done
+          cp -R ../src ../src_test
+      - name: Release build
+        run: |
+          set -eux
+          cd src
+          cmake -B build -DCMAKE_BUILD_TYPE=Release -DSD_BUILD_EXAMPLES=ON -DSD_SERVER_BUILD_FRONTEND=OFF -DSD_WEBP=OFF -DSD_WEBM=OFF -DGGML_NATIVE=OFF -DGIT_EXE= -DSDCPP_BUILD_VERSION=$TAG -DSDCPP_BUILD_COMMIT=$SHA \
+            -DSD_BUILD_SHARED_LIBS=ON -DCMAKE_BUILD_WITH_INSTALL_RPATH=ON -DCMAKE_INSTALL_RPATH=@loader_path ${{ matrix.defines }}
+          cmake --build build --config Release -j "$(sysctl -n hw.logicalcpu)" --target sd-cli sd-server
+          echo "Z BUILT ${{ matrix.label }}"
+      - name: Load gate and packaging
+        env: { LABEL: "${{ matrix.label }}", COMMIT: 655869e771c24f97ae1d0a7dc20ca89869b188ff, SOURCE_REPO: unslothai/stable-diffusion.cpp }
+        run: |
+          set -eux
+          bash src/scripts/unsloth/assert_macho_minos.sh src/build/bin ${{ matrix.arch }} ${{ matrix.dt }}
+          BIN_DIR=$PWD/src/build/bin OUT_DIR=$PWD/dist LICENSE_FILE=$PWD/src/LICENSE GGML_LICENSE_FILE=$PWD/src/ggml/LICENSE python3 src/scripts/unsloth/package_bundle.py
+          ls -la dist; mkdir b; ditto -x -k dist/*.zip b; "$(find b -name sd-cli | head -1)" --version
+          echo "Z PACKED ${{ matrix.label }}"
+      - name: RoPE kernel against double precision
+        if: matrix.arch == 'arm64'
+        run: |
+          set -eux
+          python3 h/count.py src_test rope; mkdir t; cp h/rope_exact.cpp t/; cp h/rope_CMakeLists.txt t/CMakeLists.txt
+          cmake -S t -B tb -DSD_SRC=$PWD/src_test -DCMAKE_BUILD_TYPE=Release > cfg.log 2>&1 || { tail -40 cfg.log; exit 1; }
+          cmake --build tb -j 3 --target rope_exact > bld.log 2>&1 || { grep -A5 error bld.log | head -60; exit 1; }
+          set -o pipefail; "$(find tb -name rope_exact -type f | head -1)" 2> err.txt | sed 's/^/Z ROPE /'; grep -E "CI_" err.txt | sed 's/^/Z /'
+      - name: Short render from the packed bundle, Metal against CPU
+        if: matrix.arch == 'arm64' && !cancelled()
+        run: |
+          set -eux
+          python3 -m venv v; v/bin/pip install -q huggingface_hub numpy pillow
+          v/bin/python - <<'P'
+          import subprocess, time, glob, numpy as np
+          from huggingface_hub import hf_hub_download as g
+          from PIL import Image
+          dl = lambda r, f: g(r, f, local_dir="m")
+          a = ["--diffusion-model", dl("unsloth/FLUX.2-klein-4B-GGUF", "flux-2-klein-4b-Q4_K_M.gguf"), "--llm", dl("unsloth/Qwen3-4B-GGUF", "Qwen3-4B-Q4_K_M.gguf"), "--vae", dl("Comfy-Org/flux2-dev", "split_files/vae/flux2-vae.safetensors"), "--cfg-scale", "1", "--steps", "4", "-W", "384", "-H", "384", "-s", "42", "--rng", "cpu", "-p", "a red fox in the snow, 35mm photo", "-v"]
+          exe = glob.glob("b/**/sd-cli", recursive=True)[0]; I = {}
+          for n, x in (("metal", []), ("metal2", []), ("cpu", ["--backend", "cpu"])):
+              t = time.time(); p = subprocess.run([exe, *a, *x, "-o", n + ".png"], capture_output=True, text=True); o = p.stdout + p.stderr; open(n + ".log", "w").write(o)
+              print("Z RENDER", n, "rc", p.returncode, "%.0f s" % (time.time() - t), [l[:160] for l in o.splitlines() if "RoPE" in l or "failed" in l.lower()][:6], flush=True)
+              if p.returncode: print(o[-2500:]); raise SystemExit(1)
+              I[n] = np.asarray(Image.open(n + ".png").convert("RGB")).astype(float)
+          q = lambda x, y: 99.0 if (d := ((I[x] - I[y]) ** 2).mean()) == 0 else 10 * np.log10(255 ** 2 / d)
+          print("Z PSNR metal/metal2 %.2f metal/cpu %.2f dB, picture std %.1f" % (q("metal", "metal2"), q("metal", "cpu"), I["metal"].std()))
+          P
+      - uses: actions/upload-artifact@v4
+        if: always() && matrix.arch == 'arm64'
+        with: { name: mac, path: "*.png\n*.log\nerr.txt", retention-days: 5 }
