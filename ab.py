@@ -8,7 +8,7 @@ for k, src in (("H", B), ("Z0", B), ("Z1", F)):
     d = Path("run_" + k).resolve(); shutil.copytree(src, d, symlinks=True); dirs[k] = d
     if k == "H": [f.unlink() for f in d.glob(f"{pre}ggml-cpu-*{ext}") if f.name != f"{pre}ggml-cpu-haswell{ext}"]
 def env(k): return dict({a: b for a, b in os.environ.items() if "TOKEN" not in a}, LD_LIBRARY_PATH=str(dirs[k]))
-def lib(k): y = subprocess.run([str(dirs[k] / ("sd-cli" + X)), "-m", "none.gguf", "-p", "x", "-v"], cwd=dirs[k], env=env(k), capture_output=True, text=True, errors="replace"); return (re.findall(r"ggml-cpu-(\w+)", y.stdout + y.stderr) or ["?"])[0]
+def lib(k): y = subprocess.run([str(dirs[k] / ("sd-cli" + X)), "-m", "none.gguf", "-p", "x", "-v"], cwd=dirs[k], env=env(k), capture_output=True, text=True, errors="replace"); return (re.findall(r"loaded CPU backend from .*ggml-cpu-(\w+)", y.stdout + y.stderr) or ["?"])[0]
 L = {k: lib(k) for k in dirs}; P("libraries", L)
 if L["Z0"] != L["Z1"] or L["H"] != "haswell" or L["Z0"] in ("haswell", "alderlake", "sandybridge", "sse42", "x64", "?", "ivybridge", "piledriver"): P("no AVX-512 library on this CPU: nothing measured"); sys.exit(0)
 ncpu = os.cpu_count(); core = int(subprocess.run(["powershell", "-c", "(Get-CimInstance Win32_Processor | Measure-Object -Sum NumberOfCores).Sum"], capture_output=True, text=True).stdout) if NT else len({Path(f"/sys/devices/system/cpu/cpu{c}/topology/thread_siblings_list").read_text() for c in os.sched_getaffinity(0)})
@@ -36,7 +36,7 @@ def go(c, k, nt, tag):
     o = out / f"{c}_{k}.png"; o.unlink(missing_ok=True); a = args(c); t = time.time()
     r = subprocess.run([str(dirs[k] / ("sd-cli" + X)), *a, "--sampling-method", "euler", "-W", "512", "-H", "512", "-s", "42", "--rng", "cpu", "--threads", str(nt), "-p", "a red fox sitting in fresh snow at dawn, detailed fur, soft golden light, 35mm photo", "-o", str(o), "-v"], cwd=dirs[k], env=env(k), capture_output=True, text=True, errors="replace"); w = time.time() - t; y = r.stdout + r.stderr
     def q(p): v = [float(m[1]) / (1000 if m[2] == "ms" else 1) for m in re.finditer(p, y)]; return round(sum(v), 2) if v else None
-    z = dict(model=c, arm=k, threads=nt, tag=tag, rc=r.returncode, wall=round(w, 2), sampling=q(r"\] sampling completed, taking ([0-9.]+) ?(m?s)"), vae=q(r"decode_first_stage completed, taking ([0-9.]+) ?(m?s)"), png=hashlib.sha256(o.read_bytes()).hexdigest()[:12] if o.exists() else y[-300:], lib=(re.findall(r"ggml-cpu-(\w+)", y) or ["?"])[0]); print(json.dumps(z), flush=True)
+    z = dict(model=c, arm=k, threads=nt, tag=tag, rc=r.returncode, wall=round(w, 2), sampling=q(r"\] sampling completed, taking ([0-9.]+) ?(m?s)"), vae=q(r"decode_first_stage completed, taking ([0-9.]+) ?(m?s)"), png=hashlib.sha256(o.read_bytes()).hexdigest()[:12] if o.exists() else y[-300:], lib=(re.findall(r"loaded CPU backend from .*ggml-cpu-(\w+)", y) or ["?"])[0]); print(json.dumps(z), flush=True)
     if tag != "warm": rec.append(z); (out / "out.json").write_text(json.dumps(dict(cpu=cpu, sys=SYS, libs=L, runs=rec)))
 for c in ("sd15-f16", "sd15-q8_0", "sd15-q3_K", "klein-Q4_K_M"):
     go(c, "H", MODES[-1], "warm")
