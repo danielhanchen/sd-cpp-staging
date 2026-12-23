@@ -1,0 +1,42 @@
+name: r14ops
+on:
+  push:
+    branches: ['cpubench-r14ops']
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: windows-2022
+    timeout-minutes: 120
+    defaults: {run: {shell: bash}}
+    env: {MSYS2_ARG_CONV_EXCL: '*'}
+    steps:
+      - run: git config --global core.autocrlf false; git config --global core.longpaths true
+      - uses: actions/checkout@v4
+        with: {path: h}
+      - uses: ilammy/msvc-dev-cmd@0b201ec74fa43914dc39ae48a89fd1d8cb592756
+      - run: |
+          set -eo pipefail; H=$(cygpath -m "$PWD/h")
+          git clone -q https://github.com/unslothai/stable-diffusion.cpp fk; cd fk; git checkout -q 64c916ac219d3ee59823ce3e02294d442d3af04b
+          git submodule update --init --recursive ggml; git submodule update --init --depth 1 thirdparty/cutlass; rm scripts/unsloth/ggml-patches/0008*
+          for p in scripts/unsloth/ggml-patches/*.patch; do git -C ggml apply ../$p; done; cd ..
+          printf 'add_executable(opbench %s/opbench.cpp)\ntarget_link_libraries(opbench PRIVATE ggml)\ntarget_compile_features(opbench PRIVATE cxx_std_17)\nset_target_properties(opbench PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin")\n' "$H" >> fk/ggml/CMakeLists.txt
+          cmake -S fk -B b -G Ninja -DCMAKE_BUILD_TYPE=Release -DSD_BUILD_EXAMPLES=ON -DSD_SERVER_BUILD_FRONTEND=OFF -DSD_WEBP=OFF -DSD_WEBM=OFF -DCMAKE_C_COMPILER=cl.exe -DCMAKE_CXX_COMPILER=cl.exe '-DCMAKE_CXX_FLAGS=/bigobj /EHsc' -DGGML_NATIVE=OFF -DSD_BUILD_SHARED_LIBS=ON -DSD_BUILD_SHARED_GGML_LIB=ON -DBUILD_SHARED_LIBS=ON -DGGML_BACKEND_DL=ON -DGGML_CPU_ALL_VARIANTS=ON > cmake.log 2>&1 || { tail -30 cmake.log; exit 1; }
+          cmake --build b -j 4 --target opbench sd-cli ggml-cpu-haswell ggml-cpu-icelake > build.log 2>&1 || { tail -60 build.log; exit 1; }; ls b/bin; mkdir kit; cp b/bin/*.dll b/bin/*.exe kit/; tar -czf kit.tgz kit; echo "Z BUILD OK"
+      - uses: actions/upload-artifact@v4
+        with: {name: kit, path: kit.tgz, retention-days: 14}
+  ops:
+    needs: build
+    runs-on: windows-2022
+    timeout-minutes: 90
+    strategy: {fail-fast: false, matrix: {rep: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]}}
+    defaults: {run: {shell: bash}}
+    steps:
+      - uses: actions/checkout@v4
+        with: {path: h}
+      - run: C=$(powershell -c "(Get-CimInstance Win32_Processor).Name"); echo "$C"; case "$C" in *9V74*) echo RUN=1 >> "$GITHUB_ENV";; *) echo "not Zen 4";; esac
+      - if: env.RUN == '1'
+        uses: actions/download-artifact@v4
+        with: {name: kit}
+      - if: env.RUN == '1'
+        run: tar -xzf kit.tgz; python -u h/ops.py kit
