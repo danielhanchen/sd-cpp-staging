@@ -41,7 +41,7 @@ jobs:
         run: |
           set -eux
           git config --global --add safe.directory '*'
-          git clone -q https://github.com/unslothai/stable-diffusion.cpp src; cd src; git checkout -q $SHA; git submodule update --init --recursive --depth 1 ggml
+          git clone -q https://github.com/unslothai/stable-diffusion.cpp src; cd src; git checkout -q $SHA; git submodule update -q --init --recursive --depth 1
           for p in scripts/unsloth/ggml-patches/*.patch; do git -C ggml apply "../$p"; done
           git apply ../h/ring.patch; git apply ../h/nan.patch; git diff --stat
       - name: CUDA build
@@ -66,27 +66,10 @@ jobs:
         run: |
           set -eux
           git config --global --add safe.directory '*'
-          git clone -q https://github.com/unslothai/stable-diffusion.cpp src; cd src; git checkout -q $SHA; git submodule update --init --recursive --depth 1 ggml
+          git clone -q https://github.com/unslothai/stable-diffusion.cpp src; cd src; git checkout -q $SHA; git submodule update -q --init --recursive --depth 1
           for p in scripts/unsloth/ggml-patches/*.patch; do git -C ggml apply "../$p"; done
           git apply ../h/ring.patch; git apply ../h/nan.patch; git diff --stat
       - name: Vulkan build
         run: |
           set -eux; cd src
-          cmake -B build -DCMAKE_BUILD_TYPE=Release -DSD_BUILD_EXAMPLES=ON -DSD_SERVER_BUILD_FRONTEND=OFF -DSD_WEBP=OFF -DSD_WEBM=OFF -DGGML_NATIVE=OFF -DSD_BUILD_SHARED_LIBS=ON -DSD_BUILD_SHARED_GGML_LIB=ON -DCMAKE_BUILD_WITH_INSTALL_RPATH=ON -DSD_VULKAN=ON; cmake --build build -j "$(nproc)" --target sd-cli; build/bin/sd-cli --version; echo "Z BUILT vulkan"
-  metal:
-    runs-on: macos-15
-    timeout-minutes: 90
-    steps:
-      - uses: actions/checkout@v4
-        with: { path: h }
-      - name: Source with the release's patches and the two changes
-        run: |
-          set -eux
-          git config --global --add safe.directory '*'
-          git clone -q https://github.com/unslothai/stable-diffusion.cpp src; cd src; git checkout -q $SHA; git submodule update --init --recursive --depth 1 ggml
-          for p in scripts/unsloth/ggml-patches/*.patch; do git -C ggml apply "../$p"; done
-          git apply ../h/ring.patch; git apply ../h/nan.patch; git diff --stat
-      - name: Metal build
-        run: |
-          set -eux; cd src
-          cmake -B build -DCMAKE_BUILD_TYPE=Release -DSD_BUILD_EXAMPLES=ON -DSD_SERVER_BUILD_FRONTEND=OFF -DSD_WEBP=OFF -DSD_WEBM=OFF -DGGML_NATIVE=OFF -DSD_BUILD_SHARED_LIBS=ON -DSD_BUILD_SHARED_GGML_LIB=ON -DCMAKE_BUILD_WITH_INSTALL_RPATH=ON -DCMAKE_INSTALL_RPATH=@loader_path -DSD_METAL=ON -DGGML_METAL_EMBED_LIBRARY=ON -DCMAKE_OSX_DEPLOYMENT_TARGET=14.0; cmake --build build -j "$(sysctl -n hw.logicalcpu)" --target sd-cli; build/bin/sd-cli --version; echo "Z BUILT metal"
+          cmake -B build -DCMAKE_BUILD_TYPE=Release -DSD_BUILD_EXAMPLES=ON -DSD_SERVER_BUILD_FRONTEND=OFF -DSD_WEBP=OFF -DSD_WEBM=OFF -DGGML_NATIVE=OFF -DSD_BUILD_SHARED_LIBS=ON -DSD_BUILD_SHARED_GGML_LIB=ON -DCMAKE_BUILD_WITH_INSTALL_RPATH=ON -DCMAKE_INSTALL_RPATH='$ORIGIN' -DSD_VULKAN=ON; cmake --build build -j "$(nproc)" --target sd-cli; build/bin/sd-cli --version; echo "Z BUILT vulkan"
