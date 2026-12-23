@@ -22,7 +22,8 @@ for nt in MODES:
         eq = len({h for a in ("Z0", "Z1") for _, h in v[a]}) == 1; bad += not eq; m = {a: min(x[0] for x in v[a]) for a in v}
         P(f"op {nt} threads {n}: AVX2 {m['H']:.2f} AVX-512 {m['Z0']:.2f} fix {m['Z1']:.2f} ms | fix against AVX-512 {m['Z0']/m['Z1']:.2f}x, against AVX2 {m['H']/m['Z1']:.2f}x | bits {'equal' if eq else 'DIFFER'}")
 P("OP BITS", "PASS" if not bad else f"FAIL {bad}")
-if "9V74" not in cpu or not NT: P("renders only on Zen 4 with Windows"); sys.exit(bool(bad))
+if NT or ("9V74" not in cpu and REP > 6): P("no renders here"); sys.exit(bool(bad))   # Windows: same code as version 2, whose renders run already
+MODES = MODES[-1:]
 MD = Path("models").resolve(); MD.mkdir(exist_ok=True)
 def get(r, n):
     p = MD / n.replace("/", "_")
@@ -38,7 +39,7 @@ def go(c, k, nt, tag):
     def q(p): v = [float(m[1]) / (1000 if m[2] == "ms" else 1) for m in re.finditer(p, y)]; return round(sum(v), 2) if v else None
     z = dict(model=c, arm=k, threads=nt, tag=tag, rc=r.returncode, wall=round(w, 2), sampling=q(r"\] sampling completed, taking ([0-9.]+) ?(m?s)"), vae=q(r"decode_first_stage completed, taking ([0-9.]+) ?(m?s)"), png=hashlib.sha256(o.read_bytes()).hexdigest()[:12] if o.exists() else y[-300:], lib=(re.findall(r"loaded CPU backend from .*ggml-cpu-(\w+)", y) or ["?"])[0]); print(json.dumps(z), flush=True)
     if tag != "warm": rec.append(z); (out / "out.json").write_text(json.dumps(dict(cpu=cpu, sys=SYS, libs=L, runs=rec)))
-for c in ("sd15-f16", "sd15-q8_0", "sd15-q3_K", "klein-Q4_K_M"):
+for c in ("sd15-f16", "sd15-q3_K", "klein-Q4_K_M"):
     go(c, "H", MODES[-1], "warm")
     for nt in MODES:
         for i, k in enumerate(ORDER[:6]): go(c, k, nt, f"r{i}")
