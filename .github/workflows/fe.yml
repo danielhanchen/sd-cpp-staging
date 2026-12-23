@@ -1,0 +1,22 @@
+name: Studio frontend tests
+on:
+  push:
+    branches: ['cpubench-prompt-fe']
+permissions:
+  contents: read
+jobs:
+  fe:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    strategy: {fail-fast: false, matrix: {arm: [base, head]}}
+    steps:
+      - uses: actions/checkout@v4
+        with: {path: h}
+      - uses: actions/setup-node@v4
+        with: {node-version: 24}
+      - run: |
+          git clone -q --depth 1 https://github.com/unslothai/unsloth u 2>/dev/null; cd u; git fetch -q --depth 1 origin 954f0ac4f5c33b25265ade9bf22b3322e5f42469; git checkout -q FETCH_HEAD
+          [ ${{ matrix.arm }} = head ] && git apply ../h/studio.patch; git diff --stat | tail -1
+          cd studio/frontend; npm ci --no-audit --no-fund > ../npm.log 2>&1 || { tail -30 ../npm.log; exit 1; }
+          npm run typecheck > ../tc.log 2>&1; echo "Z FE ${{ matrix.arm }} typecheck rc $?"; grep -E 'error TS' ../tc.log | head
+          npm test > ../t.log 2>&1; echo "Z FE ${{ matrix.arm }} tests rc $?"; grep -E '^ℹ (tests|pass|fail) ' ../t.log | sed 's/^/Z FE /'; grep -E '^✖ ' ../t.log | sort -u | sed 's/^/Z FE /' | cut -c1-200 | head -40; true

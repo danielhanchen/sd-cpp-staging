@@ -1,0 +1,348 @@
+diff --git a/studio/backend/core/inference/sd_cpp_backend.py b/studio/backend/core/inference/sd_cpp_backend.py
+index 55f81988dd1..152f33d2b85 100644
+--- a/studio/backend/core/inference/sd_cpp_backend.py
++++ b/studio/backend/core/inference/sd_cpp_backend.py
+@@ -726,6 +726,24 @@ def sd_cpp_supports_sage_attn(binary: Optional[str]) -> bool:
+     return text is not None and "--sage-attn" in text
+ 
+ 
++# Builds whose --prompt help says so give LLM text encoders the prompt as typed; older ones weight it for every model.
++_LITERAL_LLM_PROMPT_HELP = "LLM text encoders read it as typed"
++LLM_PROMPT_WEIGHTS_ENV = "SD_LLM_PROMPT_WEIGHTS"
++# sd.cpp has always sent these the prompt as typed.
++_NEVER_WEIGHTED_FAMILIES = frozenset({"moss-image", "minimax-h3-image"})
++
++
++def sd_cpp_weights_prompt(family: Any, binary: Optional[str]) -> bool:
++    """Whether ``binary`` reads (word:1.2), [word] and BREAK in this family's prompts as weights, not as text."""
++    if getattr(family, "name", None) in _NEVER_WEIGHTED_FAMILIES:
++        return False
++    slots = {entry[2] for entry in getattr(family, "sd_cpp_text_encoders", ())}
++    if not slots & {"llm", "qwen2vl"} or os.environ.get(LLM_PROMPT_WEIGHTS_ENV) == "1":
++        return True
++    text = _sd_cpp_probe_output(binary, "--help") if binary else None
++    return text is None or _LITERAL_LLM_PROMPT_HELP not in text
++
++
+ def sd_cpp_lists_accelerator_device(binary: Optional[str]) -> bool:
+     """Unreadable output does not mean no GPU; only a CPU-only listing or no binary returns False."""
+     if not binary:
+@@ -3852,8 +3870,6 @@ _UNREAD_LOADING_CARD = object()
+ class SdCppDiffusionBackend:
+     """Native sd.cpp backend with the diffusers ``DiffusionBackend`` method surface."""
+ 
+-    # sd.cpp parses A1111 attention syntax ((word:1.2), [word]) in every prompt; it cannot be turned off.
+-    parses_prompt_attention = True
+     # Class-level defaults so an instance built with ``__new__`` answers before any load ran.
+     _loading_cards = None
+     _committed_loading_card: Optional[str] = None
+@@ -3987,6 +4003,16 @@ class SdCppDiffusionBackend:
+             self._resolved_accelerator(card), self._loading_family, card
+         )
+ 
++    @property
++    def parses_prompt_attention(self) -> bool:
++        """Whether the loaded model's prompts go through sd.cpp's A1111 attention syntax, which has no off switch per
++        request. True with nothing loaded: older builds do so for every model."""
++        state = getattr(self, "_state", None)
++        if state is None:
++            return True
++        binary = getattr(state.server, "binary", None) or getattr(self._engine, "binary", None)
++        return sd_cpp_weights_prompt(state.family, binary)
++
+     def _resolve_engine(self) -> SdCppEngine:
+         """The SdCppEngine, installing the binary on first use. Raises if unusable."""
+         if self._engine is not None and self._engine.is_available():
+@@ -6781,6 +6807,7 @@ class SdCppDiffusionBackend:
+             "prompt_hint": state.family.prompt_hint,
+             # "server" = resident sd-server (load once); "oneshot" = legacy per-image sd-cli.
+             "native_mode": state.mode,
++            "parses_prompt_attention": self.parses_prompt_attention,
+             # txt2img always; reference and edit only where this build and its loaded assets run them.
+             "workflows": workflows,
+             "conditioning": conditioning,
+diff --git a/studio/backend/models/inference.py b/studio/backend/models/inference.py
+index 3ea540f27b1..cdf6d1e91d8 100644
+--- a/studio/backend/models/inference.py
++++ b/studio/backend/models/inference.py
+@@ -7096,6 +7096,11 @@ class DiffusionStatusResponse(BaseModel):
+         description = "Native sd.cpp execution mode: server (resident sd-server) | oneshot "
+         "(per-image sd-cli) | null (diffusers engine)",
+     )
++    parses_prompt_attention: Optional[bool] = Field(
++        None,
++        description = "Native sd.cpp engine only: whether it reads (word:1.2) and [word] in the loaded model's prompts "
++        "as weights (true) or as plain text (false). Null on the other engines and when nothing is loaded.",
++    )
+     fallback_reason: Optional[str] = Field(
+         None,
+         description = "Why diffusers was chosen over the native sd.cpp engine (null when none)",
+diff --git a/studio/backend/routes/inference.py b/studio/backend/routes/inference.py
+index 95ca6641a20..8c842ea4937 100644
+--- a/studio/backend/routes/inference.py
++++ b/studio/backend/routes/inference.py
+@@ -59538,10 +59538,10 @@ def _sd_controls_kwargs(generate: Any, request: Any) -> dict:
+     if controls.prompt_weighting is False and getattr(
+         getattr(generate, "__self__", None), "parses_prompt_attention", False
+     ):
+-        # sd.cpp reads (word:1.5) itself, so the prompt would still render weighted.
++        # sd.cpp reads (word:1.5) itself for this model, so the prompt would still render weighted.
+         raise ValueError(
+             "Turning prompt weighting off is supported on the diffusers engine only: the native "
+-            "sd.cpp engine always reads (word:1.2) attention syntax."
++            "sd.cpp engine always reads (word:1.2) attention syntax for this model."
+         )
+     return {}
+ 
+diff --git a/studio/backend/tests/test_diffusion_sd_controls.py b/studio/backend/tests/test_diffusion_sd_controls.py
+index 9b239c409fc..522c0f82c51 100644
+--- a/studio/backend/tests/test_diffusion_sd_controls.py
++++ b/studio/backend/tests/test_diffusion_sd_controls.py
+@@ -647,6 +647,62 @@ def test_route_refuses_weighting_off_on_an_engine_that_parses_attention():
+     )
+ 
+ 
++_NEW_HELP = "-p, --prompt <string>  the prompt to render (LLM text encoders read it as typed, SD_LLM_PROMPT_WEIGHTS=1 ..."
++
++
++@pytest.mark.parametrize(
++    ("family", "old", "new"),
++    [
++        ("z-image", True, False),
++        ("flux.2-klein", True, False),
++        ("flux.2-dev", True, False),
++        ("flux.3-klein", True, False),
++        ("qwen-image", True, False),
++        ("qwen-image-edit", True, False),
++        ("qwen-image-2.1", True, False),
++        ("krea-2", True, False),
++        ("flux.1", True, True),
++        ("flux.1-kontext", True, True),
++        ("moss-image", False, False),
++        ("minimax-h3-image", False, False),
++    ],
++)
++def test_native_prompt_weighting_follows_the_model_and_the_engine_build(
++    monkeypatch, family, old, new
++):
++    from core.inference import sd_cpp_backend as bk
++    from core.inference.diffusion_families import _FAMILIES
++    from routes.inference import _sd_controls_kwargs
++
++    fam = next(f for f in _FAMILIES if f.name == family)
++    off = SimpleNamespace(
++        prompt_weighting = False,
++        clip_skip = None,
++        cfg_rescale = None,
++        variation_seed = None,
++        variation_strength = None,
++    )
++    monkeypatch.delenv("SD_LLM_PROMPT_WEIGHTS", raising = False)
++    native = bk.SdCppDiffusionBackend.__new__(bk.SdCppDiffusionBackend)
++    native._engine = SimpleNamespace(binary = "sd-cli")
++    native._state = SimpleNamespace(family = fam, server = None)
++    for help_text, weights in (
++        ("--prompt  the prompt to render", old),
++        (None, old),
++        (_NEW_HELP, new),
++    ):
++        monkeypatch.setattr(bk, "_sd_cpp_probe_output", lambda *a, _t = help_text: _t)
++        assert native.parses_prompt_attention is weights
++        if weights:
++            with pytest.raises(ValueError, match = "for this model"):
++                _sd_controls_kwargs(native.generate, off)
++        else:
++            assert _sd_controls_kwargs(native.generate, off) == {}
++    # The engine's own switch brings the weights back, except where it never had them.
++    monkeypatch.setenv("SD_LLM_PROMPT_WEIGHTS", "1")
++    assert native.parses_prompt_attention is old
++
++
+ def test_infotext_names_follow_webui():
+     from core.inference.image_gallery import _params_text
+ 
+diff --git a/studio/frontend/src/features/images/api.ts b/studio/frontend/src/features/images/api.ts
+index 325f38be96e..abad1080872 100644
+--- a/studio/frontend/src/features/images/api.ts
++++ b/studio/frontend/src/features/images/api.ts
+@@ -107,6 +107,8 @@ export interface DiffusionStatus {
+   lora_after_reload?: boolean;
+   // Whether the loaded model + quantisation can apply LoRA adapters (drives the LoRA picker enabled state).
+   supports_lora?: boolean;
++  // Native sd.cpp only: false = it gives this model's encoder brackets and (word:1.2) as text. Unset on older backends.
++  parses_prompt_attention?: boolean | null;
+   // Why supports_lora is false, shown in the LoRA slot when no reload would turn LoRA on.
+   lora_unavailable_reason?: string | null;
+   supports_controlnet?: boolean;
+diff --git a/studio/frontend/src/features/images/images-page.tsx b/studio/frontend/src/features/images/images-page.tsx
+index dc76d45fca5..b36a49621a2 100644
+--- a/studio/frontend/src/features/images/images-page.tsx
++++ b/studio/frontend/src/features/images/images-page.tsx
+@@ -240,6 +240,7 @@ import {
+   PRECISION_REFUSAL_TITLE,
+   denseTextEncoderBuildLabel,
+   denseTransformerBuildLabel,
++  engineWeightsPrompt,
+   isNativeEngineStatus,
+   engagedAttentionBackend,
+   formatResolvedValue,
+@@ -3337,10 +3338,10 @@ export function ImagesPage({
+     } else {
+       toast.success("Settings restored to inputs", rescaled);
+     }
+-    // sd.cpp has no off switch for (word:1.2) syntax, so a literal-prompt run would replay weighted.
++    // Where sd.cpp reads (word:1.2) syntax it has no off switch, so a literal-prompt run would replay weighted.
+     const literal =
+       via === "restore"
+-        ? literalPromptNotApplied(image, Boolean(status?.loaded && isNativeEngineStatus(status)), sdCaps)
++        ? literalPromptNotApplied(image, engineWeightsPrompt(status), sdCaps)
+         : null;
+     // Generate omits (or clamps) the SD controls this load lacks, so name them rather than claim a full restore.
+     const notApplied = [
+@@ -3477,8 +3478,9 @@ export function ImagesPage({
+         ...importNotApplied(
+           recipe,
+           status?.loaded ? status.family : null,
+-          Boolean(status?.loaded && isNativeEngineStatus(status)),
++          engineWeightsPrompt(status),
+           sdCaps,
++          Boolean(status?.loaded && isNativeEngineStatus(status)),
+         ),
+         ...tagged.unmatched.map((name) => `LoRA ${name} (not installed)`),
+         ...lorasOverLimit(merged).map((id) => `LoRA ${id} (over the ${MAX_LORAS} adapter limit)`),
+diff --git a/studio/frontend/src/features/images/lib/image-metadata.ts b/studio/frontend/src/features/images/lib/image-metadata.ts
+index 73eaaeb4b1a..6076e1be391 100644
+--- a/studio/frontend/src/features/images/lib/image-metadata.ts
++++ b/studio/frontend/src/features/images/lib/image-metadata.ts
+@@ -1098,12 +1098,14 @@ const bounded = (r: ImportedRecipe, key: keyof typeof RECIPE_BOUNDS): number | u
+ 
+ /** `family`: the loaded model's family, when one is loaded. `parsesEmphasis`: the loaded engine reads
+  *  A1111 attention syntax itself (sd.cpp's parse_prompt_attention); diffusers and MLX do not.
+- *  `sdControls`: status `sd_controls`; only the controls it lacks are named. */
++ *  `sdControls`: status `sd_controls`; only the controls it lacks are named. `readsEscapes`: the engine reads `\(` as
++ *  `(` (sd.cpp does so with and without weights). */
+ export function importNotApplied(
+   r: ImportedRecipe,
+   family?: string | null,
+   parsesEmphasis = false,
+   sdControls?: SdControlsCapability | null,
++  readsEscapes = parsesEmphasis,
+ ): string[] {
+   const out: string[] = [];
+   const literal = literalPromptNotApplied(r, parsesEmphasis, sdControls);
+@@ -1117,6 +1119,7 @@ export function importNotApplied(
+   } else if (!parsesEmphasis && r.prompt_weighting) out.push("prompt weighting");
+   if (
+     !parsesEmphasis &&
++    !readsEscapes &&
+     Array.isArray(r.prompt_escaped_brackets) &&
+     r.prompt_escaped_brackets.length > 0
+   ) {
+@@ -1183,7 +1186,7 @@ export function literalPromptNotApplied(
+   sdControls?: SdControlsCapability | null,
+ ): string | null {
+   return r.prompt_weighting === false && parsesEmphasis && !sdControls?.prompt_weighting
+-    ? "prompt weighting off (the native sd.cpp engine always reads (word:1.2) syntax)"
++    ? "prompt weighting off (the native sd.cpp engine always reads (word:1.2) syntax for this model)"
+     : null;
+ }
+ 
+diff --git a/studio/frontend/src/lib/resolved-precision.ts b/studio/frontend/src/lib/resolved-precision.ts
+index 3ce1f276dbd..3fee25a1839 100644
+--- a/studio/frontend/src/lib/resolved-precision.ts
++++ b/studio/frontend/src/lib/resolved-precision.ts
+@@ -182,6 +182,17 @@ export function isNativeEngineStatus(status: {
+   return status.dtype === "gguf";
+ }
+ 
++/** Whether the loaded engine reads (word:1.2) in this model's prompts as weights itself. A native engine that does not
++ *  say so does it for every model. */
++export function engineWeightsPrompt(
++  status:
++    | { loaded?: boolean; engine?: string | null; dtype?: string | null; parses_prompt_attention?: boolean | null }
++    | null
++    | undefined,
++): boolean {
++  return Boolean(status?.loaded && isNativeEngineStatus(status) && status.parses_prompt_attention !== false);
++}
++
+ /**
+  * BF16 is the last resort: GGUF and native sd.cpp loads run the checkpoint's own quantisation.
+  * single_file loads are upcast to `torch_dtype`, so they read the dtype like any dense load.
+diff --git a/studio/frontend/tests/image-paste-parameters.test.ts b/studio/frontend/tests/image-paste-parameters.test.ts
+index 634dbb767e7..fedd6259e63 100644
+--- a/studio/frontend/tests/image-paste-parameters.test.ts
++++ b/studio/frontend/tests/image-paste-parameters.test.ts
+@@ -289,7 +289,7 @@ test("the Images page wires paste into the same restore path as a drop", () => {
+   );
+   assert.match(
+     page,
+-    /\.\.\.importNotApplied\(\n\s+recipe,\n\s+status\?\.loaded \? status\.family : null,\n\s+Boolean\(status\?\.loaded && isNativeEngineStatus\(status\)\),\n\s+sdCaps,\n\s+\),/,
++    /\.\.\.importNotApplied\(\n\s+recipe,\n\s+status\?\.loaded \? status\.family : null,\n\s+engineWeightsPrompt\(status\),\n\s+sdCaps,\n\s+Boolean\(status\?\.loaded && isNativeEngineStatus\(status\)\),\n\s+\),/,
+   );
+   assert.match(
+     page,
+diff --git a/studio/frontend/tests/images-sd-controls.test.ts b/studio/frontend/tests/images-sd-controls.test.ts
+index 781f43de84c..df2dd14ef33 100644
+--- a/studio/frontend/tests/images-sd-controls.test.ts
++++ b/studio/frontend/tests/images-sd-controls.test.ts
+@@ -266,7 +266,7 @@ test("pasted A1111 Clip skip, CFG Rescale and Variation seed restore into the SD
+   assert.deepEqual(importNotApplied(weighted, "sdxl", false, SDXL), []);
+   const src = readSrc("features/images/images-page.tsx");
+   assert.match(src, /if \(!variationApplies\(merged, sdCaps\)\)/);
+-  assert.match(src, /isNativeEngineStatus\(status\)\),\n\s+sdCaps,/);
++  assert.match(src, /engineWeightsPrompt\(status\),\n\s+sdCaps,/);
+   // importNotApplied already names the controls a model lacks; the page must not add them again.
+   assert.doesNotMatch(src, /notApplied\.unshift\(`CLIP skip|notApplied\.unshift\(`CFG rescale|notApplied\.unshift\("variation seed"\)/);
+ });
+@@ -295,7 +295,7 @@ test("a literal-prompt recipe restored onto sd.cpp names prompt weighting off as
+     "../src/features/images/lib/image-metadata.ts"
+   );
+   const literal = { prompt: "a (fox:1.5)", prompt_weighting: false };
+-  const note = "prompt weighting off (the native sd.cpp engine always reads (word:1.2) syntax)";
++  const note = "prompt weighting off (the native sd.cpp engine always reads (word:1.2) syntax for this model)";
+   assert.equal(literalPromptNotApplied(literal, true, null), note);
+   // Diffusers SDXL turns weighting off; diffusers without the control never parsed the syntax anyway.
+   assert.equal(literalPromptNotApplied(literal, false, SDXL), null);
+@@ -306,7 +306,7 @@ test("a literal-prompt recipe restored onto sd.cpp names prompt weighting off as
+   const src = readSrc("features/images/images-page.tsx");
+   assert.match(
+     src,
+-    /via === "restore"\n\s+\? literalPromptNotApplied\(image, Boolean\(status\?\.loaded && isNativeEngineStatus\(status\)\), sdCaps\)/,
++    /via === "restore"\n\s+\? literalPromptNotApplied\(image, engineWeightsPrompt\(status\), sdCaps\)/,
+   );
+ });
+ 
+@@ -433,10 +433,31 @@ test("pasted A1111 Emphasis: None restores prompt weighting off, and sd.cpp name
+   assert.deepEqual(importNotApplied(r, "sdxl", false, SDXL), []);
+   assert.deepEqual(importNotApplied(r, "sdxl", false, null), []);
+   assert.deepEqual(importNotApplied(r, "sdxl", true, null), [
+-    "prompt weighting off (the native sd.cpp engine always reads (word:1.2) syntax)",
++    "prompt weighting off (the native sd.cpp engine always reads (word:1.2) syntax for this model)",
+   ]);
+ });
+ 
++test("sd.cpp weights the prompt only where its status says so, and older backends say nothing", async () => {
++  const { importNotApplied, literalPromptNotApplied } = await import("../src/features/images/lib/image-metadata.ts");
++  const { engineWeightsPrompt } = await import("../src/lib/resolved-precision.ts");
++  const native = { loaded: true, engine: "sd_cpp" };
++  assert.equal(engineWeightsPrompt(native), true);
++  assert.equal(engineWeightsPrompt({ ...native, parses_prompt_attention: null }), true);
++  assert.equal(engineWeightsPrompt({ ...native, parses_prompt_attention: true }), true);
++  assert.equal(engineWeightsPrompt({ ...native, parses_prompt_attention: false }), false);
++  assert.equal(engineWeightsPrompt({ ...native, loaded: false }), false);
++  assert.equal(engineWeightsPrompt({ loaded: true, engine: "diffusers" }), false);
++  assert.equal(engineWeightsPrompt(null), false);
++  assert.equal(literalPromptNotApplied({ prompt_weighting: false }, false, null), null);
++  // Such a model gets the weight as text, but sd.cpp still reads the escaped bracket as a bracket.
++  const r = { prompt: "a (fox:1.5), \\(x\\)", prompt_emphasis: ["(fox:1.5)"], prompt_escaped_brackets: ["\\("] };
++  assert.deepEqual(importNotApplied(r, "z-image", false, null, true), [
++    "prompt emphasis ((fox:1.5)) is passed as plain text",
++  ]);
++  assert.equal(importNotApplied(r, "z-image", false, null).length, 2);
++  assert.deepEqual(importNotApplied(r, "flux.1", true, null, true), []);
++});
++
+ test("a gallery restore names the SD controls the current load drops or clamps", async () => {
+   const { sdControlsNotRestored } = await import("../src/features/images/lib/sd-controls.ts");
+   const recipe = { clip_skip: 3, cfg_rescale: 0.7, variation_seed: 42, variation_strength: 0.3 };
