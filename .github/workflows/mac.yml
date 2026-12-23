@@ -59,7 +59,7 @@ jobs:
           dl = lambda r, f: g(r, f, local_dir="m")
           a = ["--diffusion-model", dl("unsloth/FLUX.2-klein-4B-GGUF", "flux-2-klein-4b-Q4_K_M.gguf"), "--llm", dl("unsloth/Qwen3-4B-GGUF", "Qwen3-4B-Q4_K_M.gguf"), "--vae", dl("Comfy-Org/flux2-dev", "split_files/vae/flux2-vae.safetensors"), "--cfg-scale", "1", "--steps", "4", "-W", "384", "-H", "384", "-s", "42", "--rng", "cpu", "-p", "a red fox in the snow, 35mm photo", "-v"]
           exe = glob.glob("b/**/sd-cli", recursive=True)[0]; I = {}
-          for n, x in (("metal", []), ("metal2", []), ("cpu", ["--backend", "cpu"])):
+          for n, x in (("metal", []), ("metal2", []), ("cpu", ["--backend", "diffusion=cpu"])):
               t = time.time(); p = subprocess.run([exe, *a, *x, "-o", n + ".png"], capture_output=True, text=True); o = p.stdout + p.stderr; open(n + ".log", "w").write(o)
               print("Z RENDER", n, "rc", p.returncode, "%.0f s" % (time.time() - t), [l[:160] for l in o.splitlines() if "RoPE" in l or "failed" in l.lower()][:6], flush=True)
               if p.returncode: print(o[-2500:]); raise SystemExit(1)
