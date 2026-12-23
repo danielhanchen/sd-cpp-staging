@@ -76,7 +76,7 @@ jobs:
           # Metal compiles its kernels when it starts, so this also catches a patch that breaks one.
           "$RUNNER_TEMP/test-metal-rope"
           GGML_METAL_FUSION_DISABLE=1 "$RUNNER_TEMP/test-metal-rope"
-          "$RUNNER_TEMP/test-loader-wait" "$RUNNER_TEMP" 2500
+          "$RUNNER_TEMP/test-loader-wait" "$RUNNER_TEMP" 3000
 
       - name: The same tests with one thing broken must fail
         run: |
@@ -88,5 +88,5 @@ jobs:
           echo "kernel void broken( {" >> ggml/src/ggml-metal/ggml-metal.metal; b
           fails "ggml Metal source that does not compile" "$RUNNER_TEMP/test-metal-rope"; cp keep/ggml-metal.metal ggml/src/ggml-metal/
           git show 8eda82bd8b -- src/model_loader.cpp | git apply -R; b
-          fails "without #162" "$RUNNER_TEMP/test-loader-wait" "$RUNNER_TEMP" 2500; cp keep/model_loader.cpp src/; b
-          "$RUNNER_TEMP/test-metal-rope" | tail -1; "$RUNNER_TEMP/test-loader-wait" "$RUNNER_TEMP" 2500 | tail -1; echo "Z DONE bad=$bad"; exit $bad
+          fails "without #162" "$RUNNER_TEMP/test-loader-wait" "$RUNNER_TEMP" 3000; cp keep/model_loader.cpp src/; b
+          "$RUNNER_TEMP/test-metal-rope" | tail -1; "$RUNNER_TEMP/test-loader-wait" "$RUNNER_TEMP" 3000 | tail -1; echo "Z DONE bad=$bad"; exit $bad

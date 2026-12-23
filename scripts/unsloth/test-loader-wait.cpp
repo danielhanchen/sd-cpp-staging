@@ -98,12 +98,16 @@ int main(int argc, char** argv) {
         loader.init_from_file(path);
         std::set<std::string> names;
         for (int k = 0; k < 40; ++k) names.insert("t" + std::to_string(k));
-        progress_calls = 0;
+        // A virtual machine may take twice as long for each sleep: measure what 20 of them take here.
         auto t0 = std::chrono::steady_clock::now();
+        for (int k = 0; k < 20; ++k) std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        const double alone = ms(t0);
+        progress_calls = 0;
+        t0 = std::chrono::steady_clock::now();
         bool ok = loader.load_tensors([](const TensorStorage&, ggml_tensor** dst) { *dst = nullptr; std::this_thread::sleep_for(std::chrono::milliseconds(50)); return true; }, false, &names, true);
         double took = ms(t0);
-        check(ok && took < 1600, "slow load, 40 x 50 ms on 2 threads, ms", took);
-        check(progress_calls >= 5 && progress_calls <= 8, "slow load: progress reports", progress_calls);
+        check(ok && took < 1.5 * alone + 300, "slow load, 40 x 50 ms on 2 threads, ms", took);
+        check(progress_calls >= took / 500 && progress_calls <= took / 200 + 2, "slow load: progress reports", progress_calls);
         t0 = std::chrono::steady_clock::now();
         ok = loader.load_tensors([](const TensorStorage&, ggml_tensor** dst) { *dst = nullptr; std::this_thread::sleep_for(std::chrono::milliseconds(5)); return false; }, false, &names, true);
         took = ms(t0);
