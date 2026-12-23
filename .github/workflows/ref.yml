@@ -1,0 +1,16 @@
+name: reference pictures
+on:
+  push:
+    branches: ['cpubench-prompt-ref']
+permissions:
+  contents: read
+jobs:
+  ref:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 240
+    steps:
+      - uses: actions/checkout@v4
+      - run: python3 -m pip install -q --break-system-packages torch torchvision --index-url https://download.pytorch.org/whl/cpu; python3 -m pip install -q --break-system-packages diffusers transformers accelerate gguf "jinja2>=3.1.6" huggingface_hub hf_xet pillow; free -g; python3 -u ref.py
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with: {name: pics-ref, path: out, retention-days: 7}
