@@ -1,0 +1,83 @@
+name: keep-before
+'on':
+  push:
+    branches:
+    - cpubench-keep-art
+permissions:
+  contents: read
+  actions: write
+jobs:
+  resolve:
+    runs-on: ubuntu-latest
+    outputs:
+      tag: T
+    steps:
+    - run: echo source > f.txt
+    - uses: actions/upload-artifact@v4
+      with:
+        name: sd-source-T
+        path: f.txt
+  build:
+    needs: resolve
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    strategy:
+      fail-fast: false
+      matrix:
+        label:
+        - linux
+        - mac
+    steps:
+    - name: No runner on the first try
+      if: matrix.label == 'mac' && github.run_attempt == 1
+      run: sleep 600
+    - uses: actions/download-artifact@v4
+      with:
+        name: sd-source-T
+        path: srcpkg
+    - run: cat srcpkg/f.txt; echo ${{ matrix.label }} > f.txt
+    - uses: actions/upload-artifact@v4
+      with:
+        name: sd-T-bin-${{ matrix.label }}
+        path: f.txt
+  assemble:
+    needs:
+    - resolve
+    - build
+    runs-on: ubuntu-latest
+    outputs:
+      published: ${{ steps.p.outputs.published }}
+      refused: 'false'
+    steps:
+    - uses: actions/download-artifact@v4
+      with:
+        pattern: sd-*-bin-*
+        path: dist
+    - id: p
+      run: find dist -type f; test $(find dist -type f | wc -l) = 2; echo published=true >> $GITHUB_OUTPUT; echo 'Z COMPLETE both bundles present'
+  reclaim:
+    name: Reclaim artifact storage
+    needs:
+    - resolve
+    - assemble
+    if: ${{ always() }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      actions: write
+      contents: read
+    steps:
+    - name: Delete artifacts already published as release assets
+      if: ${{ needs.assemble.outputs.published == 'true' }}
+      continue-on-error: true
+      env:
+        GH_TOKEN: ${{ github.token }}
+        TAG: ${{ needs.resolve.outputs.tag }}
+      run: "set -euo pipefail\nrepo=\"$GITHUB_REPOSITORY\"\n\nif [ -z \"${TAG:-}\" ]; then\n  echo \"no tag resolved; leaving artifacts untouched\"\n  exit 0\nfi\n\n# Gate 1: the release must exist and be published, not a draft.\ndraft=\"$(gh release view \"$TAG\" --repo \"$repo\" --json isDraft -q .isDraft 2>/dev/null || echo missing)\"\nif [ \"$draft\" != \"false\" ]; then\n  echo \"release $TAG is '$draft', not a published release; leaving artifacts untouched\"\n  exit 0\nfi\nassets=\"$RUNNER_TEMP/reclaim-assets.txt\"\narts=\"$RUNNER_TEMP/reclaim-arts.tsv\"\ngh release view \"$TAG\" --repo \"$repo\" --json assets -q '.assets[].name' | sort > \"$assets\"\necho \"release $TAG has $(wc -l < \"$assets\") assets\"\n\n# Gate 2: only THIS run's artifacts are even considered, so the step\n# cannot reach another run's -- including a concurrent build's.\ngh api \"repos/$repo/actions/runs/$GITHUB_RUN_ID/artifacts\" --paginate \\\n  -q '.artifacts[] | select(.expired==false) | \"\\(.id)\\t\\(.size_in_bytes)\\t\\(.name)\"' > \"$arts\" || true\necho \"this run has $(grep -c . \"$arts\" || true) live artifacts\"\n\nfreed=0; deleted=0; kept=0; failed=0\nwhile IFS=\"$(printf '\\t')\" read -r id size name; do\n  [ -z \"${id:-}\" ] && continue\n  # Gate 3: delete only what is provably already on the release.\n  # Build children upload `sd-<tag>-bin-<label>`; assemble publishes it\n  # as `<name>.zip`. Anything that does not match is KEPT -- that is\n  # what protects a partial publish, and it also keeps the\n  # `unsloth-sd-prebuilt-<tag>` full-set fallback artifact.\n  # -F: fixed string. Without it every `.` in the name is a regex\n  # wildcard, and the tag carries dots (Ubuntu-22.04).\n  if grep -qxF -- \"${name}.zip\" \"$assets\" || grep -qxF -- \"${name}.tar.gz\" \"$assets\"; then\n    # < /dev/null so the command can never consume the loop's stdin\n    # and silently truncate the sweep to one artifact.\n    if err=\"$(gh api -X DELETE \"repos/$repo/actions/artifacts/$id\" --silent < /dev/null 2>&1)\"; then\n      freed=$(( freed + size )); deleted=$(( deleted + 1 ))\n    else\n      printf '  could not delete %s: %s\\n' \"$name\" \"$err\"\n      failed=$(( failed + 1 ))\n    fi\n  else\n    printf '  KEEP %s (no matching release asset)\\n' \"$name\"\n    kept=$(( kept + 1 ))\n  fi\ndone < \"$arts\"\n\necho \"deleted $deleted artifacts, freed $(( freed / 1048576 )) MiB, kept $kept, failed $failed\"\nif [ \"$failed\" -gt 0 ]; then\n  echo \"::warning::$failed artifact(s) could not be deleted; storage will be reclaimed by retention instead\"\nfi\n{\n  echo \"### Artifact storage reclaimed\"\n  echo \"\"\n  echo \"| metric | value |\"\n  echo \"| --- | --- |\"\n  echo \"| release | \\`$TAG\\` |\"\n  echo \"| artifacts deleted | $deleted |\"\n  echo \"| storage freed | $(( freed / 1048576 )) MiB |\"\n  echo \"| kept (no release asset) | $kept |\"\n  echo \"| delete failures | $failed |\"\n} >> \"$GITHUB_STEP_SUMMARY\"\n"
+    - name: Delete artifacts of a run that published nothing
+      if: ${{ needs.assemble.outputs.published != 'true' && inputs.keep_artifacts != true }}
+      continue-on-error: true
+      env:
+        GH_TOKEN: ${{ github.token }}
+        KEEP: ${{ needs.assemble.outputs.refused == 'true' && format('unsloth-sd-prebuilt-{0}', needs.resolve.outputs.tag) || '' }}
+      run: "set -euo pipefail\nrepo=\"$GITHUB_REPOSITORY\"\narts=\"$RUNNER_TEMP/reclaim-unpublished.tsv\"\n\n# Same containment as the published path: only THIS run's artifacts\n# are listed, so the step cannot reach a concurrent build's.\ngh api \"repos/$repo/actions/runs/$GITHUB_RUN_ID/artifacts\" --paginate \\\n  -q '.artifacts[] | select(.expired==false) | \"\\(.id)\\t\\(.size_in_bytes)\\t\\(.name)\"' > \"$arts\" || true\nn=\"$(grep -c . \"$arts\" || true)\"\necho \"run published nothing; deleting its $n live artifact(s)\"\n\nfreed=0; deleted=0; failed=0\nwhile IFS=\"$(printf '\\t')\" read -r id size name; do\n  [ -z \"${id:-}\" ] && continue\n  if [ -n \"$KEEP\" ] && [ \"$name\" = \"$KEEP\" ]; then\n    printf '  KEEP %s (release refused by the platform gate)\\n' \"$name\"\n    continue\n  fi\n  if err=\"$(gh api -X DELETE \"repos/$repo/actions/artifacts/$id\" --silent < /dev/null 2>&1)\"; then\n    freed=$(( freed + size )); deleted=$(( deleted + 1 ))\n  else\n    printf '  could not delete %s: %s\\n' \"$name\" \"$err\"\n    failed=$(( failed + 1 ))\n  fi\ndone < \"$arts\"\n\necho \"deleted $deleted artifacts, freed $(( freed / 1048576 )) MiB, failed $failed\"\nif [ \"$failed\" -gt 0 ]; then\n  echo \"::warning::$failed artifact(s) could not be deleted; storage will be reclaimed by retention instead\"\nfi\n{\n  echo \"### Artifact storage reclaimed (unpublished run)\"\n  echo \"\"\n  echo \"| metric | value |\"\n  echo \"| --- | --- |\"\n  echo \"| artifacts deleted | $deleted |\"\n  echo \"| storage freed | $(( freed / 1048576 )) MiB |\"\n  echo \"| delete failures | $failed |\"\n} >> \"$GITHUB_STEP_SUMMARY\"\n"
