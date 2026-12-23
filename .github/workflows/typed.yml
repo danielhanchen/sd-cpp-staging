@@ -21,7 +21,7 @@ jobs:
           set -eo pipefail; H="$PWD/h"; CC=""; PY=python3; X=""; if [ "$RUNNER_OS" = Windows ]; then H=$(cygpath -m "$H"); PY=python; X=.exe; CC="-DCMAKE_C_COMPILER=cl.exe -DCMAKE_CXX_COMPILER=cl.exe"; export CXXFLAGS="-bigobj -EHsc -utf-8"; else sudo apt-get install -y -qq ninja-build > /dev/null; fi
           git clone -q https://github.com/unslothai/stable-diffusion.cpp fk; cd fk; git checkout -q 44bf1d6ded45c225ecf4a5a397780a6d20e8a712; git submodule update --init --recursive ggml; git submodule update --init --depth 1 thirdparty/cutlass
           for p in scripts/unsloth/ggml-patches/*.patch; do git -C ggml apply ../$p; done
-          printf '\nadd_executable(ptest %s/tok.cpp)\ntarget_include_directories(ptest PRIVATE %s)\ntarget_link_libraries(ptest PRIVATE stable-diffusion)\ntarget_compile_features(ptest PRIVATE cxx_std_17)\n' "$H" "$H" >> CMakeLists.txt; cd ..
+          printf '\nadd_executable(ptest %s/tok.cpp)\ntarget_include_directories(ptest PRIVATE %s src src/core)\ntarget_link_libraries(ptest PRIVATE stable-diffusion)\ntarget_compile_features(ptest PRIVATE cxx_std_17)\n' "$H" "$H" >> CMakeLists.txt; cd ..
           b(){ rm -f b/ptest$X; $PY h/inc.py fk h; touch h/tok.cpp; cmake --build b -j 4 --target ptest sd-cli sd-server > build.log 2>&1 || { tail -60 build.log; exit 1; }; mkdir -p $1; find b -type f \( -name "ptest$X" -o -name "sd-cli$X" -o -name "sd-server$X" \) -exec cp {} $1/ \; ; }
           cmake -S fk -B b -G Ninja -DCMAKE_BUILD_TYPE=Release -DSD_BUILD_EXAMPLES=ON -DSD_SERVER_BUILD_FRONTEND=OFF -DSD_WEBP=OFF -DSD_WEBM=OFF -DGGML_NATIVE=OFF -DGGML_AVX2=ON -DGGML_FMA=ON -DGGML_F16C=ON -DGGML_BMI2=ON $CC > cmake.log 2>&1 || { tail -30 cmake.log; exit 1; }
           b before; git -C fk apply $H/fix.patch; b after; ls -la before after
@@ -46,23 +46,3 @@ jobs:
       - uses: actions/upload-artifact@v4
         if: always()
         with: {name: "pics-${{ matrix.m }}", path: out, retention-days: 7}
-  ref:
-    runs-on: ubuntu-24.04
-    timeout-minutes: 240
-    steps:
-      - uses: actions/checkout@v4
-      - run: python3 -m pip install -q --break-system-packages torch torchvision --index-url https://download.pytorch.org/whl/cpu; python3 -m pip install -q --break-system-packages diffusers transformers accelerate gguf huggingface_hub hf_xet pillow; free -g; python3 -u ref.py
-      - uses: actions/upload-artifact@v4
-        if: always()
-        with: {name: pics-ref, path: out, retention-days: 7}
-  cmp:
-    needs: [render, ref]
-    if: ${{ !cancelled() }}
-    runs-on: ubuntu-24.04
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/download-artifact@v4
-        with: {path: pics, pattern: pics-*}
-      - run: python3 -m pip install -q --break-system-packages torch torchvision --index-url https://download.pytorch.org/whl/cpu; python3 -m pip install -q --break-system-packages lpips pillow; python3 cmp.py
-      - uses: actions/upload-artifact@v4
-        with: {name: sheet, path: out, retention-days: 7}
