@@ -1,0 +1,35 @@
+name: zen4
+on:
+  push:
+    branches: ['cpubench-zen4']
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+        with: {path: h}
+      - run: |
+          set -eo pipefail
+          git clone -q https://github.com/unslothai/stable-diffusion.cpp fk; cd fk; git checkout -q 64c916ac219d3ee59823ce3e02294d442d3af04b
+          git submodule update --init --recursive ggml; git submodule update --init --depth 1 thirdparty/cutlass; cp scripts/unsloth/ggml-patches/0008* ../old.patch; git apply ../h/zen4.diff
+          for p in scripts/unsloth/ggml-patches/*.patch; do git -C ggml apply ../$p; done; cd ..
+          cmake -S fk -B b -G Ninja -DCMAKE_BUILD_TYPE=Release -DSD_BUILD_EXAMPLES=ON -DSD_SERVER_BUILD_FRONTEND=OFF -DSD_WEBP=OFF -DSD_WEBM=OFF -DGGML_NATIVE=OFF -DSD_BUILD_SHARED_LIBS=ON -DSD_BUILD_SHARED_GGML_LIB=ON -DBUILD_SHARED_LIBS=ON -DGGML_BACKEND_DL=ON -DGGML_CPU_ALL_VARIANTS=ON > cmake.log 2>&1 || { tail -30 cmake.log; exit 1; }
+          cmake --build b -j 4 > build.log 2>&1 || { tail -60 build.log; exit 1; }; cp -a b/bin new
+          cd fk/ggml; git apply -R ../scripts/unsloth/ggml-patches/0008*; git apply ../../old.patch; cd ../..; cmake --build b -j 4 > build2.log 2>&1 || { tail -60 build2.log; exit 1; }; cp -a b/bin old
+          ls new/libggml-cpu-*; tar -czf kit.tgz new old; echo "Z BUILD OK"
+      - uses: actions/upload-artifact@v4
+        with: {name: kit, path: kit.tgz, retention-days: 7}
+  pick:
+    needs: build
+    runs-on: ubuntu-22.04
+    timeout-minutes: 15
+    strategy: {fail-fast: false, matrix: {rep: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]}}
+    steps:
+      - uses: actions/download-artifact@v4
+        with: {name: kit}
+      - run: |
+          tar -xzf kit.tgz; C=$(grep -m1 'model name' /proc/cpuinfo | cut -d: -f2); mkdir e; cd e
+          for a in old new; do L=$(LD_LIBRARY_PATH=$PWD/../$a ../$a/sd-cli -m none.gguf -p x -v 2>&1 | grep -oE 'loaded CPU backend from .*' | head -1); echo "Z PICK$C | $a | ${L##*/} | bf16 $(grep -c -m1 avx512_bf16 /proc/cpuinfo) avx_vnni $(grep -c -m1 avx_vnni /proc/cpuinfo)"; [ -n "$L" ] || exit 1; done
