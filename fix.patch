@@ -14,6 +14,19 @@ index 0dffcec..73c8aae 100644
  When prompt weighting is enabled, use `\(`, `\)`, `\[`, and `\]` for literal
  brackets and `\\` for a literal backslash. For example, `name \(series\)` is
  tokenized as `name (series)` with the default weight. A weight may have spaces
+diff --git a/examples/common/common.cpp b/examples/common/common.cpp
+index 1207b71..9c085e8 100644
+--- a/examples/common/common.cpp
++++ b/examples/common/common.cpp
+@@ -1111,7 +1111,7 @@ ArgOptions SDGenerationParams::get_options() {
+     options.string_options = {
+         {"-p",
+          "--prompt",
+-         "the prompt to render",
++         "the prompt to render (LLM text encoders read it as typed, SD_LLM_PROMPT_WEIGHTS=1 turns (word:1.2) weights on for them)",
+          0,
+          &prompt},
+         {"-n",
 diff --git a/src/conditioning/conditioner.hpp b/src/conditioning/conditioner.hpp
 index 25f38cc..270e3f4 100644
 --- a/src/conditioning/conditioner.hpp
