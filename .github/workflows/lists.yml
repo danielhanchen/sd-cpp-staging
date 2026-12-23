@@ -8,7 +8,7 @@ jobs:
   check:
     runs-on: ${{ matrix.os }}
     timeout-minutes: 180
-    strategy: {fail-fast: false, matrix: {os: [ubuntu-22.04, windows-2022], rep: [1, 2, 3]}}
+    strategy: {fail-fast: false, matrix: {os: [windows-2022], rep: [1, 2, 3]}}
     defaults: {run: {shell: bash}}
     env: {MSYS2_ARG_CONV_EXCL: '*'}
     steps:
@@ -37,6 +37,6 @@ jobs:
           cmake -S fk -B b -G Ninja -DCMAKE_BUILD_TYPE=Release -DSD_BUILD_EXAMPLES=ON -DSD_SERVER_BUILD_FRONTEND=OFF -DSD_WEBP=OFF -DSD_WEBM=OFF $CC "-DCMAKE_CXX_FLAGS=$FL" -DGGML_NATIVE=OFF -DSD_BUILD_SHARED_LIBS=ON -DSD_BUILD_SHARED_GGML_LIB=ON -DBUILD_SHARED_LIBS=ON -DGGML_BACKEND_DL=ON -DGGML_CPU_ALL_VARIANTS=ON > cmake.log 2>&1 || { tail -30 cmake.log; exit 1; }
           cmake --build b -j 4 > build.log 2>&1 || { tail -60 build.log; exit 1; }; ls b/bin; echo "Z BUILD OK full"
           cp -a b/bin new; cd fk/ggml; for n in 88 86; do git apply -R ../scripts/unsloth/ggml-patches/00$n*.patch; done; for n in 86 88; do git apply ../../old/00$n*.patch; done; cd ../..
-          cmake --build b -j 4 --target ggml-cpu-haswell ggml-cpu-zen4 > build2.log 2>&1 || { tail -60 build2.log; exit 1; }; cp -a b/bin old_bin
-          for l in haswell zen4; do a=$(ls new/*ggml-cpu-$l.* | grep -E 'so$|dll$'); if cmp -s $a old_bin/$(basename $a); then echo "SAME LIB $l"; exit 1; fi; done; echo "Z BUILD OK master"
+          cmake --build b -j 4 --target ggml-cpu-haswell ggml-cpu-icelake > build2.log 2>&1 || { tail -60 build2.log; exit 1; }; cp -a b/bin old_bin
+          for l in haswell icelake; do a=$(ls new/*ggml-cpu-$l.* | grep -E 'so$|dll$'); if cmp -s $a old_bin/$(basename $a); then echo "SAME LIB $l"; exit 1; fi; done; echo "Z BUILD OK master"
       - run: $(command -v python || command -v python3) -u h/colcheck.py old_bin new

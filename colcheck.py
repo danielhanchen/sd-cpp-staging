@@ -1,9 +1,9 @@
 """colcheck.py BASE_BIN NEW_BIN: F16 / BF16 matmul with few columns. T = tinyBLAS, P = packed kernel of master, N = this branch with its packed kernel on, D = this branch at its default."""
 import math, os, re, shutil, subprocess, sys
 from pathlib import Path
-WIN = os.name == "nt"; pre, ext = ("", ".dll") if WIN else ("lib", ".so")
+import platform; print("Z CPU", platform.processor(), os.environ.get("PROCESSOR_IDENTIFIER")); WIN = os.name == "nt"; pre, ext = ("", ".dll") if WIN else ("lib", ".so")
 base, new = Path(sys.argv[1]).resolve(), Path(sys.argv[2]).resolve(); bad = 0; ran = 0
-for lib in ("haswell", "zen4"):
+for lib in ("haswell", "icelake" if WIN else "zen4"):
     dirs = {}
     for k, B in (("b", base), ("n", new)):
         d = Path(f"run_{k}_{lib}").resolve(); shutil.copytree(B, d, symlinks=True); dirs[k] = d
