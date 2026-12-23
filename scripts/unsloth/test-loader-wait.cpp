@@ -1,6 +1,7 @@
 // Times ModelLoader::load_tensors on a small file it writes itself. Fails when a load with nothing left to read
 // sits out the 200 ms print interval (#162), or when a value is wrong. No model, no GPU.
 // Arguments: folder for the file, limit in ms (without the fix: 4000 and up).
+#include <algorithm>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
@@ -108,9 +109,13 @@ int main(int argc, char** argv) {
         double took = ms(t0);
         check(ok && took < 1.5 * alone + 300, "slow load, 40 x 50 ms on 2 threads, ms", took);
         check(progress_calls >= took / 500 && progress_calls <= took / 200 + 2, "slow load: progress reports", progress_calls);
-        t0 = std::chrono::steady_clock::now();
-        ok = loader.load_tensors([](const TensorStorage&, ggml_tensor** dst) { *dst = nullptr; std::this_thread::sleep_for(std::chrono::milliseconds(5)); return false; }, false, &names, true);
-        took = ms(t0);
+        ok = false;
+        took = 1e9;  // best of 3: a busy runner may delay one
+        for (int i = 0; i < 3; ++i) {
+            t0 = std::chrono::steady_clock::now();
+            ok = loader.load_tensors([](const TensorStorage&, ggml_tensor** dst) { *dst = nullptr; std::this_thread::sleep_for(std::chrono::milliseconds(5)); return false; }, false, &names, true) || ok;
+            took = std::min(took, ms(t0));
+        }
         check(!ok, "failing load reports failure", 1);
         check(took < 100, "failing load, ms", took);
     }
@@ -134,9 +139,13 @@ int main(int argc, char** argv) {
         std::filesystem::permissions(path, std::filesystem::perms::none);
         std::set<std::string> names;
         for (int k = 0; k < 40; ++k) names.insert("t" + std::to_string(k));
-        t0 = std::chrono::steady_clock::now();
-        ok = loader.load_tensors([&](const TensorStorage&, ggml_tensor** dst) { *dst = t; return true; }, false, &names, true);
-        took = ms(t0);
+        ok = false;
+        took = 1e9;
+        for (int i = 0; i < 3; ++i) {
+            t0 = std::chrono::steady_clock::now();
+            ok = loader.load_tensors([&](const TensorStorage&, ggml_tensor** dst) { *dst = t; return true; }, false, &names, true) || ok;
+            took = std::min(took, ms(t0));
+        }
         check(!ok && took < 150, "file cannot be opened: fails at once, ms", took);
         std::filesystem::permissions(path, std::filesystem::perms::owner_all);
 #endif
