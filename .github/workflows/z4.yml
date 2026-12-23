@@ -15,7 +15,7 @@ jobs:
       - run: |
           T=$(tr -d "\r" < tag); C=$(powershell -c "(Get-CimInstance Win32_Processor).Name" | tr -d '\r' | sed 's/ *$//'); echo "Z4 $T | $C"
           curl -sfL --retry 3 -o s.zip "https://github.com/unslothai/stable-diffusion.cpp/releases/download/$T/sd-$T-bin-win-cpu-x64.zip"; sha256sum s.zip
-          mkdir b; unzip -q s.zip -d b; E=$(find b -name 'sd-cli.exe' | head -1); cd "$(dirname "$E")"; ls | grep -i ggml-cpu | tr '\n' ' '; echo
+          mkdir b; /c/Windows/System32/tar.exe -xf s.zip -C b; E=$(find b -name 'sd-cli.exe' | head -1); cd "$(dirname "$E")"; ls | grep -i ggml-cpu | tr '\n' ' '; echo
           ./sd-cli.exe -m none.gguf -p x -v > ../o.txt 2>&1 || true; L=$(grep -aoE 'loaded CPU backend from .*' ../o.txt | grep -aoE 'ggml-cpu-[a-z0-9]+' | head -1); echo "Z4 PICK $T | $C | ${L:-none}"
           [ -n "$L" ] || { tail -20 ../o.txt; echo "Z4 VOID no library line"; exit 1; }
           case "$C" in *9V74*|*9004*) case "$L" in *cascadelake|*icelake|*zen4) echo "Z4 PASS AVX-512 library on Zen 4";; *) echo "Z4 FAIL Zen 4 runs $L"; exit 1;; esac;; *) echo "Z4 not a Zen 4 machine";; esac
