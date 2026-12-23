@@ -1,0 +1,18 @@
+name: vae-fix
+on: { push: { branches: [cpubench-vae-fix] } }
+permissions: { contents: read }
+jobs:
+  engine:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 150
+    strategy: { fail-fast: false, matrix: { m: [klein3, zimage] } }
+    steps:
+      - uses: actions/checkout@v4
+      - run: |
+          set -e; git clone -q https://github.com/unslothai/stable-diffusion.cpp s; cd s; git checkout -q 1816c1917a; git submodule update --init --recursive --depth 1 ggml; for p in scripts/unsloth/ggml-patches/*.patch; do git -C ggml apply "../$p"; done
+          git apply ../tile.patch; cmake -B build -DCMAKE_BUILD_TYPE=Release -DSD_WEBP=OFF -DSD_WEBM=OFF -DSD_BUILD_EXAMPLES=ON -DSD_SERVER_BUILD_FRONTEND=OFF > /dev/null; cmake --build build -j4 --target sd-cli 2>&1 | grep -E 'error|warning: unused|Built target sd-cli' | head -30; ls build/bin
+      - run: |
+          python3 -m venv v; v/bin/pip install -q numpy pillow huggingface_hub hf_xet; lscpu | grep Model.name; bash engine.sh ${{ matrix.m }} s/build/bin/sd-cli
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with: { name: "${{ matrix.m }}", path: out }
