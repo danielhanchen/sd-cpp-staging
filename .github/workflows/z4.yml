@@ -13,7 +13,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - run: |
-          read -r T < tag; C=$(powershell -c "(Get-CimInstance Win32_Processor).Name" | tr -d '\r' | sed 's/ *$//'); echo "Z4 $T | $C"
+          T=$(tr -d "\r" < tag); C=$(powershell -c "(Get-CimInstance Win32_Processor).Name" | tr -d '\r' | sed 's/ *$//'); echo "Z4 $T | $C"
           curl -sfL --retry 3 -o s.zip "https://github.com/unslothai/stable-diffusion.cpp/releases/download/$T/sd-$T-bin-win-cpu-x64.zip"; sha256sum s.zip
           mkdir b; unzip -q s.zip -d b; E=$(find b -name 'sd-cli.exe' | head -1); cd "$(dirname "$E")"; ls | grep -i ggml-cpu | tr '\n' ' '; echo
           ./sd-cli.exe -m none.gguf -p x -v > ../o.txt 2>&1 || true; L=$(grep -aoE 'loaded CPU backend from .*' ../o.txt | grep -aoE 'ggml-cpu-[a-z0-9]+' | head -1); echo "Z4 PICK $T | $C | ${L:-none}"
