@@ -80,13 +80,13 @@ jobs:
 
       - name: The same tests with one thing broken must fail
         run: |
-          set +e; set -ux; bad=0; mkdir keep; cp src/core/metal/rope.metal keep/; cp ggml/src/ggml-metal/ggml-metal.metal keep/; cp src/model_loader.cpp keep/
+          set +e; set -ux; bad=0; mkdir keep; cp src/core/metal/rope.metal keep/; cp ggml/src/ggml-metal/kernels/unary.metal keep/; cp src/model_loader.cpp keep/
           b() { touch src/core/metal/* ; cmake --build build -j "$(sysctl -n hw.logicalcpu)" --target sd-cli > build.log 2>&1 || { tail -30 build.log; bad=1; }; }
           fails() { echo "### $1"; shift; "$@" > out.log 2>&1; rc=$?; grep -E 'FAIL|RESULT|error|failed' out.log | head -25; echo "Z BROKEN rc=$rc"; [ $rc != 0 ] || bad=1; }
           python3 -c "p='src/core/metal/rope.metal'; t=open(p).read(); a='a * c - b * s'; assert a in t; open(p,'w').write(t.replace(a,'a * c + b * s',1))"; b
           fails "wrong sign in the rotary kernel" "$RUNNER_TEMP/test-metal-rope"; cp keep/rope.metal src/core/metal/
-          echo "kernel void broken( {" >> ggml/src/ggml-metal/ggml-metal.metal; b
-          fails "ggml Metal source that does not compile" "$RUNNER_TEMP/test-metal-rope"; cp keep/ggml-metal.metal ggml/src/ggml-metal/
+          echo "kernel void broken( {" >> ggml/src/ggml-metal/kernels/unary.metal; b
+          fails "ggml Metal source that does not compile" "$RUNNER_TEMP/test-metal-rope"; cp keep/unary.metal ggml/src/ggml-metal/kernels/
           git show 8eda82bd8b -- src/model_loader.cpp | git apply -R; b
           fails "without #162" "$RUNNER_TEMP/test-loader-wait" "$RUNNER_TEMP" 3000; cp keep/model_loader.cpp src/; b
           "$RUNNER_TEMP/test-metal-rope" | tail -1; "$RUNNER_TEMP/test-loader-wait" "$RUNNER_TEMP" 3000 | tail -1; echo "Z DONE bad=$bad"; exit $bad
