@@ -1,7 +1,7 @@
 name: zen4
 on:
   push:
-    branches: ['cpubench-zen4']
+    branches: ['cpubench-zen4pick']
 permissions:
   contents: read
 jobs:
