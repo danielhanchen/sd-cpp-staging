@@ -13,7 +13,7 @@ jobs:
       - uses: actions/setup-python@v5
         with: { python-version: '3.12' }
       - run: |
-          set -eux; git config --global core.autocrlf false; git init -q tree; git -C tree sparse-checkout set --no-cone '/studio/backend/' '/studio/*.py' '/scripts/' '!/studio/backend/tests/'; git -C tree fetch -q --depth 1 --filter=blob:none https://github.com/unslothai/unsloth 7c40de16a296ec6bf23fa85b09e2dc2b5bc49586; git -C tree checkout -q FETCH_HEAD
+          set -eux; git config --global core.autocrlf false; git init -q tree; git -C tree sparse-checkout set --no-cone '/studio/backend/' '/studio/*.py' '/scripts/' '!/studio/backend/tests/'; git -C tree fetch -q --depth 1 --filter=blob:none https://github.com/unslothai/unsloth a3ae4936d808eb8c2def163c21f7d1b9be43d539; git -C tree checkout -q FETCH_HEAD
           if [ "${{ matrix.arm }}" = fix ]; then tr -d '\r' < fix.patch > f.patch; git -C tree apply --exclude='studio/backend/tests/*' ../f.patch; fi; git -C tree diff --stat
           python -m venv v; P=v/bin/python; [ -f v/Scripts/python.exe ] && P=v/Scripts/python.exe; echo "P=$P" >> $GITHUB_ENV; $P -m pip install -q torch==2.14.1 --index-url https://download.pytorch.org/whl/cu130
           $P -m pip install -q -r tree/studio/backend/requirements/no-torch-runtime.txt; $P -m pip install -q --no-deps -r tree/studio/backend/requirements/extras-no-deps.txt; $P -m pip install -q -r tree/studio/backend/requirements/studio.txt -r tree/studio/backend/requirements/diffusers-pin.txt
