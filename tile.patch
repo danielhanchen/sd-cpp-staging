@@ -1,0 +1,346 @@
+diff --git a/src/core/ggml_extend.cpp b/src/core/ggml_extend.cpp
+index 80d067fb..6307947c 100644
+--- a/src/core/ggml_extend.cpp
++++ b/src/core/ggml_extend.cpp
+@@ -1100,6 +1100,51 @@ ggml_tensor* ggml_ext_group_norm(GGMLRunnerContext* runner_ctx,
+     return x;
+ }
+ 
++ggml_tensor* ggml_ext_group_norm_shared(GGMLRunnerContext* runner_ctx,
++                                        ggml_tensor* x,
++                                        ggml_tensor* w,
++                                        ggml_tensor* b,
++                                        int num_groups,
++                                        float eps) {
++    auto ctx               = runner_ctx->ggml_ctx;
++    GroupNormStats& stats  = *runner_ctx->group_norm_stats;
++    const int64_t channels = x->ne[2];
++    GGML_ASSERT(x->ne[3] == 1 && channels % num_groups == 0);
++    if (stats.recording) {
++        if (!ggml_is_contiguous(x)) {
++            x = ggml_cont(ctx, x);
++        }
++        const int64_t count = x->ne[0] * x->ne[1] * (channels / num_groups);
++        auto groups         = ggml_reshape_3d(ctx, x, count, 1, num_groups);
++        auto mean           = ggml_reshape_1d(ctx, ggml_mean(ctx, groups), num_groups);
++        auto squares        = ggml_reshape_1d(ctx, ggml_mul_mat(ctx, groups, groups), num_groups);
++        auto both           = ggml_concat(ctx, mean, squares, 0);
++        stats.recorded      = stats.recorded == nullptr ? both : ggml_concat(ctx, stats.recorded, both, 0);
++        stats.counts.push_back(count);
++        stats.epsilons.push_back(eps);
++        GroupNormStats::Norm norm;
++        norm.channels = channels;
++        stats.norms.push_back(std::move(norm));
++        return ggml_ext_group_norm(runner_ctx, x, w, b, num_groups, eps);
++    }
++    GGML_ASSERT(stats.next < stats.norms.size());
++    const auto& norm = stats.norms[stats.next++];
++    GGML_ASSERT(norm.channels == channels && static_cast<int64_t>(norm.mean.size()) == channels);
++    auto mean  = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, 1, 1, channels, 1);
++    auto scale = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, 1, 1, channels, 1);
++    runner_ctx->set_backend_tensor_data(mean, norm.mean.data());
++    runner_ctx->set_backend_tensor_data(scale, norm.inv_std.data());
++    // (x - mean) * inv_std * w + b as one multiply and one add over the picture.
++    if (w != nullptr) {
++        scale = ggml_mul(ctx, scale, ggml_reshape_4d(ctx, w, 1, 1, channels, 1));
++    }
++    auto shift = ggml_neg(ctx, ggml_mul(ctx, mean, scale));
++    if (b != nullptr) {
++        shift = ggml_add(ctx, shift, ggml_reshape_4d(ctx, b, 1, 1, channels, 1));
++    }
++    return ggml_add_inplace(ctx, ggml_mul(ctx, x, scale), shift);
++}
++
+ bool ggml_ext_group_norm_batches_dim3(ggml_backend_t backend) {
+     if (backend == nullptr) {
+         return false;
+diff --git a/src/core/ggml_extend.h b/src/core/ggml_extend.h
+index 2c11a22a..274e56d2 100644
+--- a/src/core/ggml_extend.h
++++ b/src/core/ggml_extend.h
+@@ -264,6 +264,14 @@ ggml_tensor* ggml_ext_layer_norm(GGMLRunnerContext* runner_ctx,
+                                  ggml_tensor* b,
+                                  float eps = EPS);
+ 
++// Group norm that records its statistics, or applies the recorded ones (see GroupNormStats).
++ggml_tensor* ggml_ext_group_norm_shared(GGMLRunnerContext* runner_ctx,
++                                        ggml_tensor* x,
++                                        ggml_tensor* w,
++                                        ggml_tensor* b,
++                                        int num_groups,
++                                        float eps);
++
+ ggml_tensor* ggml_ext_group_norm(GGMLRunnerContext* runner_ctx,
+                                  ggml_tensor* x,
+                                  ggml_tensor* w,
+diff --git a/src/core/ggml_runner.h b/src/core/ggml_runner.h
+index 734c118c..d0d547d7 100644
+--- a/src/core/ggml_runner.h
++++ b/src/core/ggml_runner.h
+@@ -74,6 +74,33 @@ struct WeightAdapter {
+     }
+ };
+ 
++// Group norm statistics shared by all tiles of a picture. Normalizing every tile with its own mean and variance gives
++// each tile its own contrast and tint.
++struct GroupNormStats {
++    struct Norm {
++        int64_t channels = 0;
++        std::vector<float> mean;     // per channel
++        std::vector<float> inv_std;  // per channel
++    };
++    std::vector<Norm> norms;  // in graph order
++    bool recording = false;
++    // Graph being built.
++    size_t next           = 0;
++    ggml_tensor* recorded = nullptr;  // per norm: mean and sum of squares of each group
++    std::vector<int64_t> counts;      // elements per group
++    std::vector<float> epsilons;
++
++    void begin_graph() {
++        next     = 0;
++        recorded = nullptr;
++        counts.clear();
++        epsilons.clear();
++        if (recording) {
++            norms.clear();
++        }
++    }
++};
++
+ struct GGMLRunnerContext {
+     ggml_backend_t backend                                           = nullptr;
+     ggml_context* ggml_ctx                                           = nullptr;
+@@ -89,6 +116,7 @@ struct GGMLRunnerContext {
+     ggml_tensor* ip_context                                          = nullptr;
+     float ip_scale                                                   = 1.0f;
+     std::shared_ptr<WeightAdapter> weight_adapter                    = nullptr;
++    GroupNormStats* group_norm_stats                                 = nullptr;
+     std::vector<std::pair<ggml_tensor*, std::string>>* debug_tensors = nullptr;
+     std::function<ggml_tensor*(const std::string&)> get_cache_tensor;
+     std::function<void(const std::string&, ggml_tensor*)> cache_tensor;
+diff --git a/src/model/common/ggml_block.hpp b/src/model/common/ggml_block.hpp
+index cc64c20e..f10d2d52 100644
+--- a/src/model/common/ggml_block.hpp
++++ b/src/model/common/ggml_block.hpp
+@@ -864,6 +864,9 @@ public:
+                 b = ctx->weight_adapter->patch_weight(ctx, b, prefix + "bias");
+             }
+         }
++        if (ctx->group_norm_stats != nullptr) {
++            return ggml_ext_group_norm_shared(ctx, x, w, b, num_groups, eps);
++        }
+         return ggml_ext_group_norm(ctx, x, w, b, num_groups, eps);
+     }
+ };
+diff --git a/src/model/vae/auto_encoder_kl.hpp b/src/model/vae/auto_encoder_kl.hpp
+index 3199377e..55c4983f 100644
+--- a/src/model/vae/auto_encoder_kl.hpp
++++ b/src/model/vae/auto_encoder_kl.hpp
+@@ -2,6 +2,8 @@
+ #define __SD_MODEL_VAE_AUTO_ENCODER_KL_HPP__
+ 
+ #include <cinttypes>
++#include <cmath>
++#include <cstdlib>
+ #include "core/ggml_tensor_utils.h"
+ #include "model/vae/vae.hpp"
+ 
+@@ -652,6 +654,10 @@ public:
+         return z;
+     }
+ 
++    bool has_video_decoder() const {
++        return use_video_decoder;
++    }
++
+     int get_encoder_output_channels() {
+         int factor = dd_config.double_z ? 2 : 1;
+         if (sd_version_uses_flux2_vae(version)) {
+@@ -667,6 +673,10 @@ struct AutoEncoderKL : public VAE {
+     bool decode_only   = true;
+     AutoEncoderKLModel ae;
+ 
++    static constexpr size_t NORM_GROUPS = 32;
++    GroupNormStats tile_stats;
++    bool tile_stats_active = false;
++
+     AutoEncoderKL(ggml_backend_t backend,
+                   const String2TensorStorage& tensor_storage_map,
+                   const std::string prefix,
+@@ -732,13 +742,84 @@ struct AutoEncoderKL : public VAE {
+ 
+         auto runner_ctx = get_context();
+ 
++        if (tile_stats_active) {
++            tile_stats.begin_graph();
++            runner_ctx.group_norm_stats = &tile_stats;
++        }
++
+         ggml_tensor* out = decode_graph ? ae.decode(&runner_ctx, z) : ae.encode(&runner_ctx, z);
++        if (tile_stats_active && tile_stats.recording) {
++            out = tile_stats.recorded;
++        }
+ 
+         ggml_build_forward_expand(gf, out);
+ 
+         return gf;
+     }
+ 
++    // First pass over the input in parts that do not overlap: adds up what every normalization sees, so that the tiles
++    // of the second pass are normalized with the statistics of the whole picture.
++    bool begin_tiles(int n_threads, const sd::Tensor<float>& input, int tile_w, int tile_h, bool decode_graph) override {
++        const char* setting = getenv("SD_TILE_SHARED_NORM");
++        if (setting != nullptr && atoi(setting) == 0) {
++            return false;
++        }
++        if (ae.has_video_decoder() || input.dim() < 3 || input.numel() != input.shape()[0] * input.shape()[1] * input.shape()[2]) {
++            return false;
++        }
++        const int unit = decode_graph ? 1 : get_scale_factor();
++        const auto xs  = sd_tiling_split_axis(static_cast<int>(input.shape()[0] / unit), tile_w);
++        const auto ys  = sd_tiling_split_axis(static_cast<int>(input.shape()[1] / unit), tile_h);
++        std::vector<std::vector<double>> means, squares;
++        std::vector<double> counts;
++        tile_stats.recording = true;
++        tile_stats_active    = true;
++        bool ok              = true;
++        for (size_t part = 0; ok && part < xs.size() * ys.size(); ++part) {
++            const auto [x, w] = xs[part % xs.size()];
++            const auto [y, h] = ys[part / xs.size()];
++            auto tile         = sd::ops::slice(sd::ops::slice(input, 0, x * unit, (x + w) * unit), 1, y * unit, (y + h) * unit);
++            auto values       = _compute(n_threads, tile, decode_graph);
++            const size_t n    = tile_stats.norms.size();
++            ok                = n > 0 && static_cast<size_t>(values.numel()) == n * 2 * NORM_GROUPS;
++            means.resize(n, std::vector<double>(NORM_GROUPS, 0.0));
++            squares.resize(n, std::vector<double>(NORM_GROUPS, 0.0));
++            counts.resize(n, 0.0);
++            for (size_t i = 0; ok && i < n; ++i) {
++                const float* v     = values.data() + i * 2 * NORM_GROUPS;
++                const double count = static_cast<double>(tile_stats.counts[i]);
++                counts[i] += count;
++                for (size_t g = 0; g < NORM_GROUPS; ++g) {
++                    means[i][g] += v[g] * count;
++                    squares[i][g] += v[NORM_GROUPS + g];
++                }
++            }
++        }
++        tile_stats.recording = false;
++        if (!ok) {
++            tile_stats_active = false;
++            LOG_WARN("no shared normalization statistics, each tile uses its own");
++            return false;
++        }
++        for (size_t i = 0; i < tile_stats.norms.size(); ++i) {
++            auto& norm          = tile_stats.norms[i];
++            const int64_t width = norm.channels / static_cast<int64_t>(NORM_GROUPS);
++            norm.mean.resize(norm.channels);
++            norm.inv_std.resize(norm.channels);
++            for (int64_t c = 0; c < norm.channels; ++c) {
++                const double mean = means[i][c / width] / counts[i];
++                const double var  = std::max(0.0, squares[i][c / width] / counts[i] - mean * mean);
++                norm.mean[c]      = static_cast<float>(mean);
++                norm.inv_std[c]   = static_cast<float>(1.0 / std::sqrt(var + tile_stats.epsilons[i]));
++            }
++        }
++        return true;
++    }
++
++    void end_tiles() override {
++        tile_stats_active = false;
++    }
++
+     sd::Tensor<float> _compute(const int n_threads,
+                                const sd::Tensor<float>& z,
+                                bool decode_graph) override {
+diff --git a/src/model/vae/vae.hpp b/src/model/vae/vae.hpp
+index a6f9457b..4c5d1da2 100644
+--- a/src/model/vae/vae.hpp
++++ b/src/model/vae/vae.hpp
+@@ -115,6 +115,17 @@ protected:
+         }
+     }
+ 
++    // Called before and after the tiles of one picture; the tile size is in latents.
++    virtual bool begin_tiles(int n_threads, const sd::Tensor<float>& input, int tile_w, int tile_h, bool decode_graph) {
++        SD_UNUSED(n_threads);
++        SD_UNUSED(input);
++        SD_UNUSED(tile_w);
++        SD_UNUSED(tile_h);
++        SD_UNUSED(decode_graph);
++        return false;
++    }
++    virtual void end_tiles() {}
++
+     sd::Tensor<float> tiled_compute(const sd::Tensor<float>& input,
+                                     int n_threads,
+                                     int output_width,
+@@ -150,6 +161,16 @@ protected:
+         // Full-width axes wrap in convolutions; split axes wrap between tiles.
+         set_circular_axes(circular_x && p_tile_size_w >= latent_width,
+                           circular_y && p_tile_size_h >= latent_height);
++        const bool several_tiles = p_tile_size_w < latent_width || p_tile_size_h < latent_height;
++        if (several_tiles && begin_tiles(n_threads, input, p_tile_size_w, p_tile_size_h, decode_graph)) {
++            // Tiles normalized alike need less overlap to hide their borders, which pays for the first pass.
++            constexpr float overlap = 0.25f;
++            if (tile_overlap_factor == 0.5f &&
++                sd_tiling_seam_safe_tile_size(static_cast<int>(latent_width), p_tile_size_w, overlap) == p_tile_size_w &&
++                sd_tiling_seam_safe_tile_size(static_cast<int>(latent_height), p_tile_size_h, overlap) == p_tile_size_h) {
++                tile_overlap_factor = overlap;
++            }
++        }
+         auto output = ::process_tiles_2d(input,
+                                          output_width,
+                                          output_height,
+@@ -161,6 +182,7 @@ protected:
+                                          circular_y && p_tile_size_h < latent_height,
+                                          on_processing,
+                                          silent);
++        end_tiles();
+         set_circular_axes(original_circular_x, original_circular_y);
+         return output;
+     }
+diff --git a/src/runtime/tiling.cpp b/src/runtime/tiling.cpp
+index 12c2d6c4..e9a3a2c5 100644
+--- a/src/runtime/tiling.cpp
++++ b/src/runtime/tiling.cpp
+@@ -176,6 +176,17 @@ static sd::Tensor<float> sd_tensor_split_2d(const sd::Tensor<float>& input, int
+     return output;
+ }
+ 
++std::vector<std::pair<int, int>> sd_tiling_split_axis(int dimension, int max_size) {
++    const int parts = std::max(1, (dimension + max_size - 1) / std::max(1, max_size));
++    std::vector<std::pair<int, int>> spans;
++    for (int i = 0; i < parts; ++i) {
++        const int begin = static_cast<int>(int64_t(i) * dimension / parts);
++        const int end   = static_cast<int>(int64_t(i + 1) * dimension / parts);
++        spans.push_back({begin, end - begin});
++    }
++    return spans;
++}
++
+ template <typename Fn>
+ static void sd_parallel_for_planes(int64_t plane_count, int64_t plane_elements, Fn&& fn) {
+     // Planes are independent and each element is still produced by one thread with the same
+diff --git a/src/runtime/tiling.h b/src/runtime/tiling.h
+index 029078fd..5ad545e2 100644
+--- a/src/runtime/tiling.h
++++ b/src/runtime/tiling.h
+@@ -2,6 +2,7 @@
+ #define __SD_RUNTIME_TILING_H__
+ 
+ #include <functional>
++#include <utility>
+ #include <vector>
+ 
+ #include "core/tensor.hpp"
+@@ -44,6 +45,9 @@ sd::Tensor<float> process_tiles_2d_batched(const sd::Tensor<float>& input,
+                                            const TileBatchProcessCallback& on_processing,
+                                            bool silent = false);
+ 
++// Splits an axis into the fewest parts of nearly equal size that do not overlap: {offset, size}, size <= max_size.
++std::vector<std::pair<int, int>> sd_tiling_split_axis(int dimension, int max_size);
++
+ // tile_size adjusted so tiles never barely overlap; max_tile_size > 0 (OOM retry) caps it, never below 4.
+ int sd_tiling_seam_safe_tile_size(int small_dim, int tile_size, float tile_overlap_factor, int max_tile_size = 0);
+ 
