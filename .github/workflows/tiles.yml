@@ -5,7 +5,7 @@ jobs:
   decode:
     runs-on: ubuntu-24.04
     timeout-minutes: 100
-    strategy: { fail-fast: false, matrix: { vae: [flux2, flux1], pic: [fox.png, room.png], group: [plain, two, mid, ref] } }
+    strategy: { fail-fast: false, matrix: { vae: [flux2, flux1], pic: [fox.png, room.png], group: [oracle, prog1, prog2] } }
     steps:
       - uses: actions/checkout@v4
       - run: |
