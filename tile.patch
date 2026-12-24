@@ -134,7 +134,7 @@ index cc64c20e..f10d2d52 100644
      }
  };
 diff --git a/src/model/vae/auto_encoder_kl.hpp b/src/model/vae/auto_encoder_kl.hpp
-index 3199377e..931e5f9c 100644
+index 3199377e..55c4983f 100644
 --- a/src/model/vae/auto_encoder_kl.hpp
 +++ b/src/model/vae/auto_encoder_kl.hpp
 @@ -2,6 +2,8 @@
@@ -157,19 +157,18 @@ index 3199377e..931e5f9c 100644
      int get_encoder_output_channels() {
          int factor = dd_config.double_z ? 2 : 1;
          if (sd_version_uses_flux2_vae(version)) {
-@@ -667,6 +673,11 @@ struct AutoEncoderKL : public VAE {
+@@ -667,6 +673,10 @@ struct AutoEncoderKL : public VAE {
      bool decode_only   = true;
      AutoEncoderKLModel ae;
  
-+    static constexpr int TILE_STATS_PX       = 256;  // edge of the sampled picture
-+    static constexpr int TILE_STATS_BLOCK_PX = 64;   // edge of one block in it
++    static constexpr size_t NORM_GROUPS = 32;
 +    GroupNormStats tile_stats;
 +    bool tile_stats_active = false;
 +
      AutoEncoderKL(ggml_backend_t backend,
                    const String2TensorStorage& tensor_storage_map,
                    const std::string prefix,
-@@ -732,13 +743,65 @@ struct AutoEncoderKL : public VAE {
+@@ -732,13 +742,84 @@ struct AutoEncoderKL : public VAE {
  
          auto runner_ctx = get_context();
  
@@ -188,7 +187,8 @@ index 3199377e..931e5f9c 100644
          return gf;
      }
  
-+    // Statistics for all tiles from one small picture made of blocks spread evenly over the whole input.
++    // First pass over the input in parts that do not overlap: adds up what every normalization sees, so that the tiles
++    // of the second pass are normalized with the statistics of the whole picture.
 +    bool begin_tiles(int n_threads, const sd::Tensor<float>& input, int tile_w, int tile_h, bool decode_graph) override {
 +        const char* setting = getenv("SD_TILE_SHARED_NORM");
 +        if (setting != nullptr && atoi(setting) == 0) {
@@ -197,30 +197,48 @@ index 3199377e..931e5f9c 100644
 +        if (ae.has_video_decoder() || input.dim() < 3 || input.numel() != input.shape()[0] * input.shape()[1] * input.shape()[2]) {
 +            return false;
 +        }
-+        const int unit  = decode_graph ? 1 : get_scale_factor();
-+        const int block = std::max(1, TILE_STATS_BLOCK_PX / get_scale_factor());
-+        const int limit = std::max(block, TILE_STATS_PX / get_scale_factor());
-+        auto sample     = sd_tiling_block_sample(input, std::min(tile_w, limit) * unit, std::min(tile_h, limit) * unit, block * unit);
++        const int unit = decode_graph ? 1 : get_scale_factor();
++        const auto xs  = sd_tiling_split_axis(static_cast<int>(input.shape()[0] / unit), tile_w);
++        const auto ys  = sd_tiling_split_axis(static_cast<int>(input.shape()[1] / unit), tile_h);
++        std::vector<std::vector<double>> means, squares;
++        std::vector<double> counts;
 +        tile_stats.recording = true;
 +        tile_stats_active    = true;
-+        auto values          = _compute(n_threads, sample, decode_graph);
++        bool ok              = true;
++        for (size_t part = 0; ok && part < xs.size() * ys.size(); ++part) {
++            const auto [x, w] = xs[part % xs.size()];
++            const auto [y, h] = ys[part / xs.size()];
++            auto tile         = sd::ops::slice(sd::ops::slice(input, 0, x * unit, (x + w) * unit), 1, y * unit, (y + h) * unit);
++            auto values       = _compute(n_threads, tile, decode_graph);
++            const size_t n    = tile_stats.norms.size();
++            ok                = n > 0 && static_cast<size_t>(values.numel()) == n * 2 * NORM_GROUPS;
++            means.resize(n, std::vector<double>(NORM_GROUPS, 0.0));
++            squares.resize(n, std::vector<double>(NORM_GROUPS, 0.0));
++            counts.resize(n, 0.0);
++            for (size_t i = 0; ok && i < n; ++i) {
++                const float* v     = values.data() + i * 2 * NORM_GROUPS;
++                const double count = static_cast<double>(tile_stats.counts[i]);
++                counts[i] += count;
++                for (size_t g = 0; g < NORM_GROUPS; ++g) {
++                    means[i][g] += v[g] * count;
++                    squares[i][g] += v[NORM_GROUPS + g];
++                }
++            }
++        }
 +        tile_stats.recording = false;
-+        const size_t groups  = 32;
-+        const size_t expected = tile_stats.norms.size() * 2 * groups;
-+        if (values.empty() || static_cast<size_t>(values.numel()) != expected) {
++        if (!ok) {
 +            tile_stats_active = false;
 +            LOG_WARN("no shared normalization statistics, each tile uses its own");
 +            return false;
 +        }
 +        for (size_t i = 0; i < tile_stats.norms.size(); ++i) {
 +            auto& norm          = tile_stats.norms[i];
-+            const float* v      = values.data() + i * 2 * groups;
-+            const int64_t width = norm.channels / static_cast<int64_t>(groups);
++            const int64_t width = norm.channels / static_cast<int64_t>(NORM_GROUPS);
 +            norm.mean.resize(norm.channels);
 +            norm.inv_std.resize(norm.channels);
 +            for (int64_t c = 0; c < norm.channels; ++c) {
-+                const double mean = v[c / width];
-+                const double var  = std::max(0.0, v[groups + c / width] / static_cast<double>(tile_stats.counts[i]) - mean * mean);
++                const double mean = means[i][c / width] / counts[i];
++                const double var  = std::max(0.0, squares[i][c / width] / counts[i] - mean * mean);
 +                norm.mean[c]      = static_cast<float>(mean);
 +                norm.inv_std[c]   = static_cast<float>(1.0 / std::sqrt(var + tile_stats.epsilons[i]));
 +            }
@@ -277,60 +295,45 @@ index a6f9457b..f266558f 100644
          return output;
      }
 diff --git a/src/runtime/tiling.cpp b/src/runtime/tiling.cpp
-index 12c2d6c4..a57a962d 100644
+index 12c2d6c4..e9a3a2c5 100644
 --- a/src/runtime/tiling.cpp
 +++ b/src/runtime/tiling.cpp
-@@ -176,6 +176,40 @@ static sd::Tensor<float> sd_tensor_split_2d(const sd::Tensor<float>& input, int
+@@ -176,6 +176,17 @@ static sd::Tensor<float> sd_tensor_split_2d(const sd::Tensor<float>& input, int
      return output;
  }
  
-+sd::Tensor<float> sd_tiling_block_sample(const sd::Tensor<float>& input, int width, int height, int block) {
-+    GGML_ASSERT(input.dim() >= 3 && block > 0);
-+    auto starts = [block](int64_t dimension, int size) {
-+        const int64_t edge  = std::min<int64_t>(block, dimension);
-+        const int64_t count = std::max<int64_t>(1, std::min<int64_t>(size, dimension) / edge);
-+        std::vector<int64_t> positions;
-+        for (int64_t i = 0; i < count; ++i) {
-+            positions.push_back(count == 1 ? (dimension - edge) / 2 : i * (dimension - edge) / (count - 1));
-+        }
-+        return std::make_pair(edge, positions);
-+    };
-+    const auto [edge_x, xs]    = starts(input.shape()[0], width);
-+    const auto [edge_y, ys]    = starts(input.shape()[1], height);
-+    std::vector<int64_t> shape = input.shape();
-+    shape[0]                   = edge_x * static_cast<int64_t>(xs.size());
-+    shape[1]                   = edge_y * static_cast<int64_t>(ys.size());
-+    sd::Tensor<float> output(shape);
-+    const int64_t in_width  = input.shape()[0];
-+    const int64_t in_plane  = in_width * input.shape()[1];
-+    const int64_t out_plane = shape[0] * shape[1];
-+    for (int64_t plane = 0; plane < input.numel() / in_plane; ++plane) {
-+        float* dst = output.data() + plane * out_plane;
-+        for (int64_t y0 : ys) {
-+            for (int64_t y = y0; y < y0 + edge_y; ++y) {
-+                const float* row = input.data() + plane * in_plane + y * in_width;
-+                for (int64_t x0 : xs) {
-+                    dst = std::copy(row + x0, row + x0 + edge_x, dst);
-+                }
-+            }
-+        }
++std::vector<std::pair<int, int>> sd_tiling_split_axis(int dimension, int max_size) {
++    const int parts = std::max(1, (dimension + max_size - 1) / std::max(1, max_size));
++    std::vector<std::pair<int, int>> spans;
++    for (int i = 0; i < parts; ++i) {
++        const int begin = static_cast<int>(int64_t(i) * dimension / parts);
++        const int end   = static_cast<int>(int64_t(i + 1) * dimension / parts);
++        spans.push_back({begin, end - begin});
 +    }
-+    return output;
++    return spans;
 +}
 +
  template <typename Fn>
  static void sd_parallel_for_planes(int64_t plane_count, int64_t plane_elements, Fn&& fn) {
      // Planes are independent and each element is still produced by one thread with the same
 diff --git a/src/runtime/tiling.h b/src/runtime/tiling.h
-index 029078fd..13bc9373 100644
+index 029078fd..5ad545e2 100644
 --- a/src/runtime/tiling.h
 +++ b/src/runtime/tiling.h
-@@ -44,6 +44,9 @@ sd::Tensor<float> process_tiles_2d_batched(const sd::Tensor<float>& input,
+@@ -2,6 +2,7 @@
+ #define __SD_RUNTIME_TILING_H__
+ 
+ #include <functional>
++#include <utility>
+ #include <vector>
+ 
+ #include "core/tensor.hpp"
+@@ -44,6 +45,9 @@ sd::Tensor<float> process_tiles_2d_batched(const sd::Tensor<float>& input,
                                             const TileBatchProcessCallback& on_processing,
                                             bool silent = false);
  
-+// A width x height sample of the input: blocks of block x block values, spread evenly from edge to edge.
-+sd::Tensor<float> sd_tiling_block_sample(const sd::Tensor<float>& input, int width, int height, int block);
++// Splits an axis into the fewest parts of nearly equal size that do not overlap: {offset, size}, size <= max_size.
++std::vector<std::pair<int, int>> sd_tiling_split_axis(int dimension, int max_size);
 +
  // tile_size adjusted so tiles never barely overlap; max_tile_size > 0 (OOM retry) caps it, never below 4.
  int sd_tiling_seam_safe_tile_size(int small_dim, int tile_size, float tile_overlap_factor, int max_tile_size = 0);
