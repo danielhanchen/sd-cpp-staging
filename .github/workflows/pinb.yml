@@ -1,0 +1,131 @@
+name: pinb-engine
+on: { push: { branches: [cpubench-pinb] } }
+permissions: { contents: write }
+jobs:
+  vulkan:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 120
+    env: { VULKAN_VERSION: 1.4.328.1, VULKAN_SHA256: 241e75b56c91c0d210ed07a7c638ec05a3e5b0e4c66ba9f0ba0f102d823ad6bf }
+    steps:
+      - run: |
+          set -eux; sudo apt-get update -qq; sudo apt-get install -y -qq libvulkan-dev xz-utils ninja-build
+          a="$RUNNER_TEMP/v.tar.xz"; r="$RUNNER_TEMP/vk"; curl --fail --location --retry 3 --output "$a" "https://sdk.lunarg.com/sdk/download/${VULKAN_VERSION}/linux/vulkansdk-linux-x86_64-${VULKAN_VERSION}.tar.xz"
+          echo "$VULKAN_SHA256  $a" | sha256sum --check --strict; mkdir -p "$r"; tar -xJf "$a" -C "$r" --strip-components=1; echo "VULKAN_SDK=$r/x86_64" >> "$GITHUB_ENV"; echo "$r/x86_64/bin" >> "$GITHUB_PATH"
+      - run: |
+          set -eux; git clone -q https://github.com/unslothai/stable-diffusion.cpp s; cd s; git checkout -q be8c5165; git submodule update --init --recursive --depth 1; for p in scripts/unsloth/ggml-patches/*.patch; do git -C ggml apply "../$p"; done
+          cmake -G Ninja -B build -DCMAKE_BUILD_TYPE=Release -DSD_BUILD_EXAMPLES=ON -DSD_SERVER_BUILD_FRONTEND=OFF -DSD_WEBP=OFF -DSD_WEBM=OFF -DGGML_NATIVE=OFF -DSD_VULKAN=ON -DSD_BUILD_SHARED_LIBS=ON -DSD_BUILD_SHARED_GGML_LIB=ON -DBUILD_SHARED_LIBS=ON -DGGML_BACKEND_DL=ON -DGGML_CPU_ALL_VARIANTS=ON -DCMAKE_BUILD_WITH_INSTALL_RPATH=ON -DCMAKE_INSTALL_RPATH='$ORIGIN'
+          cmake --build build --target sd-cli sd-server; for t in $(cmake --build build --target help | grep -oE 'ggml-(cpu-[a-z0-9_]+|vulkan):' | tr -d : | sort -u); do cmake --build build --target $t; done
+          ls build/bin | grep -q 'ggml-vulkan'; build/bin/sd-server --help | grep -A3 'vae-tile-overlap'; build/bin/sd-cli --help | grep -A3 'sage-attn'; cd build/bin; tar -czf ../../../eng_vk.tar.gz sd-cli sd-server $(ls | grep -E '\.so')
+      - env: { GH_TOKEN: '${{ github.token }}' }
+        run: gh release create pinb-bins eng_*.tar.gz -R "$GITHUB_REPOSITORY" --prerelease --target "$GITHUB_SHA" -t pinb-bins -n "throw-away test binaries" || gh release upload pinb-bins eng_*.tar.gz -R "$GITHUB_REPOSITORY" --clobber
+  cuda:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 300
+    env: { CUDA_VERSION: "13.3", CUDA_ARCHS: "75-real" }
+    steps:
+      - name: Free disk for the toolkit
+        run: |
+          set -eux
+          sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/share/boost
+          df -h /
+      - run: |
+          set -eux; git clone -q https://github.com/unslothai/stable-diffusion.cpp src; cd src; git checkout -q be8c5165; git submodule update --init --recursive --depth 1; for p in scripts/unsloth/ggml-patches/*.patch; do git -C ggml apply "../$p"; done
+      - name: Install CUDA toolkit ${{ env.CUDA_VERSION }} (NVIDIA redist)
+        run: |
+          set -eux
+          case "$CUDA_VERSION" in
+            12.8.0) COMPONENTS="cuda_cudart:12.8.90 cuda_nvcc:12.8.93 cuda_nvrtc:12.8.93 libcublas:12.8.4.1 cuda_nvtx:12.8.90 cuda_profiler_api:12.8.90 cuda_cccl:12.8.90" ;;
+            13.3)   COMPONENTS="cuda_crt:13.3.33 cuda_cudart:13.3.29 cuda_nvcc:13.3.33 cuda_nvrtc:13.3.33 libcublas:13.5.1.27 libnvvm:13.3.33 cuda_nvtx:13.3.29 cuda_profiler_api:13.3.27 cccl:13.3.3.3.1" ;;
+            *) echo "no redist component table for CUDA $CUDA_VERSION" >&2; exit 1 ;;
+          esac
+          PREFIX="$HOME/cuda-$CUDA_VERSION"
+          mkdir -p "$PREFIX"
+          BASE="https://developer.download.nvidia.com/compute/cuda/redist"
+          for cv in $COMPONENTS; do
+            comp="${cv%:*}"; ver="${cv#*:}"
+            name="${comp}-linux-x86_64-${ver}-archive"
+            curl -fsSL --retry 3 -o comp.tar.xz "$BASE/${comp}/linux-x86_64/${name}.tar.xz"
+            tar -xf comp.tar.xz
+            cp -a "${name}/." "$PREFIX"/
+            rm -rf comp.tar.xz "${name}"
+          done
+          ln -sfn lib "$PREFIX/lib64"
+          {
+            echo "CUDA_PATH=$PREFIX"
+            echo "CUDA_HOME=$PREFIX"
+            echo "LD_LIBRARY_PATH=$PREFIX/lib:${LD_LIBRARY_PATH:-}"
+          } >> "$GITHUB_ENV"
+          echo "$PREFIX/bin" >> "$GITHUB_PATH"
+          "$PREFIX/bin/nvcc" --version
+
+      - name: cuDNN headers (build time only)
+        run: |
+          set -euo pipefail
+          deb=libcudnn9-headers-cuda-12_9.27.0.42-1_amd64.deb
+          curl -fsSL --retry 3 -o "$RUNNER_TEMP/$deb" \
+            "https://developer.download.nvidia.com/compute/cuda/repos/ubuntu2204/x86_64/$deb"
+          echo "68243ab04422da565e0bafec00f64ac08cfd82d805c8015c0c503af7ab4dd1d6  $RUNNER_TEMP/$deb" | sha256sum -c -
+          dpkg -x "$RUNNER_TEMP/$deb" "$RUNNER_TEMP/cudnn-deb"
+          inc="$RUNNER_TEMP/cudnn-include"
+          mkdir -p "$inc"
+          for f in "$RUNNER_TEMP"/cudnn-deb/usr/include/x86_64-linux-gnu/cudnn*_v9.h; do
+            b="$(basename "$f")"
+            ln -s "$f" "$inc/${b%_v9.h}.h"
+          done
+          test -e "$inc/cudnn.h"
+          echo "CUDNN_INCLUDE_DIR=$inc" >> "$GITHUB_ENV"
+      - name: Build sd-cli + sd-server (CUDA)
+        working-directory: src
+        run: |
+          set -euo pipefail
+          cmake -B build \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DSD_BUILD_EXAMPLES=ON \
+            -DSD_SERVER_BUILD_FRONTEND=OFF \
+            -DSD_WEBP=OFF -DSD_WEBM=OFF \
+            -DGGML_NATIVE=OFF \
+            -DSDCPP_BUILD_VERSION='pinb' \
+            -DSDCPP_BUILD_COMMIT='be8c5165' \
+            -DSD_CUDA=ON \
+            -DSD_BUILD_SHARED_LIBS=ON \
+            -DSD_BUILD_SHARED_GGML_LIB=ON \
+            -DBUILD_SHARED_LIBS=ON \
+            -DCMAKE_CUDA_COMPILER="$CUDA_PATH/bin/nvcc" \
+            -DGGML_CUDA_CUDNN=ON \
+            -DGGML_CUDA_CUDNN_INCLUDE_DIR="$CUDNN_INCLUDE_DIR" \
+            -DCMAKE_CUDA_ARCHITECTURES="$CUDA_ARCHS"
+          cmake --build build --config Release -j "$(nproc)" --target sd-cli sd-server
+      - name: Pin the bundle's own ggml; leave the CUDA runtime to the host
+        run: |
+          set -euo pipefail
+          BIN="${GITHUB_WORKSPACE}/src/build/bin"
+          MAJOR="${CUDA_VERSION%%.*}"
+          sudo apt-get update -qq && sudo apt-get install -y -qq patchelf
+          for f in "$BIN"/sd-cli "$BIN"/sd-server "$BIN"/libggml*.so* "$BIN"/libstable-diffusion*.so*; do
+            [ -f "$f" ] && [ ! -L "$f" ] || continue
+            patchelf --force-rpath --set-rpath '$ORIGIN' "$f"
+          done
+          ls -la "$BIN"
+          if ls "$BIN" | grep -qE '^lib(cudart|cublas|cublasLt)\.so'; then
+            echo "ERROR: a CUDA runtime library is in the bundle; the host provides it" >&2
+            exit 1
+          fi
+          cuda_lib="$(ls "$BIN"/libggml-cuda.so* | head -1)"
+          for so in "libcudart.so.${MAJOR}" "libcublas.so.${MAJOR}"; do
+            readelf -d "$cuda_lib" | grep -qF "[${so}]" \
+              || { echo "ERROR: $(basename "$cuda_lib") does not link ${so}" >&2; exit 1; }
+          done
+          allowed=" libcuda.so.1 libcudart.so.${MAJOR} libcublas.so.${MAJOR} libcublasLt.so.${MAJOR} "
+          for f in "$BIN"/sd-cli "$BIN"/sd-server "$BIN"/libggml*.so* "$BIN"/libstable-diffusion*.so*; do
+            [ -f "$f" ] && [ ! -L "$f" ] || continue
+            for so in $(readelf -d "$f" | sed -n 's/.*(NEEDED).*\[\(lib\(cu\|nv\)[^]]*\)\].*/\1/p'); do
+              case "$allowed" in
+                *" $so "*) ;;
+                *) echo "ERROR: $(basename "$f") links $so; only ${allowed} may come from the host" >&2; exit 1 ;;
+              esac
+            done
+          done
+      - run: |
+          set -eux; cd src/build/bin; tar -czf ../../../eng_cuda13.tar.gz sd-cli sd-server $(ls | grep -E '\.so')
+      - env: { GH_TOKEN: '${{ github.token }}' }
+        run: gh release create pinb-bins eng_*.tar.gz -R "$GITHUB_REPOSITORY" --prerelease --target "$GITHUB_SHA" -t pinb-bins -n "throw-away test binaries" || gh release upload pinb-bins eng_*.tar.gz -R "$GITHUB_REPOSITORY" --clobber
