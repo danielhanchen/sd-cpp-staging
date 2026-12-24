@@ -28,7 +28,7 @@ index 9c085e8a..f473fc6e 100644
          {"",
           "--hires-scale",
 diff --git a/src/core/ggml_extend.cpp b/src/core/ggml_extend.cpp
-index 80d067fb..9c9e1af3 100644
+index 80d067fb..f4635fb7 100644
 --- a/src/core/ggml_extend.cpp
 +++ b/src/core/ggml_extend.cpp
 @@ -864,7 +864,7 @@ ggml_tensor* ggml_ext_attention_ext(GGMLRunnerContext* runner_ctx,
@@ -36,7 +36,7 @@ index 80d067fb..9c9e1af3 100644
              const int64_t row_elems = L_k * q->ne[2] * q->ne[3];
              chunk                   = std::max<int64_t>(1, (int64_t(1) << 29) / std::max<int64_t>(1, row_elems));
 -            chunk                   = std::min(chunk, L_q);
-+            chunk                   = std::min(chunk, (L_q + runner_ctx->attn_min_chunks - 1) / runner_ctx->attn_min_chunks);
++            chunk                   = std::min({chunk, L_q, runner_ctx->attn_max_rows});
              chunk                   = attention_query_chunk_for_backend(runner_ctx->backend, q, k, v, chunk);
          }
          chunk = std::max<int64_t>(1, chunk);
@@ -112,7 +112,7 @@ index 2c11a22a..274e56d2 100644
                                   ggml_tensor* x,
                                   ggml_tensor* w,
 diff --git a/src/core/ggml_runner.h b/src/core/ggml_runner.h
-index 734c118c..b6b1d23a 100644
+index 734c118c..10c9a5a7 100644
 --- a/src/core/ggml_runner.h
 +++ b/src/core/ggml_runner.h
 @@ -74,6 +74,33 @@ struct WeightAdapter {
@@ -154,7 +154,7 @@ index 734c118c..b6b1d23a 100644
      float ip_scale                                                   = 1.0f;
      std::shared_ptr<WeightAdapter> weight_adapter                    = nullptr;
 +    GroupNormStats* group_norm_stats                                 = nullptr;
-+    int attn_min_chunks                                              = 1;  // fewest query chunks of the manual attention, bounds its score matrix
++    int64_t attn_max_rows                                            = INT64_MAX;  // most query rows per chunk of the manual attention, bounds its score matrix
      std::vector<std::pair<ggml_tensor*, std::string>>* debug_tensors = nullptr;
      std::function<ggml_tensor*(const std::string&)> get_cache_tensor;
      std::function<void(const std::string&, ggml_tensor*)> cache_tensor;
@@ -173,7 +173,7 @@ index cc64c20e..f10d2d52 100644
      }
  };
 diff --git a/src/model/vae/auto_encoder_kl.hpp b/src/model/vae/auto_encoder_kl.hpp
-index 3199377e..bd8b2cbe 100644
+index 3199377e..1d010a98 100644
 --- a/src/model/vae/auto_encoder_kl.hpp
 +++ b/src/model/vae/auto_encoder_kl.hpp
 @@ -2,6 +2,8 @@
@@ -418,8 +418,8 @@ index 3199377e..bd8b2cbe 100644
 +            out = ae.encode(&runner_ctx, z);
 +        } else if (decode_part == DecodePart::HEAD) {
 +            // One score matrix over the whole latent would be many times larger than everything else here.
-+            runner_ctx.attn_min_chunks = getenv("TEST_CHUNKS") ? atoi(getenv("TEST_CHUNKS")) : 128;
-+            out                        = ae.decode_head(&runner_ctx, z, true);
++            runner_ctx.attn_max_rows = 512;
++            out                      = ae.decode_head(&runner_ctx, z, true);
 +        } else if (decode_part == DecodePart::TAIL) {
 +            out = ae.decode_tail(&runner_ctx, z);
 +        } else {
