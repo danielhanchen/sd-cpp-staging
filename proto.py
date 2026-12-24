@@ -34,11 +34,12 @@ def tiled(z, px, ov, f=dec, scale=None):
     return out, n
 
 # --- group norm with statistics taken elsewhere
-GN = [m for m in vae.decoder.modules() if isinstance(m, torch.nn.GroupNorm)]; MODE = {"m": None}; ST = {}
+GN = [m for m in vae.decoder.modules() if isinstance(m, torch.nn.GroupNorm)]; MODE = {"m": None}; ST = {}; NEW = {}
 def gn(self, h):
     if MODE["m"] is None: return torch.nn.functional.group_norm(h, self.num_groups, self.weight, self.bias, self.eps)
     b, c = h.shape[:2]; g = h.reshape(b, self.num_groups, -1)
     if MODE["m"] == "rec": s = ST.setdefault(id(self), []); s.append((g.mean(-1), g.var(-1, unbiased=False))); m, v = s[-1]
+    elif MODE["m"] == "both": NEW.setdefault(id(self), []).append((g.mean(-1), g.var(-1, unbiased=False))); m, v = ST[id(self)]
     else: m, v = ST[id(self)] if id(self) in ST else (g.mean(-1), g.var(-1, unbiased=False))
     v_ = 1 / (v + self.eps).sqrt(); sh = (b, c, *[1] * (h.dim() - 2)); r = lambda t: t.repeat_interleave(c // self.num_groups, 1).reshape(sh)  # noqa: E731
     return (h - r(m)) * r(v_) * self.weight.reshape(1, c, *sh[2:]) + self.bias.reshape(1, c, *sh[2:])
@@ -72,24 +73,27 @@ def go(tag, f):
     except Exception as e: print("RES_ERR", tag, repr(e)[:400], flush=True)  # noqa: BLE001
     off()
 os.makedirs("out", exist_ok=True); t = time.time(); W0 = dec(z); print("whole", round(time.time() - t, 1), "s", "group norms", len(GN), flush=True); score("whole", W0, time.time() - t)
-for px in (256, 512, 768) if not os.environ.get("ONLY") else ():
-    for ov in ((.5,) if QUICK else (.25, .5)): go(f"t{px}_o{int(ov * 100)}", lambda: tiled(z, px, ov))
-ONLY = os.environ.get("ONLY", "")
-if GN:
-    for px in (256, 512):
-        for b in (2, 4, 8, 16):
-            if b * S < px and px < PX: go(f"mosaic{px}b{b}_t256", lambda: (stats(lambda: dec(mosaic(z, px, b))), tiled(z, 256, .5))[1])
-if GN and not ONLY:
-    for px in (256, 512):
-        go(f"small{px}_t256", lambda: (stats(lambda: dec(small(z, px))), tiled(z, 256, .5))[1]); go(f"area{px}_t256", lambda: (stats(lambda: dec(small_area(z, px))), tiled(z, 256, .5))[1])
-        go(f"small{px}_t512", lambda: (stats(lambda: dec(small(z, px))), tiled(z, 512, .5))[1]) if px == 512 or not QUICK else None
-    go("twopass_t256", lambda: (stats(lambda: tiled(z, 256, 0.0)), tiled(z, 256, .5))[1])   # statistics pooled over all tiles
-    # the middle block sees the whole latent (cheap at that size), only the upsampling blocks are tiled
-    D = vae.decoder; pre = lambda z: D.mid_block(D.conv_in(vae.post_quant_conv(z) if getattr(vae, "post_quant_conv", None) is not None else z)); up = lambda h: [h := b(h) for b in D.up_blocks][-1]; post = lambda h: D.conv_out(D.conv_act(D.conv_norm_out(up(h))))  # noqa: E731
-    go("mid", lambda: post(pre(z)))   # must equal the whole decode
-    go("mid_t256", lambda: tiled(pre(z), 256, .5, post)); go("mid_t512", lambda: tiled(pre(z), 512, .5, post))
-    for px in (256, 512): go(f"mid_small{px}_t256", lambda: (stats(lambda: post(small(pre(z), px))), tiled(pre(z), 256, .5, post))[1]) if not QUICK else None
-    go("mid_twopass_t256", lambda: (stats(lambda: tiled(pre(z), 256, 0.0, post)), tiled(pre(z), 256, .5, post))[1])
-    # exact: every norm waits for all tiles, so its statistics are those of the whole picture
-if os.path.isdir(FA) and z.dim() == 4: go("reference_512", lambda: reference(z, 512 // S, 128 // S)); go("reference_256", lambda: reference(z, 256 // S, 64 // S))
-json.dump(R, open(f"out/{name}_{os.path.basename(pic)[:-4]}.json", "w"))
+D = vae.decoder; pq = getattr(vae, "post_quant_conv", None)
+def pre(z): return D.mid_block(D.conv_in(pq(z) if pq is not None else z))
+def post(h):
+    for b in D.up_blocks: h = b(h)
+    return D.conv_out(D.conv_act(D.conv_norm_out(h)))
+def passes(n, px, ov, f=dec, z_=None):   # n statistics passes over all tiles (first with each tile's own), then the picture
+    q = z if z_ is None else z_
+    for k in range(n):
+        old = dict(ST)
+        if k == 0: ST.clear(); MODE["m"] = "rec"; tiled(q, px, 0.0, f); pool()
+        else:   # normalise with the last statistics while measuring new ones
+            NEW.clear(); MODE["m"] = "both"; tiled(q, px, 0.0, f); ST.clear(); ST.update({k_: v for k_, v in NEW.items()}); pool()
+        MODE["m"] = "use"
+    return tiled(q, px, ov, f)
+G = os.environ["GROUP"]
+if G == "plain":
+    for px in (256, 512, 768): go(f"t{px}_o50", lambda: tiled(z, px, .5))
+    go("t256_o25", lambda: tiled(z, 256, .25))
+if G == "two":
+    go("two1_t256_o50", lambda: passes(1, 256, .5)); go("two1_t256_o25", lambda: passes(1, 256, .25)); go("two2_t256_o25", lambda: passes(2, 256, .25)); go("two3_t256_o25", lambda: passes(3, 256, .25))
+if G == "mid":
+    h = pre(z); go("mid_t256_o50", lambda: tiled(h, 256, .5, post)); go("mid_two1_t256_o25", lambda: passes(1, 256, .25, post, h)); go("mid_two2_t256_o25", lambda: passes(2, 256, .25, post, h)); go("mid_two1_t512_o25", lambda: passes(1, 512, .25, post, h))
+if G == "ref": go("reference_512", lambda: reference(z, 512 // S, 128 // S)); go("reference_256", lambda: reference(z, 256 // S, 64 // S)); go("two1_t512_o25", lambda: passes(1, 512, .25))
+json.dump(R, open(f"out/{name}_{os.path.basename(pic)[:-4]}_{G}.json", "w"))
