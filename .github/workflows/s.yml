@@ -7,6 +7,7 @@ jobs:
     runs-on: ${{ matrix.os }}
     timeout-minutes: 45
     defaults: { run: { shell: bash } }
+    env: { MSYS_NO_PATHCONV: '1' }
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
