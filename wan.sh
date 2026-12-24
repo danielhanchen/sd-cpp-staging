@@ -1,0 +1,7 @@
+set -u; mkdir -p out; python3 -m venv v; v/bin/pip install -q huggingface_hub hf_xet
+for a in base tile; do mkdir -p $a; curl -fsSL "https://github.com/danielhanchen/sd-cpp-staging/releases/download/r18w-bins/vk_$a.tar.gz" | tar -xz -C $a; done
+d(){ v/bin/hf download "$1" "$2" --local-dir m >/dev/null && echo "m/$2"; }
+D=$(d Comfy-Org/Wan_2.1_ComfyUI_repackaged split_files/diffusion_models/wan2.1_t2v_1.3B_fp16.safetensors); V=$(d Comfy-Org/Wan_2.1_ComfyUI_repackaged split_files/vae/wan_2.1_vae.safetensors); E=$(d city96/umt5-xxl-encoder-gguf umt5-xxl-encoder-Q4_K_M.gguf); ls -la m/* | head
+for k in "whole" "t128 --vae-tiling --vae-tile-size 128" "t128o25 --vae-tiling --vae-tile-size 128 --vae-tile-overlap 0.25"; do set -- $k; n=$1; shift
+  for a in base tile; do $a/sd-cli -M vid_gen --backend cpu --diffusion-model $D --vae $V --t5xxl $E --diffusion-fa -p "a red fox walks through snow" -W 256 -H 256 --video-frames 9 --steps 3 --cfg-scale 1 --seed 42 -o out/${n}_$a.avi -v "$@" > out/${n}_$a.log 2>&1; echo "WAN $n $a rc=$? $(sha256sum out/${n}_$a.avi | cut -c1-16) $(stat -c %s out/${n}_$a.avi) $(grep -oE 'processing [0-9]+ tiles|decode graph completed, taking [0-9.]+s' out/${n}_$a.log | tr '\n' ' ')"; done; cmp out/${n}_base.avi out/${n}_tile.avi && echo "WAN $n IDENTICAL" || { echo "WAN $n DIFFERENT"; tail -5 out/${n}_tile.log; }; done
+cmp -s out/whole_base.avi out/t128_base.avi && echo "WAN tiles change nothing: VOID" || echo "WAN tiled differs from whole, as it should"

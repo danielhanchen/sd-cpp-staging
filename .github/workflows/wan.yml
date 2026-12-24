@@ -1,0 +1,13 @@
+name: vae-wan-identity
+on: { push: { branches: [cpubench-vae-wan] } }
+permissions: { contents: read }
+jobs:
+  wan:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+      - run: sudo apt-get update -qq; sudo apt-get install -y -qq libvulkan1 libgomp1; bash wan.sh
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with: { name: wan, path: out }
