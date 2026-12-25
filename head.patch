@@ -1,0 +1,452 @@
+diff --git a/examples/server/api.md b/examples/server/api.md
+index f5033baf..683cfd0f 100644
+--- a/examples/server/api.md
++++ b/examples/server/api.md
+@@ -1042,6 +1042,7 @@ Fields returned in `features_by_mode.img_gen`:
+ - `cancel_queued`
+ - `cancel_generating`
+ - `preview`
++- `output_latent`
+ 
+ Fields returned in `features_by_mode.vid_gen`:
+ 
+@@ -1377,6 +1378,14 @@ HTTP-only output fields:
+ | --- | --- |
+ | `output_format` | `string` |
+ | `output_compression` | `integer` |
++| `output_latent` | `boolean` |
++
++`output_latent: true` skips the VAE decode: each result item carries the final denoised latent instead of
++image bytes, for clients that run the VAE themselves. The latent is in the diffusion model's latent space
++(before the VAE's scale, shift or normalization), as `latent.b64` (base64 of little-endian float32 values),
++`latent.dtype` (`"float32"`) and `latent.shape` (outermost dimension first, `[N, C, H, W]`).
++`features_by_mode.img_gen.output_latent` is `true` when the loaded model supports it. The request is rejected
++for layered, AnimateDiff, P-H3-Image and pixel-space models, and when ADetailer is configured.
+ 
+ ### Optional Field Handling
+ 
+@@ -1420,6 +1429,15 @@ Example completed job:
+ }
+ ```
+ 
++With `output_latent: true`, each image item holds the latent instead of `b64_json`:
++
++```json
++{
++  "index": 0,
++  "latent": {"b64": "AAAAPwAAgD8...", "dtype": "float32", "shape": [1, 128, 64, 64]}
++}
++```
++
+ ### Failure Result
+ 
+ Example failed job:
+diff --git a/examples/server/async_jobs.cpp b/examples/server/async_jobs.cpp
+index 2a356922..e936441e 100644
+--- a/examples/server/async_jobs.cpp
++++ b/examples/server/async_jobs.cpp
+@@ -236,6 +236,7 @@ bool cancel_queued_job(AsyncJobManager& manager, AsyncGenerationJob& job) {
+     job.status       = AsyncJobStatus::Cancelled;
+     job.completed_at = unix_timestamp_now_ms();
+     job.result_images_b64.clear();
++    job.result_latent_shapes.clear();
+     job.result_generation_info = nullptr;
+     job.result_media_b64.clear();
+     job.result_media_mime_type.clear();
+@@ -304,6 +305,12 @@ json make_async_job_json(const AsyncJobManager& manager, const AsyncGenerationJo
+         } else {
+             json images = json::array();
+             for (size_t i = 0; i < job.result_images_b64.size(); ++i) {
++                if (job.img_gen.output_latent) {
++                    images.push_back({{"index", i},
++                                      {"latent", {{"b64", job.result_images_b64[i]}, {"dtype", "float32"}, {"shape", job.result_latent_shapes.at(i)}}},
++                                      {"generation_info", job.result_generation_info.at(i)}});
++                    continue;
++                }
+                 images.push_back({{"index", i}, {"b64_json", job.result_images_b64[i]}, {"generation_info", job.result_generation_info.at(i)}});
+             }
+             result["result"] = {
+@@ -342,6 +349,39 @@ json make_async_job_json(const AsyncJobManager& manager, const AsyncGenerationJo
+     return result;
+ }
+ 
++// Base64 float32 latents for an output_latent job; frees the result.
++static bool collect_latent_outputs(const ServerRuntime& runtime,
++                                   AsyncGenerationJob& job,
++                                   sd_image_generation_result_t* generated,
++                                   std::vector<std::string>& output_latents,
++                                   json& output_info,
++                                   std::string& error_message) {
++    std::unique_ptr<sd_image_generation_result_t, decltype(&free_sd_image_generation_result)> owner(generated, &free_sd_image_generation_result);
++    job.result_latent_shapes.clear();
++    if (generated == nullptr || generated->count <= 0) {
++        error_message = "generate_image returned no latents";
++        return false;
++    }
++    for (int i = 0; i < generated->count; ++i) {
++        const sd_image_result_t& item = generated->items[i];
++        if (item.latent == nullptr || item.latent_dims <= 0) {
++            error_message = "generate_image returned an image without its latent";
++            return false;
++        }
++        std::vector<int64_t> shape(item.latent_shape, item.latent_shape + item.latent_dims);
++        int64_t numel = 1;
++        for (int64_t extent : shape) {
++            numel *= extent;
++        }
++        const uint8_t* bytes = reinterpret_cast<const uint8_t*>(item.latent);
++        output_latents.push_back(base64_encode(std::vector<uint8_t>(bytes, bytes + numel * sizeof(float))));
++        output_info.push_back(json::parse(generation_info_with_relative_lora_paths(item.generation_info ? item.generation_info : "",
++                                                                                   runtime.ctx_params->lora_model_dir)));
++        job.result_latent_shapes.push_back(std::move(shape));
++    }
++    return true;
++}
++
+ bool execute_img_gen_job(ServerRuntime& runtime,
+                          AsyncGenerationJob& job,
+                          std::vector<std::string>& output_images,
+@@ -361,6 +401,13 @@ bool execute_img_gen_job(ServerRuntime& runtime,
+         JobCallbacksGuard callbacks(runtime.sd_ctx, job);
+         sd_image_generation_result_t* generated = nullptr;
+         generate_image(runtime.sd_ctx, &params, &generated);
++        if (job.img_gen.output_latent) {
++            if (job.cancel_requested.load()) {
++                free_sd_image_generation_result(generated);
++                return false;
++            }
++            return collect_latent_outputs(runtime, job, generated, output_images, output_info, error_message);
++        }
+         results.adopt(generated, runtime.ctx_params->lora_model_dir);
+         if (job.cancel_requested.load()) {
+             return false;
+@@ -572,6 +619,7 @@ void async_job_worker(ServerRuntime& runtime) {
+                 job->error_code    = "generation_failed";
+                 job->error_message = error_message.empty() ? "unknown generation error" : error_message;
+                 job->result_images_b64.clear();
++                job->result_latent_shapes.clear();
+                 job->result_generation_info = nullptr;
+                 job->result_media_b64.clear();
+                 job->result_media_bytes.reset();
+diff --git a/examples/server/async_jobs.h b/examples/server/async_jobs.h
+index 21cb3a0e..b885e1bb 100644
+--- a/examples/server/async_jobs.h
++++ b/examples/server/async_jobs.h
+@@ -52,6 +52,8 @@ struct AsyncGenerationJob {
+     ImgGenJobRequest img_gen;
+     VidGenJobRequest vid_gen;
+     std::vector<std::string> result_images_b64;
++    // With img_gen.output_latent, result_images_b64 holds float32 latents of these shapes.
++    std::vector<std::vector<int64_t>> result_latent_shapes;
+     json result_generation_info;
+     std::string result_media_b64;
+     // Uncompressed results (avi_raw) are kept as bytes and served by GET /sdcpp/v1/jobs/{id}/media, not base64.
+diff --git a/examples/server/routes_sdcpp.cpp b/examples/server/routes_sdcpp.cpp
+index dc4b1328..9164b91b 100644
+--- a/examples/server/routes_sdcpp.cpp
++++ b/examples/server/routes_sdcpp.cpp
+@@ -211,6 +211,7 @@ static json make_img_gen_features_json() {
+         {"cancel_queued", true},
+         {"cancel_generating", true},
+         {"preview", true},
++        {"output_latent", true},
+     };
+ }
+ 
+@@ -371,6 +372,7 @@ static json make_capabilities_json(ServerRuntime& runtime) {
+             features["mask_image"]       = generation_features.at("mask_image").get<bool>() && generation_features.at("img2img").get<bool>();
+             features["control_image"]    = generation_features.at("controlnet").get<bool>() || generation_features.at("control_image").get<bool>();
+             features["ip_adapter_image"] = generation_features.at("ip_adapter");
++            features["output_latent"]    = sd_ctx_supports_latent_output(runtime.sd_ctx);
+         }
+         return features;
+     };
+@@ -463,6 +465,21 @@ static bool parse_img_gen_request(const json& body,
+     }
+     request.preview_mode     = body.value("preview", std::string("none"));
+     request.preview_interval = body.value("preview_interval", 1);
++    if (body.contains("output_latent")) {
++        if (!body["output_latent"].is_boolean()) {
++            error_message = "output_latent must be a boolean";
++            return false;
++        }
++        request.output_latent = body["output_latent"].get<bool>();
++    }
++    if (request.output_latent && !sd_ctx_supports_latent_output(runtime.sd_ctx)) {
++        error_message = "output_latent is not available for the loaded model";
++        return false;
++    }
++    if (request.output_latent && request.adetailer_enabled && !runtime.default_gen_params->ad_model_path.empty()) {
++        error_message = "output_latent cannot be combined with ADetailer";
++        return false;
++    }
+     // Intentionally disable prompt-embedded LoRA tag parsing for server APIs.
+     if (!request.gen_params.resolve_and_validate(IMG_GEN, "", runtime.ctx_params->hires_upscalers_dir, true)) {
+         error_message = "invalid generation parameters";
+diff --git a/examples/server/runtime.h b/examples/server/runtime.h
+index ba9ddc41..a781f6e6 100644
+--- a/examples/server/runtime.h
++++ b/examples/server/runtime.h
+@@ -88,9 +88,13 @@ struct ImgGenJobRequest {
+     int preview_interval      = 1;
+     bool adetailer_enabled    = true;
+     std::vector<ServerADetailerPass> adetailer_passes;
++    // Return the final latents instead of decoded images (the client runs the VAE).
++    bool output_latent = false;
+ 
+     sd_img_gen_params_t to_sd_img_gen_params_t() {
+-        return gen_params.to_sd_img_gen_params_t();
++        sd_img_gen_params_t params = gen_params.to_sd_img_gen_params_t();
++        params.output_latent       = output_latent;
++        return params;
+     }
+ };
+ 
+diff --git a/include/stable-diffusion.h b/include/stable-diffusion.h
+index 40de11d9..74e01587 100644
+--- a/include/stable-diffusion.h
++++ b/include/stable-diffusion.h
+@@ -276,6 +276,13 @@ typedef struct {
+     sd_image_t image;
+     // Owned UTF-8 JSON using the sdcpp.generation/v1 schema.
+     char* generation_info;
++    // Set only when sd_img_gen_params_t.output_latent was requested; image.data is then NULL.
++    // The final denoised latent in the diffusion model's latent space (before the VAE's
++    // scale, shift or normalization), float32, row-major over latent_shape with the outermost
++    // dimension first: [N, C, H, W] for image latents.
++    float* latent;
++    int latent_dims;
++    int64_t latent_shape[5];
+ } sd_image_result_t;
+ 
+ typedef struct {
+@@ -460,6 +467,9 @@ typedef struct {
+     bool circular_y;
+     sd_image_preprocess_params_t image_preprocess;
+     enum sd_control_type_t control_type;
++    // Skip the VAE decode and return each final latent in sd_image_result_t.latent, for callers
++    // that decode it themselves. Not available for layered, AnimateDiff or pixel-space models.
++    bool output_latent;
+ } sd_img_gen_params_t;
+ 
+ typedef struct {
+@@ -539,6 +549,8 @@ SD_API int32_t sd_get_num_physical_cores();
+ SD_API const char* sd_get_system_info();
+ SD_API bool sd_ctx_supports_image_generation(const sd_ctx_t* sd_ctx);
+ SD_API bool sd_ctx_supports_video_generation(const sd_ctx_t* sd_ctx);
++// Whether generate_image() accepts sd_img_gen_params_t.output_latent for the loaded model.
++SD_API bool sd_ctx_supports_latent_output(const sd_ctx_t* sd_ctx);
+ 
+ // ControlNet hot-swap APIs are not safe to call while generation is in flight.
+ SD_API bool sd_ctx_load_control_net(sd_ctx_t* sd_ctx, const char* path);
+diff --git a/src/detailer.cpp b/src/detailer.cpp
+index 9c48ca47..4c8c47f6 100644
+--- a/src/detailer.cpp
++++ b/src/detailer.cpp
+@@ -979,6 +979,7 @@ bool adetail_image(adetailer_ctx_t* context,
+         generation.negative_prompt     = negative_prompt.c_str();
+         generation.init_image          = local_image;
+         generation.mask_image          = local_mask;
++        generation.output_latent       = false;  // the detailer composites pixels
+         generation.width               = params.inpaint_width;
+         generation.height              = params.inpaint_height;
+         generation.strength            = params.denoising_strength;
+diff --git a/src/generation_info.cpp b/src/generation_info.cpp
+index a37599eb..88a89608 100644
+--- a/src/generation_info.cpp
++++ b/src/generation_info.cpp
+@@ -287,6 +287,7 @@ void free_sd_image_generation_result(sd_image_generation_result_t* result) {
+     for (int i = 0; i < result->count; ++i) {
+         free(result->items[i].image.data);
+         free(result->items[i].generation_info);
++        free(result->items[i].latent);
+     }
+     free(result->items);
+     free(result);
+diff --git a/src/pipeline/generation.h b/src/pipeline/generation.h
+index 48c4747a..02e23101 100644
+--- a/src/pipeline/generation.h
++++ b/src/pipeline/generation.h
+@@ -58,12 +58,18 @@ namespace sd::pipeline {
+         }
+     };
+ 
++    // False for models without a VAE and where one latent is not one image.
++    bool supports_latent_output(const StableDiffusionGGML* sd);
++
+     // Callers hold ExecutionScope; AnimateDiff reuses the image path within the same scope.
++    // With sd_img_gen_params->output_latent, latents_out receives the final latents and the
++    // returned images are pixel-less placeholders (data NULL), one per latent.
+     bool generate_image(StableDiffusionGGML* sd,
+                         const sd_img_gen_params_t* sd_img_gen_params,
+                         sd_image_t** images_out,
+                         int* num_images_out,
+-                        std::vector<nlohmann::json>* infos_out = nullptr);
++                        std::vector<nlohmann::json>* infos_out      = nullptr,
++                        std::vector<sd::Tensor<float>>* latents_out = nullptr);
+ 
+     bool generate_video(StableDiffusionGGML* sd,
+                         const sd_vid_gen_params_t* sd_vid_gen_params,
+diff --git a/src/pipeline/image.cpp b/src/pipeline/image.cpp
+index 1174415f..27af35e2 100644
+--- a/src/pipeline/image.cpp
++++ b/src/pipeline/image.cpp
+@@ -938,13 +938,51 @@ namespace sd::pipeline {
+         return {};
+     }
+ 
++    // The final latent is the whole result only where one latent decodes to one image.
++    bool supports_latent_output(const StableDiffusionGGML* sd) {
++        const auto* traits = find_model_traits(sd->version);
++        return traits != nullptr && !traits->fake_vae && !traits->supports_video_generation &&
++               !sd_version_is_pid(sd->version) && sd->version != VERSION_QWEN_IMAGE_LAYERED &&
++               sd->version != VERSION_P_H3_IMAGE && sd->animatediff_num_frames <= 1;
++    }
++
++    static sd_image_t* latent_output_placeholders(const GenerationRequest& request,
++                                                  std::vector<sd::Tensor<float>>& final_latents,
++                                                  std::vector<sd::Tensor<float>>* latents_out,
++                                                  int* num_images_out) {
++        if (final_latents.empty() || latents_out == nullptr) {
++            LOG_ERROR(final_latents.empty() ? "no latent images to return" : "output_latent needs a latent destination");
++            return nullptr;
++        }
++        const int count     = static_cast<int>(final_latents.size());
++        sd_image_t* results = (sd_image_t*)calloc(count, sizeof(sd_image_t));
++        if (results == nullptr) {
++            return nullptr;
++        }
++        const bool hires = request.hires.enabled && request.hires.target_width > 0;
++        for (int i = 0; i < count; i++) {
++            results[i].width   = static_cast<uint32_t>(hires ? request.hires.target_width : request.width);
++            results[i].height  = static_cast<uint32_t>(hires ? request.hires.target_height : request.height);
++            results[i].channel = 3;
++        }
++        *latents_out = std::move(final_latents);
++        if (num_images_out != nullptr) {
++            *num_images_out = count;
++        }
++        LOG_INFO("returning %d latents without the VAE decode", count);
++        return results;
++    }
++
+     bool generate_image(StableDiffusionGGML* sd,
+                         const sd_img_gen_params_t* sd_img_gen_params,
+                         sd_image_t** images_out,
+                         int* num_images_out,
+-                        std::vector<nlohmann::json>* infos_out) {
++                        std::vector<nlohmann::json>* infos_out,
++                        std::vector<sd::Tensor<float>>* latents_out) {
+         if (infos_out)
+             infos_out->clear();
++        if (latents_out)
++            latents_out->clear();
+         if (images_out != nullptr) {
+             *images_out = nullptr;
+         }
+@@ -960,6 +998,10 @@ namespace sd::pipeline {
+                       sd_version_name(sd->version));
+             return false;
+         }
++        if (sd_img_gen_params->output_latent && !supports_latent_output(sd)) {
++            LOG_ERROR("output_latent is not available for %s", sd_version_name(sd->version));
++            return false;
++        }
+ 
+         sd->reset_cancel_flag();
+ 
+@@ -1227,8 +1269,11 @@ namespace sd::pipeline {
+             final_latents = std::move(hires_final_latents);
+         }
+ 
+-        int num_images = 0;
+-        auto result    = decode_image_outputs(sd, request, final_latents, &num_images);
++        int num_images         = 0;
++        const int latent_count = static_cast<int>(final_latents.size());
++        auto result            = sd_img_gen_params->output_latent
++                                     ? latent_output_placeholders(request, final_latents, latents_out, &num_images)
++                                     : decode_image_outputs(sd, request, final_latents, &num_images);
+         if (result == nullptr) {
+             return false;
+         }
+@@ -1237,7 +1282,7 @@ namespace sd::pipeline {
+             try {
+                 infos_out->assign(num_images, info);
+                 // Layers and frames decoded from the same latent share its seed.
+-                const int images_per_latent = num_images / static_cast<int>(final_latents.size());
++                const int images_per_latent = num_images / latent_count;
+                 for (int i = 0; i < num_images; ++i) {
+                     (*infos_out)[i]["seed"] = std::to_string(request.seed_for_batch(i / images_per_latent));
+                 }
+diff --git a/src/stable-diffusion.cpp b/src/stable-diffusion.cpp
+index 78acce99..a133b9f1 100644
+--- a/src/stable-diffusion.cpp
++++ b/src/stable-diffusion.cpp
+@@ -5,6 +5,7 @@
+ #include <cinttypes>
+ #include <cmath>
+ #include <cstdlib>
++#include <cstring>
+ 
+ #include "core/ggml_extend.h"
+ #include "core/util.h"
+@@ -765,6 +766,10 @@ SD_API bool sd_ctx_supports_image_generation(const sd_ctx_t* sd_ctx) {
+     return sd_version_supports_image_generation(sd_ctx->sd->version);
+ }
+ 
++SD_API bool sd_ctx_supports_latent_output(const sd_ctx_t* sd_ctx) {
++    return sd_ctx != nullptr && sd_ctx->sd != nullptr && sd::pipeline::supports_latent_output(sd_ctx->sd);
++}
++
+ SD_API bool sd_ctx_supports_video_generation(const sd_ctx_t* sd_ctx) {
+     if (sd_ctx == nullptr || sd_ctx->sd == nullptr) {
+         return false;
+@@ -834,8 +839,9 @@ SD_API bool generate_image(sd_ctx_t* sd_ctx,
+     sd_image_t* images = nullptr;
+     int count          = 0;
+     std::vector<nlohmann::json> infos;
++    std::vector<sd::Tensor<float>> latents;
+     try {
+-        if (!sd::pipeline::generate_image(sd_ctx->sd, params, &images, &count, &infos)) {
++        if (!sd::pipeline::generate_image(sd_ctx->sd, params, &images, &count, &infos, &latents)) {
+             free_sd_images(images, count);
+             return false;
+         }
+@@ -844,7 +850,36 @@ SD_API bool generate_image(sd_ctx_t* sd_ctx,
+         free_sd_images(images, count);
+         return false;
+     }
+-    return sd::make_image_generation_result(images, count, infos, result_out);
++    if (!sd::make_image_generation_result(images, count, infos, result_out)) {
++        return false;
++    }
++    if (!params->output_latent) {
++        return true;
++    }
++    sd_image_generation_result_t* result = *result_out;
++    bool ok                              = latents.size() == static_cast<size_t>(result->count);
++    for (int i = 0; ok && i < result->count; ++i) {
++        const sd::Tensor<float>& latent = latents[i];
++        const int dims                  = static_cast<int>(latent.dim());
++        float* data                     = dims > 0 && dims <= 5 ? (float*)malloc(latent.numel() * sizeof(float)) : nullptr;
++        if (data == nullptr) {
++            ok = false;
++            break;
++        }
++        memcpy(data, latent.data(), latent.numel() * sizeof(float));
++        result->items[i].latent      = data;
++        result->items[i].latent_dims = dims;
++        // sd::Tensor lists the fastest-varying dimension first; the result lists the outermost first.
++        for (int d = 0; d < dims; ++d) {
++            result->items[i].latent_shape[d] = latent.shape()[dims - 1 - d];
++        }
++    }
++    if (!ok) {
++        LOG_ERROR("could not return the %zu generated latents", latents.size());
++        free_sd_image_generation_result(result);
++        *result_out = nullptr;
++    }
++    return ok;
+ }
+ 
+ SD_API bool generate_video(sd_ctx_t* sd_ctx,
