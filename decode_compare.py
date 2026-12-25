@@ -18,9 +18,9 @@ def call(path, body=None):
 for _ in range(300):
     try: call("/sdcpp/v1/capabilities"); break
     except OSError: time.sleep(1)
-PROMPT = [""]
+PROMPT, SEED = [""], [42]
 def run(px, latent):
-    j = call("/sdcpp/v1/img_gen", {"prompt": PROMPT[0], "width": px, "height": px, "seed": 42, "sample_params": {"sample_steps": 1, "guidance": {"txt_cfg": 1.0}}, "output_format": "png", "output_latent": latent})
+    j = call("/sdcpp/v1/img_gen", {"prompt": PROMPT[0], "width": px, "height": px, "seed": SEED[0], "sample_params": {"sample_steps": 1, "guidance": {"txt_cfg": 1.0}}, "output_format": "png", "output_latent": latent})
     while True:
         q = call(f"/sdcpp/v1/jobs/{j['id']}")
         if q["status"] in ("completed", "failed", "cancelled"): return q["result"]["images"][0]
@@ -32,7 +32,7 @@ from diffusers import AutoencoderKLFlux2
 from safetensors.torch import load_file
 v = tv(); v.prepare(M["vae"]); R = AutoencoderKLFlux2(); R.load_state_dict(load_file(M["vae"]), strict=True); R = R.eval().double()
 mean, std = R.bn.running_mean.view(1, -1, 1, 1), torch.sqrt(R.bn.running_var.view(1, -1, 1, 1) + R.config.batch_norm_eps); tot = np.zeros((2, 3))
-for q in ("a red fox sitting in fresh snow at dawn", "a small coffee shop with a wooden sign, watercolor illustration", "portrait of an elderly fisherman with a knitted cap", "a city street at night in the rain, neon lights", "a bowl of ramen, studio photo", "a field of sunflowers under a stormy sky"):
+for q, SEED[0] in (("a small coffee shop with a wooden sign that says \"GOOD MORNING\", a bicycle leaning on the wall, watercolor illustration", 42), ("a small coffee shop with a wooden sign that says \"GOOD MORNING\", a bicycle leaning on the wall, watercolor illustration", 43), ("a red fox sitting in fresh snow at dawn, detailed fur, soft golden light, 35mm photo", 42), ("a city street at night in the rain, neon lights", 1), ("a city street at night in the rain, neon lights", 2), ("a city street at night in the rain, neon lights", 3)):
     PROMPT[0] = q; L = run(512, True)["latent"]; raw = base64.b64decode(L["b64"]); eng = np.asarray(Image.open(io.BytesIO(base64.b64decode(run(512, False)["b64_json"]))).convert("RGB")).astype(int)
     pt = np.asarray(v.decode([(L["shape"], raw)], M["vae"], threads=N)[0]).astype(int)
     z = torch.from_numpy(np.frombuffer(raw, "<f4").reshape(L["shape"]).copy()).double() * std + mean; a, c, y, x = z.shape; t = time.time()
