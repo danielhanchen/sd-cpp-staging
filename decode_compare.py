@@ -18,22 +18,25 @@ def call(path, body=None):
 for _ in range(300):
     try: call("/sdcpp/v1/capabilities"); break
     except OSError: time.sleep(1)
+PROMPT = [""]
 def run(px, latent):
-    j = call("/sdcpp/v1/img_gen", {"prompt": "a red fox sitting in fresh snow at dawn", "width": px, "height": px, "seed": 42, "sample_params": {"sample_steps": 1, "guidance": {"txt_cfg": 1.0}}, "output_format": "png", "output_latent": latent})
+    j = call("/sdcpp/v1/img_gen", {"prompt": PROMPT[0], "width": px, "height": px, "seed": 42, "sample_params": {"sample_steps": 1, "guidance": {"txt_cfg": 1.0}}, "output_format": "png", "output_latent": latent})
     while True:
         q = call(f"/sdcpp/v1/jobs/{j['id']}")
         if q["status"] in ("completed", "failed", "cancelled"): return q["result"]["images"][0]
         time.sleep(.5)
 dec = lambda: float(re.findall(r"decode_first_stage completed, taking ([\d.]+)", open("server.log", errors="replace").read())[-1])
-print("RESULT machine", platform.platform(), platform.machine(), N, "threads", flush=True)
-subprocess.run([sys.executable, __file__, BIN, ST, "load"], check=True); v = tv(); v.prepare(M["vae"])
-import torch; print("RESULT torch", torch.__version__, torch.backends.cpu.get_cpu_capability())
-bad = 0
-for px in (512, 1024):
-    L = run(px, True)["latent"]; z = (L["shape"], base64.b64decode(L["b64"])); T = []; E = []
-    for who in "etteet" if px == 512 else "ette":
-        if who == "e": pic = base64.b64decode(run(px, False)["b64_json"]); E.append(dec())
-        else: t = time.time(); im = v.decode([z], M["vae"], threads=N)[0]; T.append(round(time.time() - t, 1))
-    d = abs(np.asarray(im).astype(int) - np.asarray(Image.open(io.BytesIO(pic)).convert("RGB")).astype(int)).max(); bad += d > 1
-    print("RESULT", px, "engine", E, "pytorch", T, "max difference", d, flush=True)
-p.terminate(); sys.exit(bool(bad))
+
+import torch, contextlib
+from diffusers import AutoencoderKLFlux2
+from safetensors.torch import load_file
+v = tv(); v.prepare(M["vae"]); R = AutoencoderKLFlux2(); R.load_state_dict(load_file(M["vae"]), strict=True); R = R.eval().double()
+mean, std = R.bn.running_mean.view(1, -1, 1, 1), torch.sqrt(R.bn.running_var.view(1, -1, 1, 1) + R.config.batch_norm_eps); tot = np.zeros((2, 3))
+for q in ("a red fox sitting in fresh snow at dawn", "a small coffee shop with a wooden sign, watercolor illustration", "portrait of an elderly fisherman with a knitted cap", "a city street at night in the rain, neon lights", "a bowl of ramen, studio photo", "a field of sunflowers under a stormy sky"):
+    PROMPT[0] = q; L = run(512, True)["latent"]; raw = base64.b64decode(L["b64"]); eng = np.asarray(Image.open(io.BytesIO(base64.b64decode(run(512, False)["b64_json"]))).convert("RGB")).astype(int)
+    pt = np.asarray(v.decode([(L["shape"], raw)], M["vae"], threads=N)[0]).astype(int)
+    z = torch.from_numpy(np.frombuffer(raw, "<f4").reshape(L["shape"]).copy()).double() * std + mean; a, c, y, x = z.shape; t = time.time()
+    with torch.inference_mode(): o = R.decode(z.reshape(a, c // 4, 2, 2, y, x).permute(0, 1, 4, 2, 5, 3).reshape(a, c // 4, y * 2, x * 2)).sample[0]
+    ref = ((o / 2 + .5).clamp(0, 1) * 255).round().permute(1, 2, 0).numpy().astype(int); row = [[(abs(k - ref) >= n).sum() for n in (1, 2, 3)] for k in (eng, pt)]; tot += np.array(row)
+    print("RESULT", q[:30], "values off by >=1, >=2, >=3 from the float64 decode: engine", row[0], "pytorch", row[1], "of", ref.size, "engine against pytorch max", abs(eng - pt).max(), "%.0f s" % (time.time() - t), flush=True)
+print("RESULT total engine", tot[0], "pytorch", tot[1]); p.terminate()

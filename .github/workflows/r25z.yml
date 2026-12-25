@@ -1,12 +1,12 @@
 name: decode compare
-on: { push: { branches: [cpubench-r25z-os] } }
+on: { push: { branches: [cpubench-r25z-ref] } }
 permissions: { contents: read }
 env: { SHA: c45acabf95a115160a0f0c8e06d4d3955be1de77, STUDIO: a739bb9064f6d19b2732ae6474c1337d662977b1 }
 jobs:
   run:
     runs-on: ${{ matrix.os }}
     timeout-minutes: 170
-    strategy: { fail-fast: false, matrix: { os: [windows-2022, ubuntu-24.04-arm, ubuntu-24.04] } }
+    strategy: { fail-fast: false, matrix: { os: [ubuntu-24.04] } }
     steps:
       - uses: actions/checkout@v4
         with: { path: h }
@@ -23,21 +23,7 @@ jobs:
           git apply --index ../head.patch
           for p in scripts/unsloth/ggml-patches/*.patch; do git -C ggml apply "../$p"; done
           cd ..; mkdir studio; cd studio; git init -q; git fetch -q --depth 1 --filter=blob:none https://github.com/unslothai/unsloth $STUDIO; git sparse-checkout set studio/backend/core/inference; git checkout -q FETCH_HEAD
-      - name: Build (Windows, release options)
-        if: runner.os == 'Windows'
-        shell: pwsh
-        run: |
-          cd src
-          cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release "-DCMAKE_CXX_FLAGS=/bigobj" -DSD_BUILD_EXAMPLES=ON -DSD_SERVER_BUILD_FRONTEND=OFF -DSD_WEBP=OFF -DSD_WEBM=OFF -DSD_BUILD_SHARED_LIBS=ON -DGGML_NATIVE=OFF "-DGIT_EXE=" -DSD_BUILD_SHARED_GGML_LIB=ON -DBUILD_SHARED_LIBS=ON -DGGML_BACKEND_DL=ON -DGGML_CPU_ALL_VARIANTS=ON
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          cmake --build build --config Release -j 4 --target sd-cli sd-server
-          exit $LASTEXITCODE
-      - name: Build (Linux, release options)
-        if: runner.os == 'Linux'
-        run: |
-          cd src; X=""; [ "$(uname -m)" = aarch64 ] && X="-DCMAKE_C_COMPILER=gcc-14 -DCMAKE_CXX_COMPILER=g++-14"
-          cmake -B build -DCMAKE_BUILD_TYPE=Release -DSD_BUILD_EXAMPLES=ON -DSD_SERVER_BUILD_FRONTEND=OFF -DSD_WEBP=OFF -DSD_WEBM=OFF -DGGML_NATIVE=OFF -DGIT_EXE= -DSD_BUILD_SHARED_LIBS=ON -DCMAKE_BUILD_WITH_INSTALL_RPATH=ON '-DCMAKE_INSTALL_RPATH=$ORIGIN' -DSD_BUILD_SHARED_GGML_LIB=ON -DBUILD_SHARED_LIBS=ON -DGGML_BACKEND_DL=ON -DGGML_CPU_ALL_VARIANTS=ON $X
-          cmake --build build -j "$(nproc)" --target sd-cli sd-server
+      - run: mkdir -p src/build/bin; curl -fsSL https://github.com/danielhanchen/sd-cpp-staging/releases/download/r25z-bins/r25z_head.tar.gz | tar -xz -C src/build/bin
       - name: Compare
         shell: bash
         run: |
