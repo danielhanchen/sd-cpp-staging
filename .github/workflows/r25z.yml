@@ -1,90 +1,56 @@
-name: output_latent build
-on: { push: { branches: [cpubench-r25z] } }
-permissions: { contents: write }
-env: { SHA: c45acabf95a115160a0f0c8e06d4d3955be1de77 }
-defaults: { run: { shell: bash } }
+name: decode compare
+on: { push: { branches: [cpubench-r25z-os] } }
+permissions: { contents: read }
+env: { SHA: c45acabf95a115160a0f0c8e06d4d3955be1de77, STUDIO: a739bb9064f6d19b2732ae6474c1337d662977b1 }
 jobs:
-  linux:
-    runs-on: ubuntu-22.04
-    timeout-minutes: 90
-    strategy: { fail-fast: false, matrix: { arm: [base, head] } }
+  run:
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 170
+    strategy: { fail-fast: false, matrix: { os: [windows-2022, ubuntu-24.04-arm, ubuntu-24.04] } }
     steps:
       - uses: actions/checkout@v4
         with: { path: h }
+      - uses: actions/setup-python@v5
+        with: { python-version: '3.12' }
+      - if: runner.os == 'Windows'
+        uses: ilammy/msvc-dev-cmd@v1
       - name: Source
+        shell: bash
         run: |
-          set -eux
-          git clone -q https://github.com/unslothai/stable-diffusion.cpp src; cd src; git checkout -q $SHA; git submodule update -q --init --recursive --depth 1
-          [ ${{ matrix.arm }} = base ] || git apply --index ../h/head.patch
-          for p in scripts/unsloth/ggml-patches/*.patch; do git -C ggml apply "../$p"; done
-      - name: Build as the release does
-        run: |
-          set -euxo pipefail; cd src
-          cmake -B build -DCMAKE_BUILD_TYPE=Release -DSD_BUILD_EXAMPLES=ON -DSD_SERVER_BUILD_FRONTEND=OFF -DSD_WEBP=OFF -DSD_WEBM=OFF -DGGML_NATIVE=OFF -DGIT_EXE= -DSDCPP_BUILD_VERSION=r25z -DSDCPP_BUILD_COMMIT=${{ matrix.arm }} -DSD_BUILD_SHARED_LIBS=ON -DCMAKE_BUILD_WITH_INSTALL_RPATH=ON '-DCMAKE_INSTALL_RPATH=$ORIGIN' -DSD_BUILD_SHARED_GGML_LIB=ON -DBUILD_SHARED_LIBS=ON -DGGML_BACKEND_DL=ON -DGGML_CPU_ALL_VARIANTS=ON
-          cmake --build build -j "$(nproc)" --target sd-cli sd-server
-          sudo apt-get install -y -qq patchelf; bash scripts/unsloth/cpu_variants_gate.sh pin build/bin
-          cd build/bin; ls -la; tar -czhf $GITHUB_WORKSPACE/r25z_${{ matrix.arm }}.tar.gz sd-cli sd-server lib*.so*
-      - uses: actions/upload-artifact@v4
-        with: { name: 'r25z_${{ matrix.arm }}', path: 'r25z_${{ matrix.arm }}.tar.gz' }
-      - name: Publish as a throw-away prerelease
-        env: { GH_TOKEN: '${{ github.token }}' }
-        run: |
-          gh release create r25z-bins -R $GITHUB_REPOSITORY --prerelease --title "test builds" --notes "throw-away test builds" || true
-          gh release upload r25z-bins r25z_${{ matrix.arm }}.tar.gz -R $GITHUB_REPOSITORY --clobber
-  versions:
-    runs-on: ubuntu-22.04
-    timeout-minutes: 60
-    steps:
-      - uses: actions/checkout@v4
-        with: { path: h }
-      - run: |
-          set -euxo pipefail
-          git clone -q https://github.com/unslothai/stable-diffusion.cpp src; cd src; git checkout -q $SHA; git submodule update -q --init --recursive --depth 1
-          git apply --index ../h/head.patch
-          for p in scripts/unsloth/ggml-patches/*.patch; do git -C ggml apply "../$p"; done
-          cp ../h/versions.cpp .; printf '\nadd_executable(versions versions.cpp)\ntarget_link_libraries(versions PRIVATE stable-diffusion ggml)\ntarget_include_directories(versions PRIVATE src src/core)\n' >> CMakeLists.txt
-          cmake -B build -DCMAKE_BUILD_TYPE=Release -DSD_WEBP=OFF -DSD_WEBM=OFF -DGGML_NATIVE=OFF -DSD_BUILD_EXAMPLES=OFF
-          cmake --build build -j "$(nproc)" --target versions
-          $(find build -name versions -type f -perm -u+x | head -1)
-  windows:
-    runs-on: windows-2022
-    timeout-minutes: 90
-    steps:
-      - uses: actions/checkout@v4
-        with: { path: h }
-      - uses: ilammy/msvc-dev-cmd@v1
-      - run: |
           set -eux; git config --global core.autocrlf false; git config --global core.longpaths true
           tr -d '\r' < h/head.patch > head.patch
           git clone -q https://github.com/unslothai/stable-diffusion.cpp src; cd src; git checkout -q $SHA; git submodule update -q --init --recursive --depth 1
           git apply --index ../head.patch
           for p in scripts/unsloth/ggml-patches/*.patch; do git -C ggml apply "../$p"; done
-      - shell: pwsh
+          cd ..; mkdir studio; cd studio; git init -q; git fetch -q --depth 1 --filter=blob:none https://github.com/unslothai/unsloth $STUDIO; git sparse-checkout set studio/backend/core/inference; git checkout -q FETCH_HEAD
+      - name: Build (Windows, release options)
+        if: runner.os == 'Windows'
+        shell: pwsh
         run: |
           cd src
-          cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release "-DCMAKE_CXX_FLAGS=/bigobj /EHsc" -DSD_BUILD_EXAMPLES=ON -DSD_SERVER_BUILD_FRONTEND=OFF -DSD_WEBP=OFF -DSD_WEBM=OFF -DGGML_NATIVE=OFF
+          cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release "-DCMAKE_CXX_FLAGS=/bigobj" -DSD_BUILD_EXAMPLES=ON -DSD_SERVER_BUILD_FRONTEND=OFF -DSD_WEBP=OFF -DSD_WEBM=OFF -DSD_BUILD_SHARED_LIBS=ON -DGGML_NATIVE=OFF "-DGIT_EXE=" -DSD_BUILD_SHARED_GGML_LIB=ON -DBUILD_SHARED_LIBS=ON -DGGML_BACKEND_DL=ON -DGGML_CPU_ALL_VARIANTS=ON
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          cmake --build build -j 4 --target sd-cli sd-server
+          cmake --build build --config Release -j 4 --target sd-cli sd-server
           exit $LASTEXITCODE
-  check:
-    needs: linux
-    runs-on: ubuntu-24.04
-    timeout-minutes: 90
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/download-artifact@v4
-        with: { merge-multiple: true }
-      - run: |
+      - name: Build (Linux, release options)
+        if: runner.os == 'Linux'
+        run: |
+          cd src; X=""; [ "$(uname -m)" = aarch64 ] && X="-DCMAKE_C_COMPILER=gcc-14 -DCMAKE_CXX_COMPILER=g++-14"
+          cmake -B build -DCMAKE_BUILD_TYPE=Release -DSD_BUILD_EXAMPLES=ON -DSD_SERVER_BUILD_FRONTEND=OFF -DSD_WEBP=OFF -DSD_WEBM=OFF -DGGML_NATIVE=OFF -DGIT_EXE= -DSD_BUILD_SHARED_LIBS=ON -DCMAKE_BUILD_WITH_INSTALL_RPATH=ON '-DCMAKE_INSTALL_RPATH=$ORIGIN' -DSD_BUILD_SHARED_GGML_LIB=ON -DBUILD_SHARED_LIBS=ON -DGGML_BACKEND_DL=ON -DGGML_CPU_ALL_VARIANTS=ON $X
+          cmake --build build -j "$(nproc)" --target sd-cli sd-server
+      - name: Compare
+        shell: bash
+        run: |
           set -eux
-          for a in base head; do mkdir $a; tar -xzf r25z_$a.tar.gz -C $a; done
           pip install -q torch --index-url https://download.pytorch.org/whl/cpu
-          pip install -q diffusers==0.42.1 transformers==5.5.4 accelerate safetensors pillow numpy huggingface_hub
+          pip install -q diffusers==0.42.1 transformers==5.5.4 accelerate safetensors pillow numpy huggingface_hub psutil
           python - <<'P'
           import json
           from huggingface_hub import hf_hub_download as d
           json.dump({"dit": d("unsloth/FLUX.2-klein-4B-GGUF", "flux-2-klein-4b-Q4_K_M.gguf"), "llm": d("unsloth/Qwen3-4B-GGUF", "Qwen3-4B-Q4_K_M.gguf"), "vae": d("unsloth/FLUX.2-dev", "vae/diffusion_pytorch_model.safetensors")}, open("models.json", "w"))
           P
-          lscpu | grep 'Model name'; free -m
-          python -u check.py
+          python -c "import os; print(os.cpu_count())"; (lscpu || wmic cpu get name) 2>/dev/null | grep -i -E 'model name|epyc|xeon|cpu ' || true
+          export PYTHONUTF8=1; python -u h/decode_compare.py "$(ls src/build/bin/sd-server src/build/bin/sd-server.exe 2>/dev/null | head -1)" studio/studio/backend
       - if: failure()
-        run: tail -60 base.log head.log || true
+        shell: bash
+        run: tail -60 server.log || true
