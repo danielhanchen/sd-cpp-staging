@@ -1,0 +1,113 @@
+diff --git a/src/ggml-vulkan/ggml-vulkan.cpp b/src/ggml-vulkan/ggml-vulkan.cpp
+index 0684530..7e0eca3 100644
+--- a/src/ggml-vulkan/ggml-vulkan.cpp
++++ b/src/ggml-vulkan/ggml-vulkan.cpp
+@@ -1594,8 +1594,9 @@ static bool ggml_vk_matmul_int_shmem_support(const vk_device& device, const std:
+     // IQ3_S also copies its 512-entry grid into shared memory (types.glsl, init_iq_shmem)
+     const uint32_t lut_size = (src0_type == GGML_TYPE_IQ3_S) ? 4*512 : 0;
+ 
+-    // block_b_cache: { int32_t qs[8]; FLOAT_TYPEV2 ds; }
+-    const uint32_t block_b_size = std430_size({{32, 4}, {fp2_size, fp2_align}});
++    // block_b_cache: { int32_t qs[8]; FLOAT_TYPEV2 ds; }, for Q2_K { int32_t qs[8]; FLOAT_TYPE d; int32_t sums; }
++    const uint32_t block_b_size = src0_type == GGML_TYPE_Q2_K ? std430_size({{32, 4}, {fp_size, fp_align}, {4, 4}})
++                                                              : std430_size({{32, 4}, {fp2_size, fp2_align}});
+ 
+     const uint32_t BM = warptile[1];
+     const uint32_t BN = warptile[2];
+diff --git a/src/ggml-vulkan/vulkan-shaders/mul_mmq_funcs.glsl b/src/ggml-vulkan/vulkan-shaders/mul_mmq_funcs.glsl
+index d9f2f57..bbdf330 100644
+--- a/src/ggml-vulkan/vulkan-shaders/mul_mmq_funcs.glsl
++++ b/src/ggml-vulkan/vulkan-shaders/mul_mmq_funcs.glsl
+@@ -364,19 +364,22 @@ void block_a_to_registers(const uint reg_ib, const uint buf_ib) {
+ }
+ 
+ ACC_TYPE mmq_dot_product(const uint ib_a) {
+-    int32_t sum_d = 0;
+-    int32_t sum_m = 0;
++    // One scale and one offset per 16 weights: each is applied once, to the sum of 16 values.
++    // All sums stay below 2^24, so the float arithmetic on them is exact.
++    int32_t sum0 = 0;
++    int32_t sum1 = 0;
+ 
+-    [[unroll]] for (uint iqs = 0; iqs < 8; iqs++) {
+-        const uint8_t scale = cache_a[ib_a].scales[iqs / 4];
+-        const int32_t scale_m = int32_t(scale >> 4) * 0x01010101; // Duplicate 8-bit value across 32-bits.
+-        const int32_t qs_a = int32_t((cache_a[ib_a].qs[iqs / 4] >> ((iqs % 4) * 2)) & 0x03030303);
+-
+-        sum_d += dotPacked4x8EXT(qs_a, cache_b.qs[iqs]) * (scale & 0xF);
+-        sum_m += dotPacked4x8EXT(scale_m, cache_b.qs[iqs]);
++    [[unroll]] for (uint iqs = 0; iqs < 4; iqs++) {
++        sum0 += dotPacked4x8EXT(int32_t((cache_a[ib_a].qs[0] >> (iqs * 2)) & 0x03030303), cache_b.qs[iqs]);
++        sum1 += dotPacked4x8EXT(int32_t((cache_a[ib_a].qs[1] >> (iqs * 2)) & 0x03030303), cache_b.qs[iqs + 4]);
+     }
+ 
+-    return ACC_TYPE(float(cache_b.ds.x) * (float(cache_a[ib_a].dm.x) * float(sum_d) - float(cache_a[ib_a].dm.y) * float(sum_m)));
++    const vec2 sums_b = vec2(float(bitfieldExtract(cache_b.sums, 0, 16)), float(bitfieldExtract(cache_b.sums, 16, 16)));
++    const uvec2 scales = uvec2(cache_a[ib_a].scales);
++    const float sum_d = dot(vec2(scales & 0xF), vec2(float(sum0), float(sum1)));
++    const float sum_m = dot(vec2(scales >> 4), sums_b);
++
++    return ACC_TYPE(float(cache_b.d) * (float(cache_a[ib_a].dm.x) * sum_d - float(cache_a[ib_a].dm.y) * sum_m));
+ }
+ #endif
+ 
+@@ -654,7 +657,18 @@ void block_b_to_shmem(const uint buf_ib, const uint ib, const uint iqs, const bo
+         const uint ib_inner = ib % 4;
+ 
+         if (iqs == 0) {
++#if defined(DATA_A_Q2_K)
++            const ivec4 q0 = data_b[ib_outer].qs[ib_inner * 2];
++            const ivec4 q1 = data_b[ib_outer].qs[ib_inner * 2 + 1];
++            const int32_t sum0 = dotPacked4x8EXT(q0.x, 0x01010101) + dotPacked4x8EXT(q0.y, 0x01010101) +
++                                 dotPacked4x8EXT(q0.z, 0x01010101) + dotPacked4x8EXT(q0.w, 0x01010101);
++            const int32_t sum1 = dotPacked4x8EXT(q1.x, 0x01010101) + dotPacked4x8EXT(q1.y, 0x01010101) +
++                                 dotPacked4x8EXT(q1.z, 0x01010101) + dotPacked4x8EXT(q1.w, 0x01010101);
++            buf_b[buf_ib].d = FLOAT_TYPE(data_b[ib_outer].ds[ib_inner].x);
++            buf_b[buf_ib].sums = (sum0 & 0xFFFF) | (sum1 << 16);
++#else
+             buf_b[buf_ib].ds = FLOAT_TYPEV2(data_b[ib_outer].ds[ib_inner]);
++#endif
+         }
+ 
+         const ivec4 values = data_b[ib_outer].qs[ib_inner * 2 + iqs];
+@@ -664,7 +678,12 @@ void block_b_to_shmem(const uint buf_ib, const uint ib, const uint iqs, const bo
+         buf_b[buf_ib].qs[iqs * 4 + 3] = values.w;
+     } else {
+         if (iqs == 0) {
++#if defined(DATA_A_Q2_K)
++            buf_b[buf_ib].d = FLOAT_TYPE(0.0f);
++            buf_b[buf_ib].sums = 0;
++#else
+             buf_b[buf_ib].ds = FLOAT_TYPEV2(0.0f);
++#endif
+         }
+ 
+         buf_b[buf_ib].qs[iqs * 4    ] = 0;
+@@ -675,7 +694,12 @@ void block_b_to_shmem(const uint buf_ib, const uint ib, const uint iqs, const bo
+ }
+ 
+ void block_b_to_registers(const uint ib) {
++#if defined(DATA_A_Q2_K)
++    cache_b.d = buf_b[ib].d;
++    cache_b.sums = buf_b[ib].sums;
++#else
+     cache_b.ds = buf_b[ib].ds;
++#endif
+     [[unroll]] for (uint iqs = 0; iqs < BK / 4; iqs++) {
+         cache_b.qs[iqs] = buf_b[ib].qs[iqs];
+     }
+diff --git a/src/ggml-vulkan/vulkan-shaders/mul_mmq_shmem_types.glsl b/src/ggml-vulkan/vulkan-shaders/mul_mmq_shmem_types.glsl
+index 56784cf..8a9d841 100644
+--- a/src/ggml-vulkan/vulkan-shaders/mul_mmq_shmem_types.glsl
++++ b/src/ggml-vulkan/vulkan-shaders/mul_mmq_shmem_types.glsl
+@@ -107,5 +107,10 @@ struct block_a_cache {
+ struct block_b_cache
+ {
+     int32_t qs[8];
++#if defined(DATA_A_Q2_K)
++    FLOAT_TYPE d;
++    int32_t sums; // sum of the first and of the last 16 values, 16 bits each
++#else
+     FLOAT_TYPEV2 ds;
++#endif
+ };
