@@ -1,0 +1,309 @@
+diff --git a/studio/backend/core/inference/diffusion_engine_router.py b/studio/backend/core/inference/diffusion_engine_router.py
+index b7c52633f2b..56259378972 100644
+--- a/studio/backend/core/inference/diffusion_engine_router.py
++++ b/studio/backend/core/inference/diffusion_engine_router.py
+@@ -422,6 +422,14 @@ def image_install_accelerator(backend: str) -> str:
+     return _install_accelerator_for(backend)
+ 
+ 
++def image_gguf_vulkan_only(backend: Optional[str]) -> bool:
++    """PyTorch has no GPU here, and sd.cpp draws GGUF pictures on the card through Vulkan."""
++    from core.inference.sd_cpp_backend import preferred_accelerator
++    return (
++        backend == "cpu" and preferred_accelerator(image_install_accelerator(backend)) == "vulkan"
++    )
++
++
+ def image_build_accelerator(
+     backend: str,
+     card: Optional[str] = None,
+diff --git a/studio/backend/main.py b/studio/backend/main.py
+index 726c7508c0e..4b385928c79 100644
+--- a/studio/backend/main.py
++++ b/studio/backend/main.py
+@@ -3118,6 +3118,15 @@ def _probe_dense_quant_schemes() -> list[str]:
+         return []
+ 
+ 
++def _probe_image_gguf_vulkan() -> bool:
++    try:
++        from core.inference.diffusion_device import resolve_diffusion_device_target
++        from core.inference.diffusion_engine_router import image_gguf_vulkan_only
++        return image_gguf_vulkan_only(resolve_diffusion_device_target().backend)
++    except Exception:  # noqa: BLE001 -- a capability probe must never fail a status request
++        return False
++
++
+ def _probe_slow_media_rows() -> dict[str, bool]:
+     try:
+         from core.inference.diffusion_device import resolve_diffusion_device_target
+@@ -3174,6 +3183,7 @@ def _probe_media_cards() -> dict[str, dict]:
+         return {}
+ 
+ 
++_image_gguf_vulkan = False
+ _dense_quant_capability: Optional[bool] = None
+ _dense_quant_scheme_ladder: list[str] = []
+ _slow_media_rows: dict[str, bool] = {}
+@@ -3182,9 +3192,11 @@ _media_cards: dict[str, dict] = {}
+ 
+ def _refresh_dense_quant_capability() -> bool:
+     """Imports torch and torchao; never call from a route that has not already loaded them."""
++    global _image_gguf_vulkan
+     global _dense_quant_capability, _dense_quant_scheme_ladder, _slow_media_rows, _media_cards
+     _dense_quant_capability = _probe_dense_quant_supported()
+     _dense_quant_scheme_ladder = _probe_dense_quant_schemes() if _dense_quant_capability else []
++    _image_gguf_vulkan = _probe_image_gguf_vulkan()
+     _slow_media_rows = _probe_slow_media_rows()
+     _media_cards = _probe_media_cards()
+     return _dense_quant_capability
+@@ -3573,6 +3585,7 @@ def get_system_info(
+         "ml_packages": ml_packages,
+         **export_capability(),
+         **video_capability(),
++        "image_gguf_vulkan": _image_gguf_vulkan,
+         "dense_quant_supported": _dense_quant_supported(),
+         "dense_quant_schemes": _dense_quant_schemes(),
+         "slow_media_rows": dict(_slow_media_rows),
+diff --git a/studio/backend/tests/test_sd_cpp_vulkan_cpu_torch.py b/studio/backend/tests/test_sd_cpp_vulkan_cpu_torch.py
+index 9faf49f4ee1..bca9aed96c4 100644
+--- a/studio/backend/tests/test_sd_cpp_vulkan_cpu_torch.py
++++ b/studio/backend/tests/test_sd_cpp_vulkan_cpu_torch.py
+@@ -664,3 +664,48 @@ def test_an_unreadable_listing_is_not_cached(monkeypatch, tmp_path):
+     monkeypatch.setattr(sd_cpp_backend, "_sd_cpp_probe_output", lambda *_a: answers.pop(0))
+     assert sd_cpp_backend.sd_cpp_device_name_for_ordinal(str(binary), 0) is None
+     assert sd_cpp_backend.sd_cpp_device_name_for_ordinal(str(binary), 0) == "ROCm0"
++
++
++def _probed_image_gguf_vulkan(monkeypatch, backend):
++    """The real body of main.py's probe: importing main starts the server's whole stack."""
++    import ast
++
++    from core.inference import diffusion_device
++
++    monkeypatch.setattr(
++        diffusion_device,
++        "resolve_diffusion_device_target",
++        lambda: SimpleNamespace(backend = backend),
++    )
++    src = (_STUDIO / "backend" / "main.py").read_text(encoding = "utf-8")
++    node = next(
++        n
++        for n in ast.parse(src).body
++        if isinstance(n, ast.FunctionDef) and n.name == "_probe_image_gguf_vulkan"
++    )
++    namespace: dict = {}
++    exec(ast.get_source_segment(src, node), namespace)  # noqa: S102 -- the real body
++    assert '"image_gguf_vulkan": _image_gguf_vulkan,' in src
++    return namespace["_probe_image_gguf_vulkan"]()
++
++
++@pytest.mark.parametrize(
++    "devices,backend,expected",
++    [
++        ((_VEGA,), "cpu", True),
++        ((_ARC_LINUX,), "cpu", True),
++        ((_UHD_LINUX,), "cpu", False),
++        ((), "cpu", False),
++        ((_VEGA, _RTX), "cpu", False),
++        ((_VEGA,), "rocm", False),
++        ((), "mps", False),
++    ],
++)
++def test_the_page_learns_that_pictures_run_through_vulkan(monkeypatch, devices, backend, expected):
++    monkeypatch.setattr(r, "_physical_inventory", lambda: _host(*devices))
++    assert _probed_image_gguf_vulkan(monkeypatch, backend) is expected
++
++
++def test_a_vulkan_build_that_failed_here_is_a_processor_pc_for_the_page(monkeypatch):
++    monkeypatch.setattr(sd_cpp_backend, "accelerator_runtime_failed", lambda *_a, **_k: True)
++    assert _probed_image_gguf_vulkan(monkeypatch, "cpu") is False
+diff --git a/studio/frontend/src/features/model-picker/components/model-selector/model-catalog.ts b/studio/frontend/src/features/model-picker/components/model-selector/model-catalog.ts
+index 8247998632a..8cf506b919d 100644
+--- a/studio/frontend/src/features/model-picker/components/model-selector/model-catalog.ts
++++ b/studio/frontend/src/features/model-picker/components/model-selector/model-catalog.ts
+@@ -1416,6 +1416,8 @@ export function hostImageQuantPick<T extends GgufVariantSizes & { quant: string
+   variants: readonly T[],
+   fitOf: (sizeBytes: number) => GgufFitClass,
+   repoId?: string | null,
++  /** Memory of the card that draws through Vulkan, 0 when unread; undefined when the processor draws. */
++  vulkanCardGb?: number,
+ ): T | null {
+   const ladder =
+     (repoId ? HOST_IMAGE_QUANT_LADDER_BY_REPO[repoId.toLowerCase()] : undefined) ??
+@@ -1424,7 +1426,12 @@ export function hostImageQuantPick<T extends GgufVariantSizes & { quant: string
+     const variant = variants.find(
+       (candidate) => candidate.quant.toUpperCase() === rung,
+     );
+-    if (variant && variant.size_bytes > 0 && ggufFitIsComfortable(fitOf(hostImageQuantNeedBytes(variant)))) {
++    if (
++      variant &&
++      variant.size_bytes > 0 &&
++      ggufFitIsComfortable(fitOf(hostImageQuantNeedBytes(variant))) &&
++      (vulkanCardGb === undefined || classifyMediaGgufFit(variant.size_bytes, vulkanCardGb, 0) === "fits")
++    ) {
+       return variant;
+     }
+   }
+diff --git a/studio/frontend/src/features/model-picker/components/model-selector/pickers.tsx b/studio/frontend/src/features/model-picker/components/model-selector/pickers.tsx
+index 438e64c0121..ac50c0fd8be 100644
+--- a/studio/frontend/src/features/model-picker/components/model-selector/pickers.tsx
++++ b/studio/frontend/src/features/model-picker/components/model-selector/pickers.tsx
+@@ -3006,6 +3006,12 @@ function GgufVariantExpander({
+   const hostIsMac = usePlatformStore((s) => s.fetched && s.deviceType === "mac");
+   const hostQuantLadder =
+     diffusionLoad && imageLoad && (hostIsMac || !((gpuGb ?? 0) > 0));
++  const imageGgufVulkan = useGpuInfo().imageGgufVulkan === true;
++  const vulkanGpu = useInferenceGpuInfo();
++  const vulkanCardGb =
++    hostQuantLadder && !hostIsMac && imageGgufVulkan
++      ? Math.min(vulkanGpu.dedicatedMemoryTotalGb || Infinity, vulkanGpu.maxDeviceMemoryGb)
++      : undefined;
+   const effectiveRecommendedByGroup = useMemo(
+     () =>
+       recommendedQuantByGroup(variantGroups, defaultVariant, {
+@@ -3014,6 +3020,7 @@ function GgufVariantExpander({
+         budgetKnown,
+         cardGb,
+         hostQuantLadder,
++        vulkanCardGb,
+         repoId,
+         tablesStream: !diffusionLoad && unifiedLoadBudgetGb !== null,
+       }),
+@@ -3025,6 +3032,7 @@ function GgufVariantExpander({
+       getGgufFit,
+       cardGb,
+       hostQuantLadder,
++      vulkanCardGb,
+       repoId,
+       diffusionLoad,
+       unifiedLoadBudgetGb,
+diff --git a/studio/frontend/src/features/model-picker/components/model-selector/variant-order.ts b/studio/frontend/src/features/model-picker/components/model-selector/variant-order.ts
+index 6dbe838e3f3..ec40b2e2b17 100644
+--- a/studio/frontend/src/features/model-picker/components/model-selector/variant-order.ts
++++ b/studio/frontend/src/features/model-picker/components/model-selector/variant-order.ts
+@@ -32,6 +32,7 @@ export function recommendedQuantByGroup<T extends OrderableVariant>(
+     budgetKnown,
+     cardGb,
+     hostQuantLadder = false,
++    vulkanCardGb,
+     repoId = null,
+     tablesStream = false,
+   }: {
+@@ -41,6 +42,7 @@ export function recommendedQuantByGroup<T extends OrderableVariant>(
+     cardGb: number;
+     /** CPU-only or Mac image GGUFs start from the accuracy-first ladder. */
+     hostQuantLadder?: boolean;
++    vulkanCardGb?: number;
+     repoId?: string | null;
+     tablesStream?: boolean;
+   },
+@@ -49,7 +51,7 @@ export function recommendedQuantByGroup<T extends OrderableVariant>(
+   const recommended = new Map<string, string>();
+   for (const group of groups) {
+     const ladderPick =
+-      hostQuantLadder && anyBudget ? hostImageQuantPick(group.variants, fitOf, repoId) : null;
++      hostQuantLadder && anyBudget ? hostImageQuantPick(group.variants, fitOf, repoId, vulkanCardGb) : null;
+     const preferred = ladderPick ?? preferredByGroup.get(group.key) ?? null;
+     const pick =
+       !anyBudget && !budgetKnown
+@@ -112,6 +114,7 @@ export function pickerOrderedGgufVariants<T extends OrderableVariant>(
+     budgetKnown: boolean;
+     cardGb: number;
+     hostQuantLadder?: boolean;
++    vulkanCardGb?: number;
+     repoId?: string | null;
+     tablesStream?: boolean;
+   },
+diff --git a/studio/frontend/src/hooks/use-gpu-info.ts b/studio/frontend/src/hooks/use-gpu-info.ts
+index ab1db165c55..f1097e992e8 100644
+--- a/studio/frontend/src/hooks/use-gpu-info.ts
++++ b/studio/frontend/src/hooks/use-gpu-info.ts
+@@ -52,6 +52,8 @@ export interface GpuInfo {
+   denseQuantSchemes: readonly string[];
+   slowMediaRows?: Readonly<Record<string, boolean>>;
+   mediaCards?: readonly MediaCard[];
++  /** GGUF pictures run on a card that only sd.cpp's Vulkan build can use. */
++  imageGgufVulkan?: boolean;
+   nvfp4Diffusion: boolean;
+   checkpointQuantFormats: readonly string[];
+   checkpointQuantDequantOnly?: readonly string[];
+@@ -210,6 +212,7 @@ function toGpuInfo(
+ ): GpuInfo {
+   const base = {
+     backend: data?.device_backend ?? "",
++    imageGgufVulkan: data?.image_gguf_vulkan === true,
+     denseQuantSupported: data?.dense_quant_supported === true,
+     denseQuantSchemes: normalizeDenseQuantSchemes(data?.dense_quant_schemes),
+     slowMediaRows: data?.slow_media_rows,
+diff --git a/studio/frontend/src/hooks/use-system.ts b/studio/frontend/src/hooks/use-system.ts
+index b0f64aaa7bf..5ebaa543d5b 100644
+--- a/studio/frontend/src/hooks/use-system.ts
++++ b/studio/frontend/src/hooks/use-system.ts
+@@ -63,6 +63,7 @@ export interface SystemInfoResponse {
+   platform: string;
+   python_version: string;
+   device_backend: "cuda" | "rocm" | "cpu" | "mlx" | "xpu";
++  image_gguf_vulkan?: boolean;
+   dense_quant_supported?: boolean;
+   dense_quant_schemes?: string[];
+   slow_media_rows?: Record<string, boolean>;
+diff --git a/studio/frontend/tests/image-host-quant-ladder.test.ts b/studio/frontend/tests/image-host-quant-ladder.test.ts
+index 09fa8158875..1dbc1b059e4 100644
+--- a/studio/frontend/tests/image-host-quant-ladder.test.ts
++++ b/studio/frontend/tests/image-host-quant-ladder.test.ts
+@@ -2,6 +2,7 @@
+ // Copyright 2026-present the Unsloth AI Inc. team. All rights reserved. See /studio/LICENSE.AGPL-3.0
+ 
+ import assert from "node:assert/strict";
++import { readFileSync } from "node:fs";
+ import test from "node:test";
+ 
+ import { classifyMediaGgufFit } from "../src/features/model-picker/components/model-selector/model-catalog.ts";
+@@ -121,3 +122,46 @@ test("a listed download footprint (encoder + VAE included) is the room a rung ne
+   assert.deepEqual(recommended(z, ZIMAGE, macHost(32)), ["Q6_K"]);
+   assert.deepEqual(recommended(k, KLEIN, macHost(32)), ["Q8_0"]);
+ });
++
++const FLUX3 = "unsloth/flux-3-image-klein-GGUF";
++const flux3 = [
++  quant("BF16", 10.34),
++  quant("Q8_0", 5.67),
++  quant("Q6_K", 4.47),
++  quant("Q5_K_M", 3.93),
++  quant("Q4_K_M", 3.42),
++];
++// PyTorch has no GPU, but sd.cpp draws the picture on the card through Vulkan.
++const vulkanHost = (freeRamGb: number, cardGb: number) => ({ ...cpuHost(freeRamGb), vulkanCardGb: cardGb });
++
++test("a card that draws through Vulkan gets the accurate file when it has the room", () => {
++  for (const [rows, repo, pick] of [
++    [flux3, FLUX3, "Q6_K"],
++    [zimage, ZIMAGE, "Q6_K"],
++    [q21, Q21, "Q6_K"],
++    [klein, KLEIN, "Q8_0"],
++  ] as const) {
++    assert.deepEqual(recommended(rows, repo, vulkanHost(40, 16)), [pick], repo);
++    assert.deepEqual(recommended(rows, repo, vulkanHost(40, 16)), recommended(rows, repo, cpuHost(40)), repo);
++  }
++});
++
++test("on a Vulkan card the room is the card's, not the system memory's", () => {
++  // 0.7 x 8 GB = 5.6 GB holds Z-Image's 5.02 but not Qwen-Image-2.1's 5.84.
++  assert.deepEqual(recommended(zimage, ZIMAGE, vulkanHost(64, 8)), ["Q6_K"]);
++  assert.deepEqual(recommended(q21, Q21, vulkanHost(64, 8)), ["Q4_K_M"]);
++  for (const [rows, repo] of [[flux3, FLUX3], [zimage, ZIMAGE], [q21, Q21], [klein, KLEIN]] as const) {
++    assert.deepEqual(recommended(rows, repo, vulkanHost(64, 4)), ["Q4_K_M"], repo);
++  }
++  // A card nobody could read, and a PC short of system memory.
++  assert.deepEqual(recommended(klein, KLEIN, vulkanHost(64, 0)), ["Q4_K_M"]);
++  assert.deepEqual(recommended(flux3, FLUX3, vulkanHost(16, 16)), ["Q4_K_M"]);
++});
++
++test("the list takes the drawing device from the server and the card from the Vulkan inventory", () => {
++  const src = (path: string) => readFileSync(new URL(`../src/${path}`, import.meta.url), "utf8");
++  assert.match(src("hooks/use-gpu-info.ts"), /imageGgufVulkan: data\?\.image_gguf_vulkan === true/);
++  const pickers = src("features/model-picker/components/model-selector/pickers.tsx");
++  assert.match(pickers, /hostQuantLadder && !hostIsMac && imageGgufVulkan\s*\?\s*Math\.min\(vulkanGpu\.dedicatedMemoryTotalGb \|\| Infinity, vulkanGpu\.maxDeviceMemoryGb\)/);
++  assert.match(pickers, /hostQuantLadder,\s*vulkanCardGb,\s*repoId,\s*tablesStream/);
++});

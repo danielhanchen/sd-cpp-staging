@@ -1,0 +1,26 @@
+name: Studio frontend tests
+on:
+  push:
+    branches: ['cpubench-r29c-fe']
+permissions:
+  contents: read
+jobs:
+  fe:
+    name: fe-${{ matrix.arm }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    strategy: {fail-fast: false, matrix: {arm: [base, head]}}
+    steps:
+      - uses: actions/checkout@v4
+        with: {path: h}
+      - uses: actions/setup-node@v4
+        with: {node-version: 24}
+      - run: |
+          set +e
+          mkdir u; cd u; git init -q; git fetch -q --depth 1 https://github.com/unslothai/unsloth d79cc525bf6e02f529f1f553fa27f6e61e920399 && git checkout -q FETCH_HEAD || exit 1
+          [ ${{ matrix.arm }} = head ] && { git apply --index ../h/studio.patch || exit 1; }; git diff --cached --stat | tail -1
+          cd studio/frontend; npm ci --no-audit --no-fund > ../npm.log 2>&1 || { tail -30 ../npm.log; exit 1; }
+          npm run typecheck > ../tc.log 2>&1; echo "Z FE ${{ matrix.arm }} typecheck rc $?"; grep -E 'error TS' ../tc.log | head
+          npm run -s catalog:check; echo "Z FE catalog rc $?"
+          npx eslint src/hooks/use-gpu-info.ts src/hooks/use-system.ts src/features/model-picker/components/model-selector/variant-order.ts src/features/model-picker/components/model-selector/model-catalog.ts src/features/model-picker/components/model-selector/pickers.tsx > ../l.log 2>&1; echo "Z FE eslint rc $? $(tail -3 ../l.log | tr '\n' ' ')"
+          npm test > ../t.log 2>&1; echo "Z FE ${{ matrix.arm }} tests rc $?"; grep -E '^ℹ (tests|pass|fail) ' ../t.log | sed 's/^/Z FE /'; grep -E '^✖ ' ../t.log | sed 's/ (.*ms)$//' | sort -u | sed 's/^/Z FE /' | cut -c1-200 | head -60; true
