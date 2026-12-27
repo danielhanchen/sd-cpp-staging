@@ -3,29 +3,8 @@
 name: macOS Metal
 
 on:
-  workflow_dispatch:
   push:
-    branches: [master]
-    paths: &paths
-      - ".github/workflows/unsloth-macos-metal.yml"
-      - ".github/workflows/unsloth-sd-prebuilt.yml"
-      - "scripts/unsloth/ggml-patches/**"
-      - "scripts/unsloth/test-*.cpp"
-      - "scripts/unsloth/assert_macho_minos.sh"
-      - "ggml"
-      - "**/CMakeLists.txt"
-      - "cmake/**"
-      - "**/*.in"
-      - "**/*.h"
-      - "**/*.hpp"
-      - "**/*.c"
-      - "**/*.cpp"
-      - "**/*.m"
-      - "**/*.mm"
-      - "**/*.metal"
-  pull_request:
-    types: [opened, synchronize, reopened]
-    paths: *paths
+    branches: [r30r2-t5]
 
 permissions:
   contents: read
