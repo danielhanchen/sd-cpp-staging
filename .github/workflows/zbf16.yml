@@ -1,7 +1,7 @@
 name: Metal picture on an M1
 on:
   push:
-    branches: [zimage-metal-*]
+    branches: [zimage-bf16-*]
 permissions:
   contents: read
 jobs:
@@ -10,7 +10,7 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - {file: Q4_K_M, repo: unsloth/Z-Image-GGUF, gguf: z-image-Q4_K_M.gguf, steps: 4, cfg: 1, arms: "lora_now lora32_now lora_before none_now"}
+          - {file: BF16, repo: unsloth/Z-Image-GGUF, gguf: z-image-BF16.gguf, steps: 3, cfg: 1, arms: "lora32_before lora32_now none_before"}
     runs-on: macos-15
     timeout-minutes: 110
     steps:
@@ -54,8 +54,8 @@ jobs:
             steps=${{ matrix.steps }}; cfg=${{ matrix.cfg }}; tag=""
             case $arm in lora32*) tag="<lora:four32:1>";; lora*) tag="<lora:four:1>";; esac
             echo "ARM $arm"
-            ZM_MATRIX=1 ZM_BF16=1 "bin_$bin/sd-cli" --diffusion-model dit.gguf --llm te.gguf --vae ae.safetensors --mmap --offload-to-cpu --diffusion-fa \
-              -p "A red fox sitting in fresh snow in front of a wooden cabin at dusk, warm light in the window, photo$tag" --lora-model-dir loras -W 512 -H 512 --seed 9 --steps $steps --cfg-scale $cfg -v -o "out/${{ matrix.file }}_$arm.png" > "out/${{ matrix.file }}_$arm.log" 2>&1
+            ZM_MATRIX=1 ZM_BF16=1 perl -e 'alarm 1500; exec @ARGV' "bin_$bin/sd-cli" --diffusion-model dit.gguf --llm te.gguf --vae ae.safetensors --mmap --offload-to-cpu --max-vram 3 --diffusion-fa \
+              -p "A red fox sitting in fresh snow in front of a wooden cabin at dusk, warm light in the window, photo$tag" --lora-model-dir loras -W 256 -H 256 --seed 9 --steps $steps --cfg-scale $cfg -v -o "out/${{ matrix.file }}_$arm.png" > "out/${{ matrix.file }}_$arm.log" 2>&1
             echo "rc $?"; grep -E 'matrix mul|LoRA tensors|apply_loras|sampling completed|decode_first|generate_image completed|\[E\]|error|failed' "out/${{ matrix.file }}_$arm.log" | cut -c1-200 | tail -12; ls -l out
           done
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02  # v4.6.2
