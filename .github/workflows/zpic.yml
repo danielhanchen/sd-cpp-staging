@@ -10,8 +10,7 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - {file: Q4_K_M, repo: unsloth/Z-Image-GGUF, gguf: z-image-Q4_K_M.gguf, steps: 12, cfg: 4, arms: "now before lora_now lora_before"}
-          - {file: Turbo_Q4_K_M, repo: unsloth/Z-Image-Turbo-GGUF, gguf: z-image-turbo-Q4_K_M.gguf, steps: 8, cfg: 1, arms: "now before now2 before2"}
+          - {file: Q4_K_M, repo: unsloth/Z-Image-GGUF, gguf: z-image-Q4_K_M.gguf, steps: 4, cfg: 1, arms: "lora_now lora32_now lora_before none_now"}
     runs-on: macos-15
     timeout-minutes: 110
     steps:
@@ -41,7 +40,8 @@ jobs:
           set -eu
           get() { curl -fsSL --retry 5 --retry-all-errors -o "$2" "https://huggingface.co/$1"; }
           get ${{ matrix.repo }}/resolve/main/${{ matrix.gguf }} dit.gguf
-          mkdir loras; get alibaba-pai/Z-Image-Fun-Lora-Distill/resolve/main/Z-Image-Fun-Lora-Distill-4-Steps-2602.safetensors loras/four.safetensors
+          mkdir loras; get alibaba-pai/Z-Image-Fun-Lora-Distill/resolve/main/Z-Image-Fun-Lora-Distill-4-Steps-2602.safetensors four.safetensors
+          python3 scripts/unsloth/lora_names.py four.safetensors loras/four.safetensors loras/four32.safetensors
           get unsloth/Qwen3-4B-GGUF/resolve/main/Qwen3-4B-Q4_K_M.gguf te.gguf
           get unsloth/FLUX.1-schnell/resolve/main/ae.safetensors ae.safetensors
           ls -l *.gguf; df -h . | tail -1; sysctl hw.memsize
@@ -52,11 +52,11 @@ jobs:
           for arm in ${{ matrix.arms }}; do
             case $arm in *now*) bin=now;; *) bin=before;; esac
             steps=${{ matrix.steps }}; cfg=${{ matrix.cfg }}; tag=""
-            case $arm in lora*) steps=4; cfg=1; tag="<lora:four:1>";; esac
+            case $arm in lora32*) tag="<lora:four32:1>";; lora*) tag="<lora:four:1>";; esac
             echo "ARM $arm"
             ZM_MATRIX=1 ZM_BF16=1 "bin_$bin/sd-cli" --diffusion-model dit.gguf --llm te.gguf --vae ae.safetensors --mmap --offload-to-cpu --diffusion-fa \
               -p "A red fox sitting in fresh snow in front of a wooden cabin at dusk, warm light in the window, photo$tag" --lora-model-dir loras -W 512 -H 512 --seed 9 --steps $steps --cfg-scale $cfg -v -o "out/${{ matrix.file }}_$arm.png" > "out/${{ matrix.file }}_$arm.log" 2>&1
-            echo "rc $?"; grep -E 'matrix mul|lora.*appl|sampling completed|decode_first|generate_image completed|\[E\]|error|failed' "out/${{ matrix.file }}_$arm.log" | cut -c1-200 | tail -12; ls -l out
+            echo "rc $?"; grep -E 'matrix mul|LoRA tensors|apply_loras|sampling completed|decode_first|generate_image completed|\[E\]|error|failed' "out/${{ matrix.file }}_$arm.log" | cut -c1-200 | tail -12; ls -l out
           done
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02  # v4.6.2
         if: always()
