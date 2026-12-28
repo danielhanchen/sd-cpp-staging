@@ -1,0 +1,59 @@
+name: Metal picture on an M1
+on:
+  push:
+    branches: [zimage-metal-*]
+permissions:
+  contents: read
+jobs:
+  picture:
+    strategy:
+      fail-fast: false
+      matrix:
+        file: [Q4_K_M, Q2_K]
+    runs-on: macos-15
+    timeout-minutes: 110
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4.4.0
+      - name: ggml with our patches, and a switch for the matrix kernels
+        run: |
+          set -eux
+          git submodule update --init --recursive --depth 1 ggml
+          for p in scripts/unsloth/ggml-patches/*.patch; do git -C ggml apply "../$p"; done
+          # The virtual GPU reports an older family than the M1 below it.
+          perl -0pi -e 's/(dev->props\.has_simdgroup_mm = \[dev->mtl_device supportsFamily:MTLGPUFamilyApple7\];)/$1\n                if (getenv("ZM_MATRIX")) { dev->props.has_simdgroup_mm = true; dev->props.has_simdgroup_reduction = true; }/; s/(dev->props\.has_bfloat \|= \[dev->mtl_device supportsFamily:MTLGPUFamilyApple6\];)/$1\n                if (getenv("ZM_BF16")) { dev->props.has_bfloat = true; }/' ggml/src/ggml-metal/ggml-metal-device.m
+          git -C ggml diff src/ggml-metal/ggml-metal-device.m | grep ZM_
+      - name: Build twice
+        run: |
+          set -eux
+          DEFINES="$(sed -n '/label: Darwin-macOS-arm64/,/defines:/s/.*defines: "\(.*\)"/\1/p' .github/workflows/unsloth-sd-prebuilt.yml)"
+          b() { cmake --build build -j "$(sysctl -n hw.logicalcpu)" --target sd-cli; cp -R build/bin "bin_$1"; }
+          cmake -B build -DCMAKE_BUILD_TYPE=Release -DSD_BUILD_EXAMPLES=ON -DSD_SERVER_BUILD_FRONTEND=OFF -DSD_WEBP=OFF -DSD_WEBM=OFF -DGGML_NATIVE=OFF -DSD_BUILD_SHARED_LIBS=ON \
+            -DCMAKE_BUILD_WITH_INSTALL_RPATH=ON -DCMAKE_INSTALL_RPATH=@loader_path $DEFINES
+          b now
+          cp before/model/diffusion/z_image.hpp src/model/diffusion/z_image.hpp
+          b before
+          ! cmp bin_now/libstable-diffusion.dylib bin_before/libstable-diffusion.dylib
+          rm -rf build
+      - name: Models
+        run: |
+          set -eu
+          get() { curl -fsSL --retry 5 --retry-all-errors -o "$2" "https://huggingface.co/$1"; }
+          get unsloth/Z-Image-GGUF/resolve/main/z-image-${{ matrix.file }}.gguf dit.gguf
+          get unsloth/Qwen3-4B-GGUF/resolve/main/Qwen3-4B-Q4_K_M.gguf te.gguf
+          get unsloth/FLUX.1-schnell/resolve/main/ae.safetensors ae.safetensors
+          ls -l *.gguf; df -h . | tail -1; sysctl hw.memsize
+      - name: Pictures
+        run: |
+          set +e
+          mkdir out
+          for arm in now before; do
+            echo "ARM $arm"
+            ZM_MATRIX=1 ZM_BF16=1 "bin_$arm/sd-cli" --diffusion-model dit.gguf --llm te.gguf --vae ae.safetensors --mmap --offload-to-cpu --diffusion-fa \
+              -p "A red fox sitting in fresh snow in front of a wooden cabin at dusk, warm light in the window, photo" -W 512 -H 512 --seed 9 --steps 12 --cfg-scale 4 -v -o "out/${{ matrix.file }}_$arm.png" > "out/${{ matrix.file }}_$arm.log" 2>&1
+            echo "rc $?"; grep -E 'matrix mul|sampling completed|decode_first|generate_image completed|\[E\]|error|failed' "out/${{ matrix.file }}_$arm.log" | cut -c1-200 | tail -12; ls -l out
+          done
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02  # v4.6.2
+        if: always()
+        with:
+          name: pictures-${{ matrix.file }}
+          path: out
