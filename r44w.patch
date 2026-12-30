@@ -2223,7 +2223,7 @@ index 21823ff551b..7f1b7dd8b61 100644
    if (!response.ok) throw await loadRequestError(response);
    return (await response.json()) as T;
 diff --git a/studio/frontend/tests/diffusion-download-repo-label.test.ts b/studio/frontend/tests/diffusion-download-repo-label.test.ts
-index ab01fc6a595..5e8d0e30dd0 100644
+index ab01fc6a595..d0e3c540ef6 100644
 --- a/studio/frontend/tests/diffusion-download-repo-label.test.ts
 +++ b/studio/frontend/tests/diffusion-download-repo-label.test.ts
 @@ -11,7 +11,7 @@ register("./helpers/toast-resolver.mjs", import.meta.url);
@@ -2235,7 +2235,14 @@ index ab01fc6a595..5e8d0e30dd0 100644
  const { IMAGE_CATALOG, VIDEO_CATALOG, downloadRepoIdFor } = await import(
    "../src/features/model-picker/components/model-selector/model-catalog.ts"
  );
-@@ -140,3 +140,11 @@ test("both pages name the pick toast for the downloaded repo, not the picked id"
+@@ -134,9 +134,17 @@ test("both pages name the pick toast for the downloaded repo, not the picked id"
+     ["features/video/video-page.tsx", "video"],
+   ]) {
+     const src = readSrc(page);
+-    assert.match(src, new RegExp(`pickToast\\.show\\(downloadRepoIdFor\\(opts\\.displayRepoId \\?\\? repoId, currentMediaCatalog\\(\\)\\.${catalog}\\)\\)`), page);
++    assert.match(src, new RegExp(`pickToast\\.show\\(downloadRepoIdFor\\(askedModelName\\(repoId, opts, source\\), currentMediaCatalog\\(\\)\\.${catalog}\\)\\)`), page);
+     assert.doesNotMatch(src, /pickToast\.show\(opts\.displayRepoId \?\? repoId\)/, page);
+     const label = page.includes("images/") ? "stagedDownloadLabel" : "stagedDownloadRepoId";
      assert.ok(src.includes(`${label}(entries, opts.displayRepoId ?? repoId)`), page);
    }
  });
