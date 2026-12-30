@@ -17,7 +17,7 @@ jobs:
         with: {node-version: 24}
       - run: |
           set +e
-          mkdir u; cd u; git init -q; git fetch -q --depth 1 https://github.com/unslothai/unsloth 4278f09265002fef23d115f5c7b9582c877c536c && git checkout -q FETCH_HEAD || exit 1
+          mkdir u; cd u; git init -q; git fetch -q --depth 1 https://github.com/unslothai/unsloth 855ea05ea91419986c27ff07f2071bfa61471a92 && git checkout -q FETCH_HEAD || exit 1
           [ ${{ matrix.arm }} = base ] || { git apply --index ../h/${{ matrix.arm }}.patch || exit 1; }; git diff --cached --stat | tail -1
           cd studio/frontend; npm ci --no-audit --no-fund > ../npm.log 2>&1 || { tail -30 ../npm.log; exit 1; }
           npm run typecheck > ../tc.log 2>&1; echo "Z FE ${{ matrix.arm }} typecheck rc $?"; grep -E 'error TS' ../tc.log | head
