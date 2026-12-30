@@ -1,0 +1,244 @@
+diff --git a/studio/backend/core/inference/audio_cpp_backend.py b/studio/backend/core/inference/audio_cpp_backend.py
+index f767e180a27..2349ff3b57f 100644
+--- a/studio/backend/core/inference/audio_cpp_backend.py
++++ b/studio/backend/core/inference/audio_cpp_backend.py
+@@ -30,6 +30,7 @@ from core.inference.audio_cpp_models import (
+     resolve,
+     runtime_spec,
+     takes_seed,
++    with_current_voice_name,
+     workflow_options,
+ )
+ from core.inference.audio_cpp_server import (
+@@ -766,6 +767,7 @@ class AudioCppBackend:
+             and any(o["name"] == "speed" for o in workflow_options(model, wf))
+         ):
+             audio_options["speed"] = speed
++        audio_options = with_current_voice_name(model, wf, audio_options)
+         ignored = ignored_options(model, wf, audio_options)
+         audio_options = {k: v for k, v in audio_options.items() if k not in ignored}
+         seeded = takes_seed(model, wf)
+@@ -1042,8 +1044,9 @@ class AudioCppBackend:
+         if instructions and str(instructions).strip() and model.family in _DESCRIPTION_IN_TEXT:
+             body["input"] = with_description(body["input"], str(instructions).strip())
+         elif instructions and str(instructions).strip():
+-            # Breeze and Irodori v4 call it instruction, DramaBox has neither.
+-            name = next((n for n in ("instruct", "instruction") if keys is None or n in keys), None)
++            # Breeze and Irodori v4 call it instruction, Irodori v3 VoiceDesign caption, DramaBox has none.
++            names = ("instruct", "instruction", *(("caption",) if model.design else ()))
++            name = next((n for n in names if keys is None or n in keys), None)
+             if name:
+                 requested[name] = str(instructions).strip()
+             else:
+diff --git a/studio/backend/core/inference/audio_cpp_models.py b/studio/backend/core/inference/audio_cpp_models.py
+index bb4d13aee6c..6be65099593 100644
+--- a/studio/backend/core/inference/audio_cpp_models.py
++++ b/studio/backend/core/inference/audio_cpp_models.py
+@@ -3037,6 +3037,21 @@ def filled_options(model: "AudioCppModel", workflow: str, values: Optional[dict]
+     return _wire_option_names(out, pairs, model.request_keys)
+ 
+ 
++def with_current_voice_name(
++    model: "AudioCppModel", workflow: str, values: dict[str, Any]
++) -> dict[str, Any]:
++    """Saved clips and API clients can still name the built-in speaker the way the GGUF does."""
++    offered = {o["name"]: o for o in workflow_options(model, workflow)}
++    if "voice" not in offered or values.get("voice") is not None:
++        return values
++    speakers = offered["voice"].get("values") or ()
++    for older in SPEAKER_OPTIONS[1:]:
++        if older not in offered and values.get(older) in speakers:
++            kept = {name: value for name, value in values.items() if name != older}
++            return {**kept, "voice": values[older]}
++    return values
++
++
+ def _unmet_requirements(model: "AudioCppModel", options: dict) -> set[str]:
+     rules = rules_for(model.family, _rule_text(model), Path(model.variant.primary).name)
+     return {
+diff --git a/studio/backend/tests/test_audio_cpp_older_voice_names.py b/studio/backend/tests/test_audio_cpp_older_voice_names.py
+new file mode 100644
+index 00000000000..d140ffd5f97
+--- /dev/null
++++ b/studio/backend/tests/test_audio_cpp_older_voice_names.py
+@@ -0,0 +1,85 @@
++# SPDX-License-Identifier: AGPL-3.0-only
++# Copyright 2026-present the Unsloth AI Inc. team. All rights reserved. See /studio/LICENSE.AGPL-3.0
++
++"""Requests that name a speaker or a described voice the way an older clip, client or GGUF does."""
++
++import sys
++from pathlib import Path
++
++import pytest
++
++from core.inference import audio_cpp_models as acm
++
++_TESTS_DIR = str(Path(__file__).resolve().parent)
++if _TESTS_DIR not in sys.path:
++    sys.path.insert(0, _TESTS_DIR)
++
++from test_audio_cpp_models import SPEECH_WAV, _backend_with  # noqa: E402
++from test_audio_cpp_option_table import SPECS, _resolved, catalog_hub  # noqa: E402, F401
++
++OLDER_NAMES = ("voice_id", "speaker")
++
++
++def _spoken(
++    model,
++    options = None,
++    **kw,
++):
++    """The request to the engine, and what the reply lists as ignored."""
++    app, server = _backend_with(model, SPEECH_WAV)
++    app.generate_audio_response("Hello there", audio_options = options, seed = 7, **kw)
++    return server.calls[-1][1], app.last_generation_stats["ignored_options"]
++
++
++def _model(folder):
++    return _resolved(f"{acm.AUDIO_CPP_REPO}/{folder}")[0]
++
++
++def _speakers():
++    """Models that list ready-made voices while their GGUF calls that option something else."""
++    for model_id in SPECS:
++        declared = ((SPECS[model_id].get("spec") or {}).get("options") or {}).get("request") or ()
++        older = [o["name"] for o in declared if o["name"] in OLDER_NAMES and o.get("values")]
++        for model in _resolved(model_id) if older else ():
++            offered = {o["name"]: o for o in acm.workflow_options(model, "speak")}
++            if older[0] not in offered and "voice" in offered:
++                yield model, older[0], offered["voice"]["values"]
++
++
++def test_an_older_speaker_name_sends_the_same_request(catalog_hub):
++    seen = set()
++    for model, older, voices in _speakers():
++        for voice in voices:
++            wanted = _spoken(model, {"voice": voice})
++            assert voice in str(wanted[0]) and wanted[1] == []
++            assert _spoken(model, {older: voice}) == wanted, (model.id, voice)
++        seen.add(model.family)
++    assert seen >= {"neutts", "magpie_tts", "voxtral_tts"}, seen
++
++
++def test_the_current_name_wins_and_an_unknown_speaker_is_reported(catalog_hub):
++    model = _model("NeuTTS-2E-GGUF")
++    body, ignored = _spoken(model, {"voice": "greta", "voice_id": "dave"})
++    assert body["voice"] == "greta" and ignored == ["voice_id"]
++    body, ignored = _spoken(model, {"voice_id": "nobody"})
++    assert "voice" not in body and ignored == ["voice_id"]
++
++
++@pytest.mark.parametrize(
++    "folder, option",
++    [
++        ("Irodori-TTS-600M-v3-VoiceDesign-GGUF", "caption"),
++        ("Irodori-TTS-v4-Small-GGUF", "instruction"),
++    ],
++)
++def test_a_described_voice_reaches_the_engine(catalog_hub, folder, option):
++    looks = ("A deep slow voice", "A bright quick voice")
++    bodies = [_spoken(_model(folder), instructions = look)[0] for look in looks]
++    assert [body["options"][option] for body in bodies] == list(looks)
++
++
++def test_a_model_without_voice_design_gets_no_description(catalog_hub):
++    model = _model("Irodori-TTS-500M-v3-GGUF")
++    assert "caption" in model.request_keys
++    body, _ = _spoken(model, instructions = "A deep slow voice")
++    assert "A deep slow voice" not in str(body)
+diff --git a/studio/frontend/src/features/audio/audio-options.ts b/studio/frontend/src/features/audio/audio-options.ts
+index 08fd5f7af28..69c5b77cd8d 100644
+--- a/studio/frontend/src/features/audio/audio-options.ts
++++ b/studio/frontend/src/features/audio/audio-options.ts
+@@ -1,6 +1,9 @@
+ // SPDX-License-Identifier: AGPL-3.0-only
+ // Copyright 2026-present the Unsloth AI Inc. team. All rights reserved. See /studio/LICENSE.AGPL-3.0
+ 
++/** What a model can call its ready-made voice, the name that Studio shows first. */
++export const VOICE_OPTION_NAMES = ["voice", "voice_id", "speaker"] as const;
++
+ export type AudioOptionType = "bool" | "int" | "float" | "string" | "enum";
+ export type AudioOptionValue = boolean | number | string;
+ export type AudioOptionValues = Record<string, AudioOptionValue>;
+diff --git a/studio/frontend/src/features/audio/reuse-clip.ts b/studio/frontend/src/features/audio/reuse-clip.ts
+index 8967b6b1d29..ad3ad8ea511 100644
+--- a/studio/frontend/src/features/audio/reuse-clip.ts
++++ b/studio/frontend/src/features/audio/reuse-clip.ts
+@@ -2,6 +2,7 @@
+ // Copyright 2026-present the Unsloth AI Inc. team. All rights reserved. See /studio/LICENSE.AGPL-3.0
+ 
+ 
++import { VOICE_OPTION_NAMES } from "./audio-options.ts";
+ import type { AudioSourceSelection, ConvertMode } from "./audio-run-request";
+ import type { EditDelivery, EditMode } from "./edit-adapters";
+ 
+@@ -41,7 +42,12 @@ export function clipRecipe(
+   for (const [name, value] of Object.entries(kept))
+     if (scalar(value) && name !== "seed" && name !== voiceOption)
+       options[name] = value;
+-  const ready = (voiceOption && kept[voiceOption]) ?? settings.voice;
++  // An older clip can hold its ready-made voice under another of the names.
++  const older = VOICE_OPTION_NAMES.map((name) => kept[name]).find(scalar);
++  const ready =
++    (voiceOption && kept[voiceOption]) ??
++    settings.voice ??
++    (voiceOption ? older : null);
+   return {
+     voice: clip.voice_id
+       ? { source: "saved", voiceId: clip.voice_id, builtin: null }
+diff --git a/studio/frontend/src/features/audio/tools/panel-logic.ts b/studio/frontend/src/features/audio/tools/panel-logic.ts
+index 77fa5f2521b..d6f483deaad 100644
+--- a/studio/frontend/src/features/audio/tools/panel-logic.ts
++++ b/studio/frontend/src/features/audio/tools/panel-logic.ts
+@@ -3,7 +3,7 @@
+ 
+ // JSX-free so the node test runner can load it.
+ 
+-import type { AudioOptionSpec } from "../audio-options";
++import { type AudioOptionSpec, VOICE_OPTION_NAMES } from "../audio-options";
+ import { type AudioSourceSelection, sourceRefOf } from "../audio-run-request";
+ import { INDEX_TTS2_EMOTIONS, emotionVectorString } from "../clone-policy";
+ import type { AudioSourceStatus } from "../hooks/audio-source-state";
+@@ -267,8 +267,6 @@ export const SAVED_VOICE_DELETED =
+ export const SAVED_VOICE_NO_TRANSCRIPT =
+   "This model needs the words of this voice's recording. Add them under Voices.";
+ 
+-const VOICE_OPTION_NAMES = ["voice", "voice_id", "speaker"] as const;
+-
+ /** A model that cannot clone always uses its built-in voice. */
+ export const usesSavedVoice = (value: SpeakVoiceValue, ctx?: AudioModelContext) =>
+   value.source === "saved" && ctx?.audioWorkflows?.includes("clone") === true;
+diff --git a/studio/frontend/tests/audio-use-again.test.ts b/studio/frontend/tests/audio-use-again.test.ts
+index e0199ddd453..0bcf4a0d234 100644
+--- a/studio/frontend/tests/audio-use-again.test.ts
++++ b/studio/frontend/tests/audio-use-again.test.ts
+@@ -5,7 +5,7 @@ import assert from "node:assert/strict";
+ import test from "node:test";
+ 
+ import { songRecipe } from "../src/features/audio/records/record-name.ts";
+-import { convertRecipe, editRecipe } from "../src/features/audio/reuse-clip.ts";
++import { clipRecipe, convertRecipe, editRecipe } from "../src/features/audio/reuse-clip.ts";
+ import {
+   installLocalStorageFake,
+   registerBundlerResolver,
+@@ -104,3 +104,19 @@ test("a changed voice comes back as high and in the way it was made", () => {
+     pitchAuto: true,
+   });
+ });
++
++test("an older speech clip keeps the ready-made voice that it was made with", () => {
++  const builtin = (settings: Record<string, unknown>, option: string | null = "voice") =>
++    clipRecipe({ settings: { seed: 7, ...settings } }, option)?.voice;
++  const dave = { source: "builtin", voiceId: null, builtin: "dave" };
++  assert.deepEqual(builtin({ options: { voice_id: "dave", emotion: "happy" } }), dave);
++  assert.deepEqual(builtin({ options: { speaker: "dave" } }), dave);
++  assert.deepEqual(builtin({ voice: "dave", options: { voice: "dave" } }), dave);
++  assert.equal(builtin({ options: { voice: "emily", voice_id: "dave" } })?.builtin, "emily");
++  assert.equal(builtin({ options: { voice_id: "dave" } }, null)?.builtin, null);
++  assert.equal(builtin({ options: { emotion: "happy" } })?.builtin, null);
++  assert.deepEqual(
++    clipRecipe({ voice_id: "mine", settings: { options: { voice_id: "dave" } } }, "voice")?.voice,
++    { source: "saved", voiceId: "mine", builtin: null },
++  );
++});
