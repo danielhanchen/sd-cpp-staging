@@ -1768,7 +1768,7 @@ index fe0ba9ef9d4..d2f90422276 100644
  }
  
 diff --git a/studio/frontend/src/features/images/edit-bar/edit-job.ts b/studio/frontend/src/features/images/edit-bar/edit-job.ts
-index 9495627e110..fbe342dfa85 100644
+index 9495627e110..c4ba78f8c11 100644
 --- a/studio/frontend/src/features/images/edit-bar/edit-job.ts
 +++ b/studio/frontend/src/features/images/edit-bar/edit-job.ts
 @@ -6,6 +6,7 @@ import { create } from "zustand";
@@ -1836,7 +1836,7 @@ index 9495627e110..fbe342dfa85 100644
        stopped = true;
        reject(new Stopped());
      };
-+    failed = () => reject(new Error(translate("translate.errors.downloadFailed")));
++    failed = () => reject(new Error(translate("settings.general.rag.rerank.unfinished")));
    }).then(() => {
      patchEditDownload({ phase: "loading" });
      return load({ ...offer, body: { ...offer.body, local_files_only: true } }, () => stopped);
@@ -1892,7 +1892,7 @@ index 8a4a4a7dd75..7f1f2706bb9 100644
    };
  }
 diff --git a/studio/frontend/src/features/images/images-page.tsx b/studio/frontend/src/features/images/images-page.tsx
-index 03c2dfd4c73..c1a319fa551 100644
+index 03c2dfd4c73..a5adca5f855 100644
 --- a/studio/frontend/src/features/images/images-page.tsx
 +++ b/studio/frontend/src/features/images/images-page.tsx
 @@ -393,6 +393,7 @@ import {
@@ -2015,6 +2015,15 @@ index 03c2dfd4c73..c1a319fa551 100644
          pendingStagedLoad.current = null;
          pendingLoadEntries.current = null;
          stagedLoadDeferred.current = false;
+@@ -4977,7 +5001,7 @@ export function ImagesPage({
+           return handleLoadRef.current(repoId, opts, reloadSnapshot ? { ...advanced, local_files_only: true } : advanced);
+         }
+       }
+-      const showPickToast = () => pickToast.show(downloadRepoIdFor(opts.displayRepoId ?? repoId, currentMediaCatalog().image));
++      const showPickToast = () => pickToast.show(downloadRepoIdFor(askedModelName(repoId, opts, source), currentMediaCatalog().image));
+       let pickToastId = downloadOnly ? undefined : showPickToast();
+       // Read before the await: a later pick replaces quantRevert.
+       const ownRevert = downloadSnapshot || downloadOnly ? null : quantRevert.current;
 @@ -5026,7 +5050,7 @@ export function ImagesPage({
              pickToast.dismiss(pickToastId);
              pickToastId = undefined;
@@ -2115,7 +2124,7 @@ index 00000000000..0ee597f5850
 +  };
 +}
 diff --git a/studio/frontend/src/features/video/video-page.tsx b/studio/frontend/src/features/video/video-page.tsx
-index f338ad504d7..6b5eb34a168 100644
+index f338ad504d7..58719b9ea6a 100644
 --- a/studio/frontend/src/features/video/video-page.tsx
 +++ b/studio/frontend/src/features/video/video-page.tsx
 @@ -375,6 +375,7 @@ import {
@@ -2126,18 +2135,20 @@ index f338ad504d7..6b5eb34a168 100644
    diffusionPipelineLoadTarget,
    diffusionStagingEntries,
    pinnedPipelinePath,
-@@ -3263,7 +3264,10 @@ function VideoGenerator({
+@@ -3263,8 +3264,11 @@ function VideoGenerator({
        const owns = () => token === undefined || pickGuard.holds(token);
        if (!owns()) return true;
        let advanced = currentLoadAdvanced(repoId, opts, familyOverrideRequired);
 -      if (source !== "hub") return handleLoadRef.current(repoId, opts, advanced);
+-      const showPickToast = () => pickToast.show(downloadRepoIdFor(opts.displayRepoId ?? repoId, currentMediaCatalog().video));
 +      // A file of one's own still needs the text encoder and VAE, and those download before anything is unloaded.
 +      if (source !== "hub" && (source !== "local" || opts.kind === "pipeline")) {
 +        return handleLoadRef.current(repoId, opts, advanced);
 +      }
-       const showPickToast = () => pickToast.show(downloadRepoIdFor(opts.displayRepoId ?? repoId, currentMediaCatalog().video));
++      const showPickToast = () => pickToast.show(downloadRepoIdFor(askedModelName(repoId, opts, source), currentMediaCatalog().video));
        let pickToastId = showPickToast();
        // Read before the await: a newer pick replaces quantRevert.
+       const ownRevert = quantRevert.current;
 @@ -3327,7 +3331,7 @@ function VideoGenerator({
            const consent = new AbortController();
            pendingConsent.current = consent;
