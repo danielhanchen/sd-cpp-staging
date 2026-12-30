@@ -1892,10 +1892,18 @@ index 8a4a4a7dd75..7f1f2706bb9 100644
    };
  }
 diff --git a/studio/frontend/src/features/images/images-page.tsx b/studio/frontend/src/features/images/images-page.tsx
-index 03c2dfd4c73..704008cf2df 100644
+index 03c2dfd4c73..c1a319fa551 100644
 --- a/studio/frontend/src/features/images/images-page.tsx
 +++ b/studio/frontend/src/features/images/images-page.tsx
-@@ -410,7 +410,7 @@ import { ejectWithToast } from "@/lib/media-eject";
+@@ -393,6 +393,7 @@ import {
+   type Int8AttentionChoice,
+ } from "@/lib/int8-attention";
+ import {
++  askedModelName,
+   diffusionPipelineLoadTarget,
+   canChooseImageEncoder,
+   diffusionStagingEntries,
+@@ -410,7 +411,7 @@ import { ejectWithToast } from "@/lib/media-eject";
  import { useLoadAnywayPrompt } from "@/components/load-anyway-dialog";
  import { readAllowOversizedLoad, retryWhileCurrent, shouldOfferLoadAnyway } from "@/lib/unified-memory-load-refusal";
  import { evictedSlotsFrom, evictedToastOptions, resyncEvicted, type EvictedSlot } from "@/lib/evicted-toast";
@@ -1904,7 +1912,7 @@ index 03c2dfd4c73..704008cf2df 100644
  import { isLoadInFlightPhase, watchSavingPhase } from "@/lib/swap-save-phase";
  import { modelMemorySettingsAction } from "@/features/settings/lib/model-memory-action";
  import { MAX_UPLOAD_IMAGE_SIDE, blobToDataUrl, fitImageDataUrl, uploadDataUrl } from "@/lib/image-fit";
-@@ -674,6 +674,7 @@ import {
+@@ -674,6 +675,7 @@ import {
    loraFuseSelection,
    type LoraFuseChoice,
  } from "./lib/lora-fuse";
@@ -1912,7 +1920,7 @@ index 03c2dfd4c73..704008cf2df 100644
  import { MULTI_GPU_BATCH_NOTE, multiGpuPlacementRow } from "@/lib/multi-gpu-placement";
  import {
    ENGINE_HINT,
-@@ -2195,7 +2196,7 @@ export function ImagesPage({
+@@ -2195,7 +2197,7 @@ export function ImagesPage({
    const oversizedLoadOnce = useRef(false);
    const lastLoadAttempt = useRef<{ overrideSent: boolean; retry: () => void } | null>(null);
    // Synced after render (handleLoadRef is written during render).
@@ -1921,7 +1929,7 @@ index 03c2dfd4c73..704008cf2df 100644
    const replanReloadRef = useRef<((repoId: string, opts: ImageLoadOptions, snapshot: LoadAdvanced) => Promise<boolean>) | null>(null);
    const { offer: offerLoadAnyway, dismiss: dismissLoadAnyway, dialog: loadAnywayDialog } = useLoadAnywayPrompt();
    // Queued: "Generate anyway" is clickable before the refused run releases busy.
-@@ -2459,9 +2460,13 @@ export function ImagesPage({
+@@ -2459,9 +2461,13 @@ export function ImagesPage({
    const { requestConsent, consentDialog } = useImageDownloadConsent();
    const pendingConsent = useRef<AbortController | null>(null);
    const lastLoadRevert = useRef<{ prev: typeof lastLoad.current } | null>(null);
@@ -1936,7 +1944,7 @@ index 03c2dfd4c73..704008cf2df 100644
    const [pickGuard] = useState(createPickGuard);
  
    const imagePresetParams = useMemo<ImageGenerationPresetParams>(
-@@ -4490,17 +4495,21 @@ export function ImagesPage({
+@@ -4490,17 +4496,21 @@ export function ImagesPage({
        pickToastId?: string,
        reload = false,
      ): Promise<boolean> => {
@@ -1963,7 +1971,7 @@ index 03c2dfd4c73..704008cf2df 100644
          }
          pinned = { ...pinned, local_files_only: true };
        }
-@@ -4559,7 +4568,7 @@ export function ImagesPage({
+@@ -4559,7 +4569,7 @@ export function ImagesPage({
        const retryPick = pickSeq.current;
        const retryOversized = retryWhileCurrent(
          () => retryPick === pickSeq.current && startLoad === loadSeq.current,
@@ -1972,7 +1980,7 @@ index 03c2dfd4c73..704008cf2df 100644
        );
        lastLoadAttempt.current = { overrideSent, retry: retryOversized };
        const savePoll = watchSavingPhase(getDiffusionLoadProgress, () => {
-@@ -4608,6 +4617,18 @@ export function ImagesPage({
+@@ -4608,6 +4618,18 @@ export function ImagesPage({
          // Reset the Engine seed or Reapply would replay the refused pick.
          setEngineSeed("");
          dismissLoadToast();
@@ -1991,7 +1999,7 @@ index 03c2dfd4c73..704008cf2df 100644
          // This page's own Cancel says "Stopped loading the model" already.
          const cancelledHere = startSeq !== cancelSeq.current && isLoadCancelled(err);
          if (!cancelledHere && !offerLoadAnywayFor(err)) reportLoadFailure(err, "Failed to start load");
-@@ -4797,6 +4818,7 @@ export function ImagesPage({
+@@ -4797,6 +4819,7 @@ export function ImagesPage({
        if (pendingRecalledGeneration.current?.load === "next") pendingRecalledGeneration.current = null;
        pickToast.dismiss(pendingStagedLoad.current?.toastId);
        pendingStagedLoad.current = null;
@@ -1999,7 +2007,7 @@ index 03c2dfd4c73..704008cf2df 100644
        stagedLoadDeferred.current = false;
        setPlannedPrecisionOptions(null);
        // Staging starts no load, so revert the optimistic label, only for this job's pick.
-@@ -4942,6 +4964,7 @@ export function ImagesPage({
+@@ -4942,6 +4965,7 @@ export function ImagesPage({
        };
        // A download-only pick must not retire a staged load, or that model never loads.
        if (!downloadSnapshot && !downloadOnly) {
@@ -2007,7 +2015,16 @@ index 03c2dfd4c73..704008cf2df 100644
          pendingStagedLoad.current = null;
          pendingLoadEntries.current = null;
          stagedLoadDeferred.current = false;
-@@ -5159,7 +5182,7 @@ export function ImagesPage({
+@@ -5026,7 +5050,7 @@ export function ImagesPage({
+             pickToast.dismiss(pickToastId);
+             pickToastId = undefined;
+             const choice = await requestConsent({
+-              model: opts.displayRepoId ?? repoId,
++              model: askedModelName(repoId, opts, source),
+               plan,
+               entries,
+               signal: controller.signal,
+@@ -5159,7 +5183,7 @@ export function ImagesPage({
        advanced = { ...advanced, local_files_only: true };
        return handleLoadRef.current(repoId, opts, advanced, pickToastId);
      },
@@ -2016,7 +2033,7 @@ index 03c2dfd4c73..704008cf2df 100644
    );
    const loadOrStageRef = useRef(loadOrStage);
    useEffect(() => {
-@@ -5397,7 +5420,8 @@ export function ImagesPage({
+@@ -5397,7 +5421,8 @@ export function ImagesPage({
    const reloadPending = usePendingReload({
      loaded: status?.loaded === true,
      loading: busy === "loading",
@@ -2026,7 +2043,7 @@ index 03c2dfd4c73..704008cf2df 100644
      settings: {
        cpuOffload,
        speedMode,
-@@ -5733,11 +5757,6 @@ export function ImagesPage({
+@@ -5733,11 +5758,6 @@ export function ImagesPage({
        pickGuard.cancel();
        pickToast.dismissAll();
        setExternalModelId(null);
@@ -2038,7 +2055,7 @@ index 03c2dfd4c73..704008cf2df 100644
        if (args.trigger.trim()) setPrompt(args.trigger.trim());
        setPageMode("create");
        const revert: PickRevert = quantRevert.current ?? { prev: quant, steps, guidance };
-@@ -5750,13 +5769,21 @@ export function ImagesPage({
+@@ -5750,13 +5770,21 @@ export function ImagesPage({
        const deployLoras: LoraSpecInput[] = [{ id: stem, weight: 1 }];
        const prevLoras = loras;
        setLoras(deployLoras);
@@ -2064,7 +2081,7 @@ index 03c2dfd4c73..704008cf2df 100644
            if (quantRevert.current === revert) {
              revertPick(revert);
              quantRevert.current = null;
-@@ -5769,7 +5796,8 @@ export function ImagesPage({
+@@ -5769,7 +5797,8 @@ export function ImagesPage({
        applyImageModelDefaults,
        busy,
        currentLoadAdvanced,
@@ -2098,10 +2115,18 @@ index 00000000000..0ee597f5850
 +  };
 +}
 diff --git a/studio/frontend/src/features/video/video-page.tsx b/studio/frontend/src/features/video/video-page.tsx
-index f338ad504d7..88c35032b23 100644
+index f338ad504d7..6b5eb34a168 100644
 --- a/studio/frontend/src/features/video/video-page.tsx
 +++ b/studio/frontend/src/features/video/video-page.tsx
-@@ -3263,7 +3263,10 @@ function VideoGenerator({
+@@ -375,6 +375,7 @@ import {
+   type Int8AttentionChoice,
+ } from "@/lib/int8-attention";
+ import {
++  askedModelName,
+   diffusionPipelineLoadTarget,
+   diffusionStagingEntries,
+   pinnedPipelinePath,
+@@ -3263,7 +3264,10 @@ function VideoGenerator({
        const owns = () => token === undefined || pickGuard.holds(token);
        if (!owns()) return true;
        let advanced = currentLoadAdvanced(repoId, opts, familyOverrideRequired);
@@ -2113,7 +2138,16 @@ index f338ad504d7..88c35032b23 100644
        const showPickToast = () => pickToast.show(downloadRepoIdFor(opts.displayRepoId ?? repoId, currentMediaCatalog().video));
        let pickToastId = showPickToast();
        // Read before the await: a newer pick replaces quantRevert.
-@@ -3733,7 +3736,7 @@ function VideoGenerator({
+@@ -3327,7 +3331,7 @@ function VideoGenerator({
+           const consent = new AbortController();
+           pendingConsent.current = consent;
+           const choice = await requestConsent({
+-            model: opts.displayRepoId ?? repoId,
++            model: askedModelName(repoId, opts, source),
+             plan,
+             entries,
+             noun: "videos",
+@@ -3733,7 +3737,7 @@ function VideoGenerator({
          setQuant(filename);
          applyVideoModelDefaults(id, nextFamilyOverride);
          const opts = { kind: "gguf", filename } as const;
@@ -2122,7 +2156,7 @@ index f338ad504d7..88c35032b23 100644
            if (!started) {
              revertPick(revert);
              quantRevert.current = null;
-@@ -3752,7 +3755,7 @@ function VideoGenerator({
+@@ -3752,7 +3756,7 @@ function VideoGenerator({
          setQuant(filename);
          applyVideoModelDefaults(id, nextFamilyOverride);
          const opts = { kind: "single_file", filename } as const;
@@ -2131,7 +2165,7 @@ index f338ad504d7..88c35032b23 100644
            if (!started) {
              revertPick(revert);
              quantRevert.current = null;
-@@ -3802,8 +3805,6 @@ function VideoGenerator({
+@@ -3802,8 +3806,6 @@ function VideoGenerator({
        beginPick,
        busy,
        clipHere,
@@ -2140,6 +2174,27 @@ index f338ad504d7..88c35032b23 100644
        familyOverride,
        loadGgufRepoPick,
        loadOrStage,
+diff --git a/studio/frontend/src/lib/diffusion-pipeline-load-target.ts b/studio/frontend/src/lib/diffusion-pipeline-load-target.ts
+index 1c2f952686f..79ed022455d 100644
+--- a/studio/frontend/src/lib/diffusion-pipeline-load-target.ts
++++ b/studio/frontend/src/lib/diffusion-pipeline-load-target.ts
+@@ -70,6 +70,16 @@ export function pinnedPipelinePath(
+   return opts.kind === "pipeline" && opts.displayRepoId && opts.displayRepoId !== repoId ? repoId : undefined;
+ }
+ 
++/** What a download question calls the model: a file of one's own by its name, not by its folder's path. */
++export function askedModelName(
++  repoId: string,
++  opts: { filename?: string; displayRepoId?: string },
++  source: string,
++): string {
++  if (opts.displayRepoId || source !== "local") return opts.displayRepoId ?? repoId;
++  return (opts.filename ?? repoId).split(/[\\/]/).filter(Boolean).pop() ?? repoId;
++}
++
+ /** A pinned snapshot is already on disk, so only companions and a hosted denoiser download. */
+ export function diffusionStagingEntries(
+   entries: readonly {
 diff --git a/studio/frontend/src/lib/multi-model-refusal.ts b/studio/frontend/src/lib/multi-model-refusal.ts
 index 21823ff551b..7f1b7dd8b61 100644
 --- a/studio/frontend/src/lib/multi-model-refusal.ts
@@ -2156,6 +2211,31 @@ index 21823ff551b..7f1b7dd8b61 100644
  export async function parseLoadJson<T>(response: Response): Promise<T> {
    if (!response.ok) throw await loadRequestError(response);
    return (await response.json()) as T;
+diff --git a/studio/frontend/tests/diffusion-download-repo-label.test.ts b/studio/frontend/tests/diffusion-download-repo-label.test.ts
+index ab01fc6a595..5e8d0e30dd0 100644
+--- a/studio/frontend/tests/diffusion-download-repo-label.test.ts
++++ b/studio/frontend/tests/diffusion-download-repo-label.test.ts
+@@ -11,7 +11,7 @@ register("./helpers/toast-resolver.mjs", import.meta.url);
+ 
+ const { calls } = await import("./helpers/toast-stub.mjs");
+ const { createPickToast } = await import("../src/lib/diffusion-pick-toast.ts");
+-const { stagedDownloadLabel, stagedDownloadRepoId } = await import("../src/lib/diffusion-pipeline-load-target.ts");
++const { askedModelName, stagedDownloadLabel, stagedDownloadRepoId } = await import("../src/lib/diffusion-pipeline-load-target.ts");
+ const { IMAGE_CATALOG, VIDEO_CATALOG, downloadRepoIdFor } = await import(
+   "../src/features/model-picker/components/model-selector/model-catalog.ts"
+ );
+@@ -140,3 +140,11 @@ test("both pages name the pick toast for the downloaded repo, not the picked id"
+     assert.ok(src.includes(`${label}(entries, opts.displayRepoId ?? repoId)`), page);
+   }
+ });
++
++test("a download question names a file of one's own by its name, not by its folder's path", () => {
++  const file = { filename: "wan2.1-t2v-1.3b-Q8_0.gguf" };
++  assert.equal(askedModelName("/home/me/models", file, "local"), "wan2.1-t2v-1.3b-Q8_0.gguf");
++  assert.equal(askedModelName("C:\\models\\my-klein\\", {}, "local"), "my-klein");
++  assert.equal(askedModelName("unsloth/Wan2.2-GGUF", file, "hub"), "unsloth/Wan2.2-GGUF");
++  assert.equal(askedModelName("/cache/snapshots/a", { displayRepoId: "org/model" }, "local"), "org/model");
++});
 diff --git a/studio/frontend/tests/diffusion-train-deploy.test.ts b/studio/frontend/tests/diffusion-train-deploy.test.ts
 index f0add928d95..959763a3418 100644
 --- a/studio/frontend/tests/diffusion-train-deploy.test.ts
@@ -2361,7 +2441,7 @@ index 6ce3e9d341e..b4bfae7be57 100644
  
  test("a staged pick snapshots its resolved engine for both the plan and the load", () => {
 diff --git a/studio/frontend/tests/images-download-consent.test.ts b/studio/frontend/tests/images-download-consent.test.ts
-index 2c83fb60b60..206a72a461b 100644
+index 2c83fb60b60..d562e33280d 100644
 --- a/studio/frontend/tests/images-download-consent.test.ts
 +++ b/studio/frontend/tests/images-download-consent.test.ts
 @@ -2,6 +2,7 @@
@@ -2372,7 +2452,13 @@ index 2c83fb60b60..206a72a461b 100644
  import test from "node:test";
  import ts from "./helpers/typescript.mjs";
  import type { DiffusionDownloadPlan, DiffusionLoadRequest } from "../src/features/images/api.ts";
-@@ -18,8 +19,12 @@ import {
+@@ -13,13 +14,18 @@ import type { useImageDownloadConsent } from "../src/features/images/image-downl
+ import { pickReleasedWhileNewest } from "../src/features/images/lib/generate-gate.ts";
+ import { createPickGuard } from "../src/lib/diffusion-gguf-pick.ts";
+ import {
++  askedModelName,
+   canChooseImageEncoder,
+   diffusionStagingEntries,
    pinnedPipelinePath,
    stagedDownloadLabel,
  } from "../src/lib/diffusion-pipeline-load-target.ts";
@@ -2385,7 +2471,15 @@ index 2c83fb60b60..206a72a461b 100644
  type Consent = Parameters<ReturnType<typeof useImageDownloadConsent>["requestConsent"]>[0];
  type Settings = Partial<DiffusionLoadRequest>;
  const repo = "unsloth/Qwen-Image-2.1-GGUF";
-@@ -413,3 +418,93 @@ test("Auto carries a planned BF16 encoder through both staged and already cached
+@@ -122,6 +128,7 @@ function setup(
+       prompts.push(request);
+       return options.choose ? options.choose(request) : { ...request, upgrade: false };
+     },
++    askedModelName,
+     canChooseImageEncoder,
+     diffusionStagingEntries,
+     pinnedPipelinePath,
+@@ -413,3 +420,93 @@ test("Auto carries a planned BF16 encoder through both staged and already cached
      assert.equal(settings.text_encoder_quant, undefined);
    }
  });
