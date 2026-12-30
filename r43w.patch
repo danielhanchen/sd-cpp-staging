@@ -1,8 +1,8 @@
 diff --git a/studio/frontend/src/features/images/images-page.tsx b/studio/frontend/src/features/images/images-page.tsx
-index 3185059ffac..87d9d99e652 100644
+index 8021a3e9a71..ec97d2f7722 100644
 --- a/studio/frontend/src/features/images/images-page.tsx
 +++ b/studio/frontend/src/features/images/images-page.tsx
-@@ -2694,8 +2694,11 @@ export function ImagesPage({
+@@ -2701,8 +2701,11 @@ export function ImagesPage({
        const applied = pickRecipe(recommended, lorasRef.current, sortedLorasRef.current);
        setSteps(applied.steps);
        setGuidance(applied.guidance);
@@ -16,7 +16,7 @@ index 3185059ffac..87d9d99e652 100644
            ? { width: published.width, height: published.height }
            : defaultSizeFor(recipeKey);
        if (nativeSize) {
-@@ -3340,7 +3343,9 @@ export function ImagesPage({
+@@ -3347,7 +3350,9 @@ export function ImagesPage({
      const { base, size: restored, overLimit } = shown;
      setHires(shown.hires);
      setUpscaleModel(image.upscale_model ?? null);
@@ -27,7 +27,7 @@ index 3185059ffac..87d9d99e652 100644
      setWidth(restored.width);
      setHeight(restored.height);
      setBatchSize(image.batch_size ?? 1);
-@@ -3440,7 +3445,7 @@ export function ImagesPage({
+@@ -3447,7 +3452,7 @@ export function ImagesPage({
        toast.info(`This image was made with ${reloadModel}`, { description: recipeModelReloadNote(image, "image") });
      }
      return true;
@@ -36,41 +36,21 @@ index 3185059ffac..87d9d99e652 100644
  
    // Like dropping an image on ComfyUI: Unsloth's recipe first, else AUTOMATIC1111 / ComfyUI metadata.
    const importFileRef = useRef<HTMLInputElement>(null);
-diff --git a/studio/frontend/src/features/model-picker/components/model-selector/variant-presentation.ts b/studio/frontend/src/features/model-picker/components/model-selector/variant-presentation.ts
-index f6f3526dddf..60a5daec206 100644
---- a/studio/frontend/src/features/model-picker/components/model-selector/variant-presentation.ts
-+++ b/studio/frontend/src/features/model-picker/components/model-selector/variant-presentation.ts
-@@ -148,7 +148,7 @@ export function groupGgufVariantsForPicker<T extends PresentableGgufVariant>(
-     {
-       key: "reference-media",
-       title: "Reference media",
--      description: `Generate using reference images, video, or audio.${
-+      description: `Add a reference picture or video. Sound is optional.${
-         referenceMedia.some((variant) => isUnusableH3Quant(variant.filename))
-           ? " Q2_K gives a broken picture and noise for sound; choose Q3_K or larger."
-           : ""
+@@ -3961,6 +3966,9 @@ export function ImagesPage({
+             setPageSize(start);
+             setWidth(start.width);
+             setHeight(start.height);
++            const matched = matchAspect(start.width, start.height);
++            setAspect(matched.key);
++            setPortrait(matched.portrait);
+             toast.info(`Picture size set to ${start.width}x${start.height}`, {
+               description: start.fromLoad
+                 ? "This model runs on the processor here, so it starts small: 1024x1024 takes more than three times as long. You can choose a larger size at any time."
 diff --git a/studio/frontend/src/features/video/video-page.tsx b/studio/frontend/src/features/video/video-page.tsx
-index 5e21f3867bb..676692e5cd4 100644
+index 3ff19f4c1dd..9e4d2b0c510 100644
 --- a/studio/frontend/src/features/video/video-page.tsx
 +++ b/studio/frontend/src/features/video/video-page.tsx
-@@ -295,6 +295,7 @@ import {
- } from "@/hooks/use-host-class";
- import type { SlowMediaRows } from "@/lib/slow-media-rows";
- import { clipPrecisionSelection, clipTextEncoderPrecisionSelection } from "@/lib/clip-precision";
-+import { loadedCheckpointKey, otherH3Mode } from "@/lib/loaded-checkpoint";
- import {
-   type RestoredRecipe,
-   pickKeepsRestored,
-@@ -1111,7 +1112,7 @@ type PendingH3Load = {
- 
- const H3_BF16_REPO = "MiniMaxAI/MiniMax-H3";
- 
--function isH3PipelinePick(repoId: string, kind: VideoLoadOptions["kind"], familyOverride?: string): boolean {
-+function isH3PipelinePick(repoId: string, kind: string | null | undefined, familyOverride?: string): boolean {
-   if (kind !== "pipeline") return false;
-   if (familyOverride?.trim().toLowerCase() === "minimax-h3") return true;
-   const id = repoId.toLowerCase();
-@@ -1370,6 +1371,9 @@ function VideoGenerator({
+@@ -1378,6 +1378,9 @@ function VideoGenerator({
    const [aspect, setAspect] = useState(() => matchAspect(...FALLBACK_RESOLUTION_PRESETS[0]!).key);
    // A family's first-render size must not replace a chosen/restored one.
    const resolutionChosen = useRef(false);
@@ -80,7 +60,7 @@ index 5e21f3867bb..676692e5cd4 100644
    const durationChosen = useRef(false);
    const [sizePicked, setSizePicked] = useState(false);
    const resolutionIntentRef = useRef(resolutionIntent);
-@@ -1758,12 +1762,11 @@ function VideoGenerator({
+@@ -1766,12 +1769,11 @@ function VideoGenerator({
    const shownSize = (sourceSized && matchedResolution) || videoSize;
  
    const videoPresetParams = useMemo<VideoGenerationPresetParams>(() => {
@@ -96,7 +76,7 @@ index 5e21f3867bb..676692e5cd4 100644
        durationSeconds: durationIntentSeconds,
        steps,
        guidance,
-@@ -1771,7 +1774,7 @@ function VideoGenerator({
+@@ -1779,7 +1781,7 @@ function VideoGenerator({
        audioFlowShift,
        fps: pendingPresetFps ? pendingPresetFps.fps : status?.defaults != null && fpsOptions ? fps : null,
      };
@@ -104,8 +84,8 @@ index 5e21f3867bb..676692e5cd4 100644
 +  }, [audioFlowShift, durationIntentSeconds, flowShift, fps, fpsOptions, guidance, pendingPresetFps, status?.defaults, negativePrompt, videoSize, steps]);
    const defaultSteps = status?.defaults?.steps;
    const defaultGuidance = status?.defaults?.guidance;
-   const distilledNote = guidanceNote(defaultGuidance, guidance);
-@@ -1857,6 +1860,8 @@ function VideoGenerator({
+   const fixedNote = fixedRecipeNote(status?.defaults, steps, guidance);
+@@ -1866,6 +1868,8 @@ function VideoGenerator({
        if (!statusKnown) setPendingPresetFps({ fps: rate });
        else if (rate != null) setPickedFps(rate);
        setResolutionIntent(size);
@@ -114,7 +94,7 @@ index 5e21f3867bb..676692e5cd4 100644
        const matched = videoSizeAspect(size[0], size[1], sizeLimits, ASPECT_RATIOS);
        setAspect(matched.key);
        setPortrait(matched.portrait);
-@@ -1905,6 +1910,9 @@ function VideoGenerator({
+@@ -1914,6 +1918,9 @@ function VideoGenerator({
      normalizeParams: normalizeVideoPresetParams,
      untouchedIsFresh: true,
    });
@@ -124,7 +104,7 @@ index 5e21f3867bb..676692e5cd4 100644
    const claimVideoRecipe = videoPresets.claimRecipe;
    const videoFormClaimId = videoPresets.formClaimId;
    const formSettings = useRef<{ steps: number; guidance: number }>(VIDEO_DEFAULT_GEN);
-@@ -1998,10 +2006,13 @@ function VideoGenerator({
+@@ -2007,10 +2014,13 @@ function VideoGenerator({
      if (has === hadKeyframeRef.current) return;
      if (has && !matchedResolution && !shapeRefused) return;
      hadKeyframeRef.current = has;
@@ -141,71 +121,28 @@ index 5e21f3867bb..676692e5cd4 100644
  
    const restoredClipLanded = useCallback(
      (loaded: VideoStatus | null) =>
-@@ -2009,6 +2020,7 @@ function VideoGenerator({
+@@ -2018,6 +2028,7 @@ function VideoGenerator({
      [],
    );
    const prevFamilyRef = useRef<string | null>(null);
-+  const sizedFamily = useRef<string | null>(null);
++  const sizedModel = useRef("");
    const prevFpsRef = useRef(fps);
    useEffect(() => {
      const familyChanged = loadedFamily !== prevFamilyRef.current;
-@@ -2020,7 +2032,10 @@ function VideoGenerator({
+@@ -2029,7 +2040,11 @@ function VideoGenerator({
        videoPresets.storedRecipe,
        pickRecipeSuperseded.current?.() ?? false,
      ) && !restoredClipLanded(status);
 -    if (familyChanged && loadedFamily && applyFamilyDefault && !resolutionChosen.current) {
-+    // Reapply and another precision load the same family again: its size stays as it is.
-+    const newFamily = loadedFamily !== null && loadedFamily !== sizedFamily.current;
-+    if (newFamily) sizedFamily.current = loadedFamily;
-+    if (newFamily && applyFamilyDefault && !resolutionChosen.current) {
++    // Reapply and another precision load the same model again: its size stays as it is.
++    const model = loadedCheckpointKey(status);
++    const newModel = model !== "" && model !== sizedModel.current;
++    if (newModel) sizedModel.current = model;
++    if (newModel && applyFamilyDefault && !resolutionChosen.current) {
        const firstSize: [number, number] | null | undefined =
          residentWidth && residentHeight
            ? [residentWidth, residentHeight]
-@@ -2057,9 +2072,10 @@ function VideoGenerator({
-     videoPresets.storedRecipe,
-   ]);
- 
--  // Keyed on the schedule too: a GGUF repo holds several variants.
-+  const loadedModelId = loadedCheckpointKey(status);
-+  // A pick ends when its load lands; only another loadedModelId resets edited settings.
-   const loadedModelKey = status?.loaded
--    ? `${status.repo_id ?? ""}|${defaultSteps ?? ""}|${defaultGuidance ?? ""}|${defaultFlowShift ?? ""}|${defaultAudioFlowShift ?? ""}`
-+    ? `${loadedModelId}|${status.resident_load_id ?? status.gguf_filename ?? ""}|${defaultSteps ?? ""}|${defaultGuidance ?? ""}|${defaultFlowShift ?? ""}|${defaultAudioFlowShift ?? ""}`
-     : null;
-   const prevLoadedModelRef = useRef<string | null>(null);
-   const formerDefaults = useRef<{
-@@ -2069,11 +2085,9 @@ function VideoGenerator({
-     flowShift: number | null;
-     audioFlowShift: number | null;
-   } | null>(null);
--  const loadedModelId = [status?.repo_id, status?.gguf_variant, status?.h3_task].join("|");
-   useEffect(() => {
-     const modelChanged = loadedModelKey !== prevLoadedModelRef.current;
-     prevLoadedModelRef.current = loadedModelKey;
--    if (!modelChanged && loadedModelKey && formerDefaults.current) formerDefaults.current.model = loadedModelId;
-     if (modelChanged && loadedModelKey && defaultSteps != null && defaultGuidance != null) {
-       setPendingModelDefaults(null);
-       const landed = restoredClipLanded(status);
-@@ -2083,7 +2097,7 @@ function VideoGenerator({
-         pickRecipeSuperseded.current?.() ?? false,
-       ) && !landed;
-       const former = formerDefaults.current;
--      const reloaded = pickRecipeSuperseded.current == null && former?.model === loadedModelId;
-+      const sameModel = former?.model === loadedModelId;
-       const startsAt = { steps: residentSteps ?? defaultSteps, guidance: residentGuidance ?? defaultGuidance };
-       formerDefaults.current = {
-         model: loadedModelId,
-@@ -2103,7 +2117,8 @@ function VideoGenerator({
-         if (restored.recipe.audio_flow_shift == null) setAudioFlowShift(defaultAudioFlowShift);
-       } else if (restored?.step === "passed") restoredClip.current = null;
-       if (!applyDefaults) return;
--      if (reloaded && former) {
-+      const gaveUpOtherMode = restored?.step === "passed" && otherH3Mode(restored.recipe, status?.h3_task);
-+      if (sameModel && former && !gaveUpOtherMode) {
-         setSteps((cur) => reloadedValue(cur, former.steps, startsAt.steps));
-         setGuidance((cur) => reloadedValue(cur, former.guidance, startsAt.guidance));
-         setFlowShift((cur) => reloadedValue(cur, former.flowShift, defaultFlowShift));
-@@ -2275,7 +2290,8 @@ function VideoGenerator({
+@@ -2284,7 +2299,8 @@ function VideoGenerator({
        });
        if (video.width && video.height) {
          const size = fitVideoSize(video.width, video.height, sizeLimits);
@@ -215,175 +152,11 @@ index 5e21f3867bb..676692e5cd4 100644
          setResolutionIntent([video.width, video.height]);
          const matched = videoSizeAspect(size[0], size[1], sizeLimits, ASPECT_RATIOS);
          setAspect(matched.key);
-@@ -2324,7 +2340,9 @@ function VideoGenerator({
-       const reloadModel = recipeModelToReload(video, restoreStatusRef.current, ggufQuantLabel);
-       if (reloadModel) {
-         restoredClip.current = { recipe: video, step: "waiting" };
--        toast.info(`This clip was made with ${reloadModel}`, { description: recipeModelReloadNote(video, "clip") });
-+        toast.info(`This clip was made with ${reloadModel}`, {
-+          description: recipeModelReloadNote(video, "clip", isH3PipelinePick(reloadModel, video.model_kind)),
-+        });
-       }
-     },
-     [sizeLimits, durationOptions, fpsOptions, durationTargets, frameStep, frameOffset, minFrames, maxFrames, setPickedFps, statusKnown, connectedModels, generator, localRefusal, showPrecisionOf],
-@@ -2937,7 +2955,7 @@ function VideoGenerator({
-   const currentLoadAdvanced = useCallback(
-     (repoId: string, opts: VideoLoadOptions, familyOverrideRequired = true): VideoLoadAdvanced => {
-       const controls = loadControlsRef.current;
--      const { transformerQuant, textEncoderQuant } = precisionFor(repoId, opts.filename, opts.displayRepoId);
-+      const { transformerQuant, textEncoderQuant } = precisionFor(repoId, opts.filename, opts.displayRepoId, opts.h3Task);
-       return {
-         memory_mode: controls.memoryMode === "auto" ? undefined : controls.memoryMode,
-         speed_mode: controls.speedMode === "auto" ? undefined : controls.speedMode,
-@@ -3479,6 +3497,11 @@ function VideoGenerator({
-       setPendingH3Load(null);
-       if (!pending || !pickGuard.holds(pending.token)) return;
-       const revert = quantRevert.current;
-+      const restored = restoredClip.current;
-+      if (restored?.step === "loading" && otherH3Mode(restored.recipe, task)) {
-+        restored.step = "passed";
-+        applyVideoModelDefaults(pending.opts.displayRepoId ?? pending.repoId, undefined, pending.repoId);
-+      }
-       void loadOrStage(
-         pending.repoId,
-         { ...pending.opts, h3Task: task },
-@@ -3492,7 +3515,7 @@ function VideoGenerator({
-         }
-       });
-     },
--    [loadOrStage, pendingH3Load, pickGuard, revertPick],
-+    [applyVideoModelDefaults, loadOrStage, pendingH3Load, pickGuard, revertPick],
-   );
- 
-   const cancelH3TaskChoice = useCallback(() => {
-@@ -3734,7 +3757,7 @@ function VideoGenerator({
-   const loraFamily = loraCapable ? (status?.family ?? null) : null;
-   const loraTask = loraCapable ? (status?.h3_task ?? null) : null;
-   const bakedLoraSpecs = useMemo(() => heldVideoLoraSpecs(status), [status]);
--  const bakedLoraKey = `${status?.loaded ? (status.repo_id ?? "") : ""}|${JSON.stringify(bakedLoraSpecs)}`;
-+  const bakedLoraKey = `${loadedModelId}|${JSON.stringify(bakedLoraSpecs)}`;
-   const [seededLoraKey, setSeededLoraKey] = useState(bakedLoraKey);
-   if (seededLoraKey !== bakedLoraKey) {
-     setSeededLoraKey(bakedLoraKey);
-@@ -4611,7 +4634,7 @@ function VideoGenerator({
-       blocked: !supportsReferences
-         ? otherModel
-         : missingReference
--          ? "Add a picture first"
-+          ? "Add a picture or video first"
-           : referenceAudios.length < 3 && hasReferenceRoom
-             ? undefined
-             : "No room left",
-@@ -4855,7 +4878,7 @@ function VideoGenerator({
-               <span className="grid gap-1">
-                 <span className="font-medium">Reference to video</span>
-                 <span className="text-ui-11 font-normal leading-snug text-muted-foreground">
--                  Images, videos or audio as references.
-+                  Add a reference picture or video. Sound is optional.
-                 </span>
-               </span>
-             </Button>
-diff --git a/studio/frontend/src/hooks/use-restored-precision.ts b/studio/frontend/src/hooks/use-restored-precision.ts
-index 85d8f0f9c7a..3a5303bfd34 100644
---- a/studio/frontend/src/hooks/use-restored-precision.ts
-+++ b/studio/frontend/src/hooks/use-restored-precision.ts
-@@ -39,12 +39,12 @@ export function useRestoredPrecision<T, E>(
-     latest.current.show(next.set);
-   }, []);
-   const precisionFor = useCallback(
--    (id: string, filename?: string | null, loadId?: string | null) =>
--      precisionForLoad(latest.current.now, latest.current.restored, id, filename, loadId),
-+    (id: string, filename?: string | null, loadId?: string | null, h3Task?: string | null) =>
-+      precisionForLoad(latest.current.now, latest.current.restored, id, filename, loadId, h3Task),
-     [],
-   );
-   // Revert only once another model is resident: a load can still be cancelled.
--  const resident = status?.loaded ? JSON.stringify([status.repo_id, status.gguf_filename, status.model_kind]) : "";
-+  const resident = status?.loaded ? JSON.stringify([status.repo_id, status.gguf_filename, status.model_kind, status.h3_task]) : "";
-   useEffect(() => {
-     const { now, show, restored } = latest.current;
-     if (!resident || !restored || !runsOther(restored)) return;
-diff --git a/studio/frontend/src/lib/loaded-checkpoint.ts b/studio/frontend/src/lib/loaded-checkpoint.ts
-new file mode 100644
-index 00000000000..7ae14f329b7
---- /dev/null
-+++ b/studio/frontend/src/lib/loaded-checkpoint.ts
-@@ -0,0 +1,52 @@
-+// SPDX-License-Identifier: AGPL-3.0-only
-+// Copyright 2026-present the Unsloth AI Inc. team. All rights reserved. See /studio/LICENSE.AGPL-3.0
-+
-+export interface ModelRun {
-+  h3_task?: string | null;
-+  conditioning?: string | null;
-+}
-+
-+export type H3Mode = "fl2va" | "ref2va";
-+
-+const H3_MODES: Record<string, H3Mode> = {
-+  t2va: "fl2va",
-+  i2va: "fl2va",
-+  l2va: "fl2va",
-+  fl2va: "fl2va",
-+  ref2va: "ref2va",
-+};
-+
-+export const H3_MODE_NAMES: Record<H3Mode, string> = {
-+  fl2va: "Text / frames to video",
-+  ref2va: "Reference to video",
-+};
-+
-+const PRECISION =
-+  /[-_.]?(?:ud-)?(?:i?q\d+(?:_(?:k|\d+|xxs|xs|xl|s|m|l|nl))*|p?tq\d+_\d+|(?:mx|nv)fp\d+|fp\d+|int[48]|bf16|f16|f32)(?:[-_]?(?:e4m3fn|scaled|mixed|convrot))*(?:-\d+(?:\.\d+)?bpw)?(?=[-_./]|$)/g;
-+
-+/** MiniMax-H3 mode of a model or clip; only meaningful for that family. */
-+export function h3ModeOf(run: ModelRun): H3Mode | null {
-+  return H3_MODES[(run.h3_task ?? run.conditioning ?? "").trim().toLowerCase()] ?? null;
-+}
-+
-+export function otherH3Mode(recipe: ModelRun, loadedTask: string | null | undefined): boolean {
-+  const loaded = loadedTask ? h3ModeOf({ h3_task: loadedTask }) : null;
-+  const made = h3ModeOf(recipe);
-+  return loaded !== null && made !== null && loaded !== made;
-+}
-+
-+export function loadedCheckpointKey(
-+  status:
-+    | { loaded?: boolean; repo_id?: string | null; gguf_filename?: string | null; h3_task?: string | null }
-+    | null
-+    | undefined,
-+): string {
-+  if (!status?.loaded) return "";
-+  const file = (status.gguf_filename ?? "").replace(/\\/g, "/").toLowerCase();
-+  const checkpoint = file
-+    .replace(/\.(?:gguf|safetensors|sft)$/, "")
-+    .replace(/-\d{3,}-of-\d{3,}$/, "")
-+    .replace(PRECISION, "")
-+    .replace(/^\/+/, "");
-+  return [(status.repo_id ?? "").toLowerCase(), checkpoint, status.h3_task ?? ""].join("|");
-+}
 diff --git a/studio/frontend/src/lib/recipe-precision.ts b/studio/frontend/src/lib/recipe-precision.ts
-index ffcce12d526..ca26a493751 100644
+index 15d66524807..ca26a493751 100644
 --- a/studio/frontend/src/lib/recipe-precision.ts
 +++ b/studio/frontend/src/lib/recipe-precision.ts
-@@ -1,13 +1,17 @@
- // SPDX-License-Identifier: AGPL-3.0-only
- // Copyright 2026-present the Unsloth AI Inc. team. All rights reserved. See /studio/LICENSE.AGPL-3.0
- 
-+import { h3ModeOf, H3_MODE_NAMES, otherH3Mode } from "./loaded-checkpoint.ts";
-+
- interface RecipeBuild {
-+  conditioning?: string | null;
-   model?: string | null;
-   model_kind?: string | null;
-   gguf_filename?: string | null;
- }
- 
- interface ResidentBuild {
-+  h3_task?: string | null;
-   loaded?: boolean;
-   repo_id?: string | null;
-   display_repo_id?: string | null;
-@@ -25,6 +29,12 @@ function basename(path: string): string {
+@@ -29,6 +29,12 @@ function basename(path: string): string {
    return p.slice(p.lastIndexOf("/") + 1);
  }
  
@@ -396,23 +169,18 @@ index ffcce12d526..ca26a493751 100644
  function residentRunsRecipe(
    model: string,
    recipe: RecipeBuild,
-@@ -36,7 +46,8 @@ function residentRunsRecipe(
-   const kind = norm(recipe.model_kind);
+@@ -41,7 +47,7 @@ function residentRunsRecipe(
    const residentKind = norm(status.model_kind);
    if (kind && residentKind && kind !== residentKind) return false;
+   if (otherH3Mode(recipe, status.h3_task)) return false;
 -  const file = recipe.gguf_filename?.trim();
-+  if (otherH3Mode(recipe, status.h3_task)) return false;
 +  const file = recipeFile(recipe);
    if (!file) return true;
    if (status.gguf_filename?.trim()) return basename(status.gguf_filename) === basename(file);
    if (kind !== "gguf") return true;
-@@ -66,10 +77,15 @@ export function pickRunsRecipe(
-   id: string,
-   filename?: string | null,
-   loadId?: string | null,
-+  h3Task?: string | null,
+@@ -75,8 +81,11 @@ export function pickRunsRecipe(
  ): boolean {
-+  if (otherH3Mode(recipe, h3Task)) return false;
+   if (otherH3Mode(recipe, h3Task)) return false;
    const model = norm(recipe.model);
 -  const made = norm(recipe.gguf_filename);
 +  const recorded = norm(recipe.gguf_filename);
@@ -423,33 +191,17 @@ index ffcce12d526..ca26a493751 100644
    if (norm(id) !== model && norm(loadId) !== model) return false;
    const picked = basename(filename ?? (/\.(?:gguf|safetensors)$/i.test(id) ? id : ""));
    if (made && picked) return basename(made) === picked;
-@@ -99,8 +115,12 @@ export function restoredModelLanded(
-   return restored.step !== "passed" && recipeModelToReload(restored.recipe, status, variantOf) === null;
- }
- 
--export function recipeModelReloadNote(recipe: RecipeBuild, what: "image" | "clip"): string {
+@@ -111,7 +120,7 @@ export function recipeModelReloadNote(recipe: RecipeBuild, what: "image" | "clip
+   if (mode) {
+     return `Pick MiniMax H3 in the model picker and choose “${H3_MODE_NAMES[mode]}” to reproduce this ${what}; the restored precision applies to that load.`;
+   }
 -  const file = recipe.model_kind === "gguf" && recipe.gguf_filename ? `${recipe.gguf_filename} is not loaded. ` : "";
-+export function recipeModelReloadNote(recipe: RecipeBuild, what: "image" | "clip", asksH3Mode = false): string {
-+  const mode = asksH3Mode ? h3ModeOf(recipe) : null;
-+  if (mode) {
-+    return `Pick MiniMax H3 in the model picker and choose “${H3_MODE_NAMES[mode]}” to reproduce this ${what}; the restored precision applies to that load.`;
-+  }
 +  const file = recipe.model_kind === "gguf" && recipe.gguf_filename ? `${recipeFile(recipe)} is not loaded. ` : "";
    return `${file}Load it from the model picker to reproduce this ${what}; the restored precision applies to that load.`;
  }
  
-@@ -184,7 +204,8 @@ export function precisionForLoad<T, E>(
-   id: string,
-   filename?: string | null,
-   loadId?: string | null,
-+  h3Task?: string | null,
- ): PrecisionChoice<T, E> {
--  if (!restored || pickRunsRecipe(restored.recipe, id, filename, loadId)) return now;
-+  if (!restored || pickRunsRecipe(restored.recipe, id, filename, loadId, h3Task)) return now;
-   return precisionBeforeRestore(now, restored);
- }
 diff --git a/studio/frontend/tests/image-generation-canvas-defaults.test.ts b/studio/frontend/tests/image-generation-canvas-defaults.test.ts
-index 402b3483f65..dbd85247d7c 100644
+index 402b3483f65..0bc2638060e 100644
 --- a/studio/frontend/tests/image-generation-canvas-defaults.test.ts
 +++ b/studio/frontend/tests/image-generation-canvas-defaults.test.ts
 @@ -6,9 +6,11 @@ import { readFileSync } from "node:fs";
@@ -464,7 +216,7 @@ index 402b3483f65..dbd85247d7c 100644
  
  const QWEN21 = "Qwen/Qwen-Image-2.1";
  
-@@ -182,5 +184,48 @@ test("a size the user picks counts as chosen even when the form already shows it
+@@ -182,5 +184,50 @@ test("a size the user picks counts as chosen even when the form already shows it
      assert.notEqual(at, -1, start);
      assert.match(source.slice(at + start.length, at + start.length + 40), /^\s*chooseSize\(\);/, start);
    }
@@ -513,20 +265,9 @@ index 402b3483f65..dbd85247d7c 100644
 +  assert.deepEqual(pick(true, { steps: 2, guidance: 0, width: 640, height: 448 }), [640, 448]);
 +  const restored = { width: 768, height: 512, fromLoad: true };
 +  assert.deepEqual(startSizeAfterPick(restored, restored, null, DEFAULT_RESOLUTION), { width: 1024, height: 1024, fromLoad: false });
++  const page = readFileSync(new URL("../src/features/images/images-page.tsx", import.meta.url), "utf8");
++  assert.match(page, /setHeight\(start\.height\);\s*const matched = matchAspect\(start\.width, start\.height\);\s*setAspect\(matched\.key\);/);
  });
-diff --git a/studio/frontend/tests/model-picker-variant-presentation.test.ts b/studio/frontend/tests/model-picker-variant-presentation.test.ts
-index c71140665ba..6b73d7cc1be 100644
---- a/studio/frontend/tests/model-picker-variant-presentation.test.ts
-+++ b/studio/frontend/tests/model-picker-variant-presentation.test.ts
-@@ -57,7 +57,7 @@ test("MiniMax H3 variants are grouped by generation workflow", () => {
-       {
-         key: "reference-media",
-         title: "Reference media",
--        description: "Generate using reference images, video, or audio.",
-+        description: "Add a reference picture or video. Sound is optional.",
-         files: [referenceQ8.filename, referenceQ4.filename],
-       },
-     ],
 diff --git a/studio/frontend/tests/restored-recipe-keeps-steps.test.ts b/studio/frontend/tests/restored-recipe-keeps-steps.test.ts
 index 404360284db..52f6f9fe29e 100644
 --- a/studio/frontend/tests/restored-recipe-keeps-steps.test.ts
@@ -575,7 +316,7 @@ index 404360284db..52f6f9fe29e 100644
    const { form, restore, loadOptions, reseed } = video();
    form.status = { loaded: false };
 diff --git a/studio/frontend/tests/video-keyframe-canvas.test.ts b/studio/frontend/tests/video-keyframe-canvas.test.ts
-index b2136506bdb..5c54a11cb08 100644
+index b2136506bdb..94dff7f74c2 100644
 --- a/studio/frontend/tests/video-keyframe-canvas.test.ts
 +++ b/studio/frontend/tests/video-keyframe-canvas.test.ts
 @@ -262,7 +262,7 @@ test("the page applies the first-render size when the family loads, behind the m
@@ -583,7 +324,7 @@ index b2136506bdb..5c54a11cb08 100644
    const effect = page.slice(start, page.indexOf("keptNumFrames(", start));
    const gate = effect.indexOf(
 -    "if (familyChanged && loadedFamily && applyFamilyDefault && !resolutionChosen.current) {",
-+    "if (newFamily && applyFamilyDefault && !resolutionChosen.current) {",
++    "if (newModel && applyFamilyDefault && !resolutionChosen.current) {",
    );
    assert.ok(gate >= 0, "the clip-length gate, and never over a size the user chose");
    const apply = effect.slice(gate);
@@ -595,309 +336,19 @@ index b2136506bdb..5c54a11cb08 100644
 +  const restored = restore.slice(0, restore.indexOf("setResolutionIntent([video.width, video.height])"));
 +  assert.match(restored, /resolutionChosen\.current = false;/, "a clip's own size does not follow to another model");
  });
-diff --git a/studio/frontend/tests/video-models-of-one-repository.test.ts b/studio/frontend/tests/video-models-of-one-repository.test.ts
-new file mode 100644
-index 00000000000..2615a232ea1
---- /dev/null
-+++ b/studio/frontend/tests/video-models-of-one-repository.test.ts
-@@ -0,0 +1,242 @@
-+// SPDX-License-Identifier: AGPL-3.0-only
-+// Copyright 2026-present the Unsloth AI Inc. team. All rights reserved. See /studio/LICENSE.AGPL-3.0
-+
-+import assert from "node:assert/strict";
-+import test from "node:test";
-+
-+import { reloadedValue, shouldApplyModelDefaults } from "../src/features/generation-presets/preset-policy.ts";
-+import {
-+  VIDEO_DEFAULT_GEN,
-+  videoDefaultsFor as defaultsFor,
-+  videoDefaultsKeyFor,
-+} from "../src/features/media-catalog/recipes.ts";
-+import { savedSettingsFor } from "../src/features/media-catalog/saved-settings-store.ts";
-+import { explicitFamily } from "../src/features/model-picker/components/model-selector/family-override.ts";
-+import {
-+  heldVideoLoraSpecs,
-+  videoLoraKind,
-+  videoLoraSpecs,
-+  videoLoraStrengthOnly,
-+} from "../src/features/video/video-lora.ts";
-+import { videoReapplyTarget } from "../src/features/video/video-reapply.ts";
-+import * as loadedCheckpoint from "../src/lib/loaded-checkpoint.ts";
-+import * as recipePrecision from "../src/lib/recipe-precision.ts";
-+import { readSrc } from "./helpers/kit.ts";
-+import { seedServerRecipes } from "./helpers/media-recipes.ts";
-+import ts from "./helpers/typescript.mjs";
-+
-+const { loadedCheckpointKey } = loadedCheckpoint;
-+
-+seedServerRecipes();
-+
-+// eslint-disable-next-line @typescript-eslint/no-explicit-any -- page closure harness
-+type Scope = Record<string, any>;
-+type Load = { repoId: string; opts: Scope };
-+
-+function openPage() {
-+  const path = "features/video/video-page.tsx";
-+  const tree = ts.createSourceFile(path, readSrc(path), ts.ScriptTarget.Latest, true, ts.ScriptKind.TSX);
-+  const renderDecls: string[] = [];
-+  const fnDecls: string[] = [];
-+  const renderBlocks: string[] = [];
-+  let modelEffect = "";
-+  const visit = (node: ts.Node) => {
-+    if (ts.isVariableDeclaration(node) && ts.isIdentifier(node.name)) {
-+      const name = node.name.text;
-+      if (/^(loadedModelId|loadedModelKey|bakedLoraSpecs|bakedLoraKey)$/.test(name)) renderDecls.push(`const ${node.getText(tree)};`);
-+      else if (/^(restoredClip|restoredClipLanded|pickRecipeSuperseded|applyVideoModelDefaults|handleReapply|chooseH3Task)$/.test(name)) fnDecls.push(`const ${node.getText(tree)};`);
-+    } else if (ts.isIfStatement(node) && node.expression.getText(tree) === "seededLoraKey !== bakedLoraKey") {
-+      renderBlocks.push(node.getText(tree));
-+    } else if (ts.isCallExpression(node) && node.expression.getText(tree) === "useEffect" && node.getText(tree).includes("prevLoadedModelRef.current = loadedModelKey")) {
-+      modelEffect = `const runModelEffect = ${node.arguments[0]!.getText(tree)};`;
-+    }
-+    ts.forEachChild(node, visit);
-+  };
-+  visit(tree);
-+  const src = `${fnDecls.join("\n")}\nfunction syncStatus() {\n${renderDecls.join("\n")}\n${renderBlocks.join("\n")}\n${modelEffect}\nrunModelEffect();\n}\nreturn { restoredClip, applyVideoModelDefaults, handleReapply, chooseH3Task, syncStatus };`;
-+  const { outputText } = ts.transpileModule(src, { compilerOptions: { target: ts.ScriptTarget.ES2022 } });
-+
-+  let claimId = 0;
-+  let loaded: Load | null = null;
-+  const state: Scope = {
-+    status: { loaded: false }, steps: VIDEO_DEFAULT_GEN.steps, guidance: VIDEO_DEFAULT_GEN.guidance,
-+    flowShift: null, audioFlowShift: null, loraSelection: [], seededLoraKey: "|[]", pendingModelDefaults: null,
-+    pickOnTrial: false, familyOverride: "auto", quantRevert: { current: null }, modelSeeded: { current: false },
-+    familySeeded: { current: false }, prevLoadedModelRef: { current: null }, formerDefaults: { current: null },
-+    resolutionChosen: { current: false }, resolutionIntentRef: { current: [864, 480] },
-+    formSettings: { current: { ...VIDEO_DEFAULT_GEN } }, videoPresets: { storedRecipe: false },
-+    defaultSteps: undefined, defaultGuidance: undefined, defaultFlowShift: null, defaultAudioFlowShift: null,
-+    residentSteps: undefined, residentGuidance: undefined, fpsOptions: null, VIDEO_DEFAULT_GEN,
-+    useCallback: (fn: unknown) => fn, useMemo: (fn: () => unknown) => fn(), useRef: (v: unknown) => ({ current: v }),
-+    claimVideoRecipe: () => {
-+      const prev = claimId;
-+      const mine = ++claimId;
-+      return { commit() {}, release: () => void (claimId === mine && (claimId = prev)) };
-+    },
-+    videoFormClaimId: () => claimId, explicitFamily, savedSettingsFor, videoDefaultsFor: defaultsFor,
-+    videoDefaultsKeyFor, recommendedSettingsFor: () => null,
-+    showResolution: (size: [number, number]) => void (state.resolutionIntentRef.current = size),
-+    sameSettings: (a: Scope, b: Scope) => a.steps === b.steps && a.guidance === b.guidance,
-+    announceModelSettings: () => {}, ggufQuantLabel: (f: string) => f, shouldApplyModelDefaults, reloadedValue,
-+    setPickedFps: () => {}, heldVideoLoraSpecs, videoReapplyTarget, videoLoraKind, videoLoraSpecs,
-+    videoLoraStrengthOnly, looksLikeLocalPath: (s: string) => s.startsWith("/"),
-+    loadOrStage: async (repoId: string, opts: Scope) => { loaded = { repoId, opts }; return true; },
-+    pendingH3Load: null, pickGuard: { holds: () => true },
-+    ...recipePrecision, ...loadedCheckpoint,
-+  };
-+  const scope = new Proxy(state, {
-+    has: (target, key) => typeof key === "string" && (key in target || !(key in globalThis)),
-+    get: (target, key: string) => {
-+      if (typeof key === "symbol" || key in target) return target[key];
-+      const field = key.match(/^set([A-Z])(.*)/);
-+      if (!field) return undefined;
-+      const name = field[1]!.toLowerCase() + field[2];
-+      return (next: unknown) => { target[name] = typeof next === "function" ? next(target[name]) : next; };
-+    },
-+  });
-+  const page = new Function("scope", `with (scope) { ${outputText} }`)(scope);
-+  return {
-+    state,
-+    pick(defaultsId: string, loadId = defaultsId) {
-+      state.formSettings.current = { steps: state.steps, guidance: state.guidance };
-+      state.quantRevert.current = { prev: null, steps: state.steps, guidance: state.guidance };
-+      page.applyVideoModelDefaults(defaultsId, "auto", loadId);
-+    },
-+    land(nextStatus: Scope) {
-+      state.status = { loaded: true, baked_lora_specs: [], ...nextStatus };
-+      state.defaultSteps = state.status.defaults?.steps;
-+      state.defaultGuidance = state.status.defaults?.guidance;
-+      state.defaultFlowShift = state.status.defaults?.flow_shift ?? null;
-+      state.defaultAudioFlowShift = state.status.defaults?.audio_flow_shift ?? null;
-+      state.residentSteps = state.defaultSteps;
-+      state.residentGuidance = state.defaultGuidance;
-+      state.quantRevert.current?.commitRecipeClaim?.();
-+      state.quantRevert.current = null;
-+      page.syncStatus();
-+    },
-+    restore(recipe: Scope) { page.restoredClip.current = { recipe, step: "waiting" }; },
-+    choose(repoId: string, task: string): Load | null {
-+      state.pendingH3Load = { repoId, opts: { kind: "pipeline" }, source: "hub", token: 1 };
-+      loaded = null;
-+      page.chooseH3Task(task);
-+      return loaded;
-+    },
-+    reapply(): Load | null { loaded = null; page.handleReapply(); return loaded; },
-+  };
-+}
-+
-+const H3 = "MiniMaxAI/MiniMax-H3";
-+const H3_DEFAULTS = { steps: 20, guidance: 1, flow_shift: 12, audio_flow_shift: 3 };
-+const h3 = (h3_task: string, more: Scope = {}) => ({
-+  repo_id: H3, model_kind: "pipeline", h3_task, family: "minimax-h3", defaults: H3_DEFAULTS, ...more,
-+});
-+const LTX = "unsloth/LTX-2.5-GGUF";
-+const DEV = { steps: 30, guidance: 3, flow_shift: null, audio_flow_shift: null };
-+const DISTILLED = { ...DEV, steps: 8, guidance: 1 };
-+const ltx = (gguf_filename: string, defaults: Scope) => ({
-+  repo_id: LTX, model_kind: "gguf", gguf_filename, family: "ltx-2.5", defaults,
-+});
-+
-+test("the other MiniMax-H3 mode starts with its own shifts and no LoRA of the first", () => {
-+  const page = openPage();
-+  page.pick(H3);
-+  page.land(h3("fl2va"));
-+  Object.assign(page.state, { flowShift: 18, audioFlowShift: 9, loraSelection: [{ id: "org/h3-fl2va-style", weight: 0.8 }] });
-+  page.pick(H3);
-+  assert.ok(page.state.pendingModelDefaults);
-+  page.land(h3("ref2va"));
-+  assert.deepEqual([page.state.flowShift, page.state.audioFlowShift, page.state.pendingModelDefaults], [12, 3, null]);
-+  assert.deepEqual(page.state.loraSelection, []);
-+  assert.equal(page.reapply()?.opts.loras, undefined);
-+});
-+
-+test("the distilled checkpoint of a repository does not take the LoRA chosen for dev", () => {
-+  const page = openPage();
-+  page.pick(`${LTX}/ltx-2.5-22b-dev-Q4_K_M.gguf`, LTX);
-+  page.land(ltx("ltx-2.5-22b-dev-Q4_K_M.gguf", DEV));
-+  page.state.loraSelection = [{ id: "Lightricks/LTX-2.5/loras/ltx-2.5-22b-distilled-lora-450-bf16.safetensors", weight: 1 }];
-+  page.pick(`${LTX}/distilled/ltx-2.5-22b-distilled-Q4_K_M.gguf`, LTX);
-+  page.land(ltx("distilled/ltx-2.5-22b-distilled-Q4_K_M.gguf", DISTILLED));
-+  assert.deepEqual(page.state.loraSelection, []);
-+  assert.equal(page.reapply()?.opts.loras, undefined);
-+});
-+
-+test("another precision of the same model keeps edited shifts and a chosen LoRA, and ends the pick", () => {
-+  const native = (quant: string) => h3("fl2va", {
-+    repo_id: "unsloth/MiniMax-H3-GGUF", model_kind: "gguf", gguf_filename: `minimax_h3_fl2va-${quant}.gguf`,
-+    resident_load_id: quant,
-+  });
-+  const page = openPage();
-+  page.pick("unsloth/MiniMax-H3-GGUF/minimax_h3_fl2va-Q4_K_M.gguf", "unsloth/MiniMax-H3-GGUF");
-+  page.land(native("Q4_K_M"));
-+  const chosen = [{ id: "org/h3-fl2va-style", weight: 0.8 }];
-+  Object.assign(page.state, { flowShift: 18, audioFlowShift: 9, loraSelection: chosen });
-+  page.pick("unsloth/MiniMax-H3-GGUF/minimax_h3_fl2va-Q8_0.gguf", "unsloth/MiniMax-H3-GGUF");
-+  page.land(native("Q8_0"));
-+  assert.deepEqual([page.state.flowShift, page.state.audioFlowShift], [18, 9]);
-+  assert.deepEqual(page.state.loraSelection, chosen);
-+  assert.equal(page.state.pendingModelDefaults, null);
-+});
-+
-+test("the same model with a few-step LoRA moves only what was not edited", () => {
-+  const page = openPage();
-+  page.pick(H3);
-+  page.land(h3("fl2va"));
-+  const turbo = [{ id: "MiniMax-H3-4step-Turbo", weight: 1 }];
-+  Object.assign(page.state, { audioFlowShift: 6, loraSelection: turbo });
-+  assert.deepEqual(page.reapply()?.opts, { kind: "pipeline", h3Task: "fl2va", loras: turbo, filename: undefined, displayRepoId: undefined, baseRepo: undefined });
-+  page.land(h3("fl2va", { baked_lora_specs: turbo, defaults: { ...H3_DEFAULTS, steps: 4, flow_shift: 5, from_lora: true } }));
-+  assert.deepEqual([page.state.steps, page.state.flowShift, page.state.audioFlowShift], [4, 5, 6]);
-+  assert.deepEqual(page.state.loraSelection, turbo);
-+});
-+
-+test("a restored clip's settings stay only with the mode that made it", () => {
-+  for (const [conditioning, chosen, kept] of [
-+    ["ref2va", "ref2va", true], ["ref2va", "fl2va", false], ["i2va", "fl2va", true], ["t2va", "ref2va", false],
-+  ] as const) {
-+    const page = openPage();
-+    page.land(h3(chosen === "fl2va" ? "ref2va" : "fl2va"));
-+    Object.assign(page.state, { steps: 33, flowShift: 18, audioFlowShift: 9 });
-+    page.restore({ model: H3, model_kind: "pipeline", conditioning, steps: 33, flow_shift: 18, audio_flow_shift: 9 });
-+    page.pick(H3);
-+    assert.equal(page.state.steps, 33);
-+    assert.equal(page.choose(H3, chosen)?.opts.h3Task, chosen);
-+    page.land(h3(chosen));
-+    assert.deepEqual(
-+      [page.state.steps, page.state.flowShift, page.state.audioFlowShift],
-+      kept ? [33, 18, 9] : [20, 12, 3],
-+      `${conditioning} clip, ${chosen} chosen`,
-+    );
-+  }
-+});
-+
-+test("choosing the loaded mode again gives up the shifts of a clip of the other mode, not edited ones", () => {
-+  for (const [restored, shifts] of [[true, [12, 3]], [false, [18, 9]]] as const) {
-+    const page = openPage();
-+    page.land(h3("fl2va", { resident_load_id: "first" }));
-+    Object.assign(page.state, { flowShift: 18, audioFlowShift: 9 });
-+    if (restored) page.restore({ model: H3, model_kind: "pipeline", conditioning: "ref2va", steps: 33, flow_shift: 18, audio_flow_shift: 9 });
-+    page.pick(H3);
-+    page.choose(H3, "fl2va");
-+    page.land(h3("fl2va", { resident_load_id: "second" }));
-+    assert.deepEqual([page.state.steps, page.state.flowShift, page.state.audioFlowShift], [20, ...shifts]);
-+  }
-+});
-+
-+test("one key per model of a repository, whatever its precision", () => {
-+  const key = (gguf_filename: string | null, h3_task?: string) =>
-+    loadedCheckpointKey({ loaded: true, repo_id: "org/video", gguf_filename, h3_task });
-+  for (const same of [
-+    ["ltx-2.5-22b-dev-Q4_K_M.gguf", "ltx-2.5-22b-dev-UD-Q4_K_XL.gguf", "ltx-2.5-22b-dev-BF16-00001-of-00002.gguf", "ltx-2.5-22b-dev-IQ4_XS-4.25bpw.gguf"],
-+    ["ltx-2.3-22b-distilled.safetensors", "ltx-2.3-22b-distilled-fp8.safetensors", "ltx-2.3-22b-distilled_fp8_e4m3fn_scaled.safetensors", "ltx-2.3-22b-distilled-bf16.safetensors"],
-+    ["Q4_K_M/wan2.2-ti2v-5b-Q4_K_M.gguf", "Q8_0\\Wan2.2-TI2V-5B-Q8_0.gguf"],
-+  ]) assert.equal(new Set(same.map((file) => key(file))).size, 1, same.join());
-+  const different = [
-+    "ltx-2.5-22b-dev-Q4_K_M.gguf", "distilled/ltx-2.5-22b-distilled-Q4_K_M.gguf", "ltx-2.3-22b-distilled-1.1-Q4_K_M.gguf",
-+    "ltx-2.3-22b-distilled-Q4_K_M.gguf", "HighNoise/Wan2.2-T2V-A14B-HighNoise-Q4_K_M.gguf", "HighNoise/Wan2.2-I2V-A14B-HighNoise-Q4_K_M.gguf",
-+    "minimax_h3_fl2va-Q4_K_M.gguf", "minimax_h3_ref2va-Q4_K_M.gguf", "wan2.2_ti2v_5B_fp8_scaled.safetensors",
-+  ];
-+  assert.equal(new Set(different.map((file) => key(file))).size, different.length);
-+  assert.notEqual(key(null, "fl2va"), key(null, "ref2va"));
-+  assert.equal(loadedCheckpointKey({ loaded: false, repo_id: "org/video" }), "");
-+});
 diff --git a/studio/frontend/tests/video-restore-settings-inputs.test.ts b/studio/frontend/tests/video-restore-settings-inputs.test.ts
-index b75147bf5a4..0390b5ddf88 100644
+index 12496e88db3..0390b5ddf88 100644
 --- a/studio/frontend/tests/video-restore-settings-inputs.test.ts
 +++ b/studio/frontend/tests/video-restore-settings-inputs.test.ts
-@@ -5,7 +5,8 @@ import assert from "node:assert/strict";
- import test from "node:test";
+@@ -6,6 +6,7 @@ import test from "node:test";
  import ts from "./helpers/typescript.mjs";
  import { clipPrecisionSelection, clipTextEncoderPrecisionSelection } from "../src/lib/clip-precision.ts";
--import { recipeModelToReload } from "../src/lib/recipe-precision.ts";
-+import { recipeModelReloadNote, recipeModelToReload } from "../src/lib/recipe-precision.ts";
+ import { recipeModelReloadNote, recipeModelToReload } from "../src/lib/recipe-precision.ts";
 +import { matchedCanvas, requestCanvas } from "../src/features/video/keyframe-canvas.ts";
  import { readSrc } from "./helpers/kit.ts";
  import { restoredPrecisionOver } from "./helpers/restored-precision.ts";
  
-@@ -85,6 +86,39 @@ for (const conditioning of [null, "t2va", "i2va", "l2va", "fl2va", "ref2va", "v2
-   });
- }
- 
-+test("Restore names the MiniMax-H3 mode that made the clip while the other one is loaded", () => {
-+  const model = "MiniMaxAI/MiniMax-H3";
-+  const loaded = (h3_task: string | null) => ({ loaded: true, repo_id: model, model_kind: "pipeline", h3_task });
-+  for (const conditioning of ["t2va", "i2va", "l2va", "fl2va", "ref2va"]) {
-+    const clip = { ...recipe, model, model_kind: "pipeline", conditioning };
-+    const [own, other] = conditioning === "ref2va" ? ["ref2va", "fl2va"] : ["fl2va", "ref2va"];
-+    const restored = (status: unknown) => {
-+      const restoredClip = { current: null };
-+      const notes: string[] = [];
-+      const { restore } = restoreSettings({
-+        restoreStatusRef: { current: status },
-+        restoredClip,
-+        recipeModelReloadNote,
-+        isH3PipelinePick: (repo: string, kind: string) => repo === model && kind === "pipeline",
-+        toast: { success() {}, info: (_: string, note: { description: string }) => notes.push(note.description) },
-+      });
-+      restore(clip);
-+      return { waiting: restoredClip.current, notes };
-+    };
-+    const name = conditioning === "ref2va" ? /“Reference to video”/ : /“Text \/ frames to video”/;
-+    for (const status of [loaded(other), null]) {
-+      const { waiting, notes } = restored(status);
-+      assert.deepEqual(waiting, { recipe: clip, step: "waiting" });
-+      assert.equal(notes.length, 1);
-+      assert.match(notes[0]!, name);
-+    }
-+    for (const status of [loaded(own), loaded(null)]) assert.deepEqual(restored(status), { waiting: null, notes: [] });
-+  }
-+  assert.equal(recipeModelToReload({ model, model_kind: "pipeline" }, loaded("ref2va")), null, "an old clip names no mode");
-+  const wan = { model: "Wan-AI/wan", model_kind: "pipeline", conditioning: "i2va" };
-+  assert.equal(recipeModelToReload(wan, { loaded: true, repo_id: wan.model, model_kind: "pipeline" }), null);
-+});
-+
- test("restoring a text-only recipe says nothing is missing", () => {
-   for (const conditioning of [null, "t2va"]) {
-     const { restore, toasts } = restoreSettings();
-@@ -165,3 +199,35 @@ test("a clip made with another model names that model until it is loaded, so the
+@@ -198,3 +199,35 @@ test("a clip made with another model names that model until it is loaded, so the
    assert.equal(hook.restoredModel(), null);
    assert.equal(form.textEncoderQuant, "fp8");
  });
@@ -935,16 +386,17 @@ index b75147bf5a4..0390b5ddf88 100644
 +});
 diff --git a/studio/frontend/tests/video-size-leaves-with-its-reason.test.ts b/studio/frontend/tests/video-size-leaves-with-its-reason.test.ts
 new file mode 100644
-index 00000000000..d26f04dd183
+index 00000000000..af6ce843f24
 --- /dev/null
 +++ b/studio/frontend/tests/video-size-leaves-with-its-reason.test.ts
-@@ -0,0 +1,104 @@
+@@ -0,0 +1,114 @@
 +// SPDX-License-Identifier: AGPL-3.0-only
 +// Copyright 2026-present the Unsloth AI Inc. team. All rights reserved. See /studio/LICENSE.AGPL-3.0
 +
 +import assert from "node:assert/strict";
 +import test from "node:test";
 +
++import { loadedCheckpointKey } from "../src/lib/loaded-checkpoint.ts";
 +import { effect, handler } from "./helpers/page-code.ts";
 +
 +const PAGE = "features/video/video-page.tsx";
@@ -1017,7 +469,8 @@ index 00000000000..d26f04dd183
 +  const page: Record<string, unknown> = {
 +    prevFamilyRef: { current: null },
 +    prevFpsRef: { current: 24 },
-+    sizedFamily: { current: null },
++    sizedModel: { current: "" },
++    loadedCheckpointKey,
 +    familySeeded: { current: true },
 +    durationChosen: { current: true },
 +    resolutionChosen: { current: false },
@@ -1030,18 +483,26 @@ index 00000000000..d26f04dd183
 +    familyFirstRenderResolution: () => [1280, 704],
 +    showResolution: (size: Size) => shown.push(size),
 +  };
-+  const load = (loadedFamily: string | null) =>
-+    effect(PAGE, "const familyChanged = loadedFamily", { ...page, loadedFamily, status: { defaults: {} } })();
-+  load("minimax-h3");
++  const load = (loadedFamily: string | null, model: object = {}) =>
++    effect(PAGE, "const familyChanged = loadedFamily", {
++      ...page,
++      loadedFamily,
++      status: { loaded: loadedFamily !== null, defaults: {}, ...model },
++    })();
++  const h3 = { repo_id: "unsloth/MiniMax-H3-GGUF", h3_task: "fl2va" };
++  load("minimax-h3", { ...h3, gguf_filename: "minimax_h3_fl2va-Q4_K_M.gguf" });
++  assert.equal(shown.length, 1);
 +  load(null);
-+  load("minimax-h3");
-+  assert.equal(shown.length, 1, "Reapply keeps the size of a restored clip");
-+  load(null);
-+  load("wan2.2-ti2v-5b");
-+  assert.equal(shown.length, 2);
++  load("minimax-h3", { ...h3, gguf_filename: "minimax_h3_fl2va-Q4_K_M.gguf" });
++  load("minimax-h3", { ...h3, gguf_filename: "minimax_h3_fl2va-Q8_0.gguf" });
++  assert.equal(shown.length, 1, "Reapply and another precision keep the size of a restored clip");
++  load("minimax-h3", { ...h3, h3_task: "ref2va", gguf_filename: "minimax_h3_ref2va-Q4_K_M.gguf" });
++  assert.equal(shown.length, 2, "the other mode is another model");
++  load("wan2.2-ti2v-5b", { repo_id: "Wan-AI/Wan2.2-TI2V-5B-Diffusers" });
++  assert.equal(shown.length, 3);
 +  (page.resolutionChosen as { current: boolean }).current = true;
-+  load("ltx-2");
-+  assert.equal(shown.length, 2);
++  load("ltx-2", { repo_id: "Lightricks/LTX-2" });
++  assert.equal(shown.length, 3);
 +});
 diff --git a/studio/frontend/tests/video-start-frame-upload.test.ts b/studio/frontend/tests/video-start-frame-upload.test.ts
 index 4503e5a202e..dbe2a08f51d 100644
