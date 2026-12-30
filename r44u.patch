@@ -1,0 +1,731 @@
+diff --git a/studio/backend/core/inference/diffusion_prequant.py b/studio/backend/core/inference/diffusion_prequant.py
+index feebb6848f6..5e91d616bd3 100644
+--- a/studio/backend/core/inference/diffusion_prequant.py
++++ b/studio/backend/core/inference/diffusion_prequant.py
+@@ -2156,6 +2156,7 @@ def cached_prequant_stands_in(repo_id: str) -> bool:
+     local_only = _LOCAL_FILES_ONLY.set(True)
+     try:
+         from .diffusion_families import detect_family, family_prequant_repo
++        from .diffusion_rocm_hosted_int8 import list_native_read_scope
+ 
+         fam = detect_family(repo_id)
+         live = next((root for root in _twin_cache_roots(None) if root), None)
+@@ -2172,18 +2173,19 @@ def cached_prequant_stands_in(repo_id: str) -> bool:
+                 family_prequant_repo(fam, scheme, base_repo = repo_id), (live, None)
+             ):
+                 continue
+-            src = usable_prequant_source(
+-                fam, scheme, base_repo = repo_id, local_files_only = True, cache_dir = live
+-            )
+-            # A declared name passes usable_prequant_source uncached, so prove the file is on disk.
+-            if (
+-                src is not None
+-                and src.kind == "repo"
+-                and cached_checkpoint_path(
+-                    src, cache_dir = live, names = candidate_filenames_of(src), online = False
++            with list_native_read_scope(fam, scheme):
++                src = usable_prequant_source(
++                    fam, scheme, base_repo = repo_id, local_files_only = True, cache_dir = live
+                 )
+-            ):
+-                return True
++                # A declared name passes usable_prequant_source uncached, so prove the file is on disk.
++                if (
++                    src is not None
++                    and src.kind == "repo"
++                    and cached_checkpoint_path(
++                        src, cache_dir = live, names = candidate_filenames_of(src), online = False
++                    )
++                ):
++                    return True
+     except Exception:  # noqa: BLE001 - a failed probe keeps the snapshot partial
+         return False
+     finally:
+diff --git a/studio/backend/core/inference/diffusion_rocm_hosted_int8.py b/studio/backend/core/inference/diffusion_rocm_hosted_int8.py
+index 0e2012eef4a..3669f5eaeb9 100644
+--- a/studio/backend/core/inference/diffusion_rocm_hosted_int8.py
++++ b/studio/backend/core/inference/diffusion_rocm_hosted_int8.py
+@@ -162,6 +162,42 @@ def rocm_native_read_scope(target: Any, scheme: Optional[str]) -> Any:
+     return native_convrot_read(active)
+ 
+ 
++def list_native_read_scope(fam: Any, scheme: Optional[str]) -> Any:
++    """For the lists of downloaded models: the reader an automatic load of this model gets. No probe: a card whose
++    compile check has not run counts as able, since only a load that passed it downloads this file."""
++    from .diffusion_prequant import native_convrot_read
++
++    try:
++        active = _automatic_load_reads_hosted_int8(fam, scheme)
++    except Exception:  # noqa: BLE001 - unanswerable keeps the torchao answer
++        active = False
++    return native_convrot_read(active)
++
++
++def _automatic_load_reads_hosted_int8(fam: Any, scheme: Optional[str]) -> bool:
++    from core._torchao_stub import is_stubbed
++
++    if (
++        scheme != "int8"
++        or not is_stubbed("torchao")
++        or not rocm_image_hosted_int8_enabled()
++        or not rocm_image_hosted_int8_family_ok(fam)
++    ):
++        return False
++    from .diffusion_device import resolve_diffusion_device_target
++    from .diffusion_rocm_compile import rocm_block_compile_known
++    from .diffusion_transformer_quant import dense_transformer_supported, rdna_auto_w8a8_row
++
++    target = resolve_diffusion_device_target()
++    return (
++        getattr(target, "device", None) == "cuda"
++        and not dense_transformer_supported(target)
++        and _target_arch_measured(target, fam.name)
++        and rdna_auto_w8a8_row(target, fam.name) is not None
++        and rocm_block_compile_known(getattr(target, "ordinal", None)) is not False
++    )
++
++
+ def _compile_answer_known(target: Any) -> bool:
+     try:
+         from .diffusion_rocm_compile import rocm_block_compile_known
+diff --git a/studio/backend/core/inference/media_auto_switch.py b/studio/backend/core/inference/media_auto_switch.py
+index 7526d51dbed..9ba32cd4915 100644
+--- a/studio/backend/core/inference/media_auto_switch.py
++++ b/studio/backend/core/inference/media_auto_switch.py
+@@ -144,18 +144,26 @@ def _single_file_row(name: str) -> Optional[MediaModelPick]:
+ 
+ 
+ def _prequant_base_as_repo(pick: MediaModelPick) -> MediaModelPick:
+-    """A Fast FP8/INT8 base snapshot has no denoiser and fails a local-path load, so load it by repo id."""
++    """A Fast FP8/INT8 base snapshot has no denoiser and fails a local-path load, so load it by repo id: that of the
++    model where only its FP8 repository is on disk."""
+     if pick.gguf_filename or pick.model_kind not in (None, "pipeline"):
+         return pick
+     try:
+         from pathlib import Path
+ 
+-        from core.inference.diffusion_prequant import cached_prequant_stands_in
++        from core.inference.diffusion_prequant import (
++            cached_hosted_files_are_the_model,
++            cached_prequant_stands_in,
++        )
+         from hub.utils.inventory_scan import snapshot_pipeline_missing_denoiser
+ 
+-        if snapshot_pipeline_missing_denoiser(Path(pick.model_path)) and cached_prequant_stands_in(
+-            pick.model_id
+-        ):
++        if not snapshot_pipeline_missing_denoiser(Path(pick.model_path)):
++            return pick
++        model = _full_model_name(DIFFUSION, pick.model_id)
++        if model != pick.model_id and not os.environ.get("UNSLOTH_DIFFUSION_NO_MIRROR", "").strip():
++            if cached_hosted_files_are_the_model(pick.model_id, pick.model_path):
++                return MediaModelPick(pick.model_id, model, None, "pipeline")
++        elif cached_prequant_stands_in(pick.model_id):
+             return MediaModelPick(pick.model_id, pick.model_id, None, "pipeline")
+     except Exception as exc:  # noqa: BLE001 -- a failed probe keeps the pick as resolved
+         logger.debug("media auto-switch: prequant probe for %s failed: %s", pick.model_id, exc)
+diff --git a/studio/backend/tests/test_chat_image_models.py b/studio/backend/tests/test_chat_image_models.py
+index 4512e66c977..c399263efb9 100644
+--- a/studio/backend/tests/test_chat_image_models.py
++++ b/studio/backend/tests/test_chat_image_models.py
+@@ -298,6 +298,38 @@ def test_a_model_whose_denoiser_lies_in_its_fp8_repo_is_listed(library, monkeypa
+     assert _files() == [(repo, "")]
+ 
+ 
++def test_the_edit_list_loads_a_model_of_which_only_the_fp8_repo_is_on_disk(library, monkeypatch):
++    from core.inference import diffusion_prequant, peer_image_models
++    from routes.inference import chat_image_model_list
++
++    monkeypatch.setenv("UNSLOTH_DIFFUSION_CPU_GGUF_DIFFUSERS_FALLBACK", "1")
++    monkeypatch.delenv("UNSLOTH_DIFFUSION_NO_MIRROR", raising = False)
++    store, model = "unsloth/Qwen-Image-2.1-Turbo-FP8", "Qwen/Qwen-Image-2.1-Turbo"
++    folder = library("turbo", "transformer/config.json", repo_id = store)
++    pipeline = {
++        "_class_name": "QwenImage21Pipeline",
++        "transformer": ["diffusers", "QwenImage21Transformer2DModel"],
++    }
++    (folder / "model_index.json").write_text(json.dumps(pipeline))
++    whole = [True]
++    monkeypatch.setattr(
++        diffusion_prequant,
++        "cached_prequant_stands_in",
++        lambda name: whole[0] and name in (store, model),
++    )
++    rows = asyncio.run(chat_image_model_list("u", False, edits = True)).models
++    assert [(m.repo_id, m.model_path, m.model_kind) for m in rows] == [(store, model, "pipeline")]
++    assert peer_image_models.find_listed(store).model_path == model
++
++    with monkeypatch.context() as no_mirror:
++        no_mirror.setenv("UNSLOTH_DIFFUSION_NO_MIRROR", "1")
++        index.invalidate_index()
++        assert all(m.pick.model_path != model for m in chat_models.chat_image_models(None))
++    whole[0] = False
++    index.invalidate_index()
++    assert not chat_models.chat_image_models(chat_models.EDITS)
++
++
+ def test_a_folder_of_ones_own_never_becomes_a_repo_id(library, monkeypatch):
+     from core.inference import diffusion_prequant
+ 
+diff --git a/studio/backend/tests/test_diffusion_rocm_win_hosted_int8_source.py b/studio/backend/tests/test_diffusion_rocm_win_hosted_int8_source.py
+index 2a38d5aeba9..0e3f71a44df 100644
+--- a/studio/backend/tests/test_diffusion_rocm_win_hosted_int8_source.py
++++ b/studio/backend/tests/test_diffusion_rocm_win_hosted_int8_source.py
+@@ -219,6 +219,47 @@ def test_download_plan_stays_empty_without_the_convrot_file(win_rocm, monkeypatc
+     assert _plan_entry(monkeypatch, GPU_BF16, ("Qwen-Image-2.1-INT8.safetensors",)) is None
+ 
+ 
++@pytest.fixture
++def qwen21_int8_on_disk(win_rocm, monkeypatch, tmp_path):
++    from core.inference import diffusion_device, diffusion_rocm_compile
++
++    repo = tmp_path / "models--unsloth--Qwen-Image-2.1-FP8"
++    commit = "a" * 40
++    path = repo / "snapshots" / commit / "Qwen-Image-2.1-INT8-ConvRot.safetensors"
++    path.parent.mkdir(parents = True)
++    path.write_bytes(b"x")
++    (repo / "refs").mkdir()
++    (repo / "refs" / "main").write_text(commit)
++    monkeypatch.setattr(pq, "_twin_cache_roots", lambda _dir: [str(tmp_path)])
++    monkeypatch.setattr(diffusion_device, "resolve_diffusion_device_target", lambda *a: GPU_BF16)
++    monkeypatch.setattr(diffusion_rocm_compile, "rocm_block_compile_known", lambda *a: None)
++    return path
++
++
++def test_the_model_list_reads_hosted_int8_as_the_load_does(qwen21_int8_on_disk):
++    """Nothing was loaded in this process: the same answer after Studio restarts."""
++    assert pq.cached_prequant_stands_in(QWEN21[0])
++    assert not pq._NATIVE_CONVROT_READ.get()
++    qwen21_int8_on_disk.unlink()
++    assert not pq.cached_prequant_stands_in(QWEN21[0])
++
++
++@pytest.mark.parametrize("case", ["compile fails", "other card", "nvidia", "switched off"])
++def test_the_model_list_leaves_out_hosted_int8_the_load_would_not_read(
++    qwen21_int8_on_disk, monkeypatch, case
++):
++    from core.inference import diffusion_rocm_compile
++    if case == "compile fails":
++        monkeypatch.setattr(diffusion_rocm_compile, "rocm_block_compile_known", lambda *a: False)
++    elif case == "other card":
++        monkeypatch.setattr(rocm_bf16, "_device_gfx_arch", lambda _torch, _ordinal: "gfx1030")
++    elif case == "nvidia":
++        monkeypatch.setattr(tq, "torch_is_rocm", lambda: False)
++    else:
++        monkeypatch.setenv(RH.ROCM_IMAGE_HOSTED_INT8_ENV, "0")
++    assert not pq.cached_prequant_stands_in(QWEN21[0])
++
++
+ def test_reader_resolves_its_file_inside_the_scope(win_rocm, monkeypatch, tmp_path):
+     seen = []
+     path = tmp_path / CONVROT
+diff --git a/studio/frontend/src/features/images/edit-bar/edit-models.ts b/studio/frontend/src/features/images/edit-bar/edit-models.ts
+index 7da4925efc4..f5b701c3af6 100644
+--- a/studio/frontend/src/features/images/edit-bar/edit-models.ts
++++ b/studio/frontend/src/features/images/edit-bar/edit-models.ts
+@@ -20,7 +20,8 @@ import { sizeLimitsFrom } from "../image-size";
+ import { type ConnectedImageModel, connectedConditioning, connectedModelId } from "../lib/connected-models";
+ import { type EditDownload, useEditDownload } from "./edit-download";
+ 
+-export type EditModel = { id: string; label: string; detail: string | null } & (
++/** `also`: a loaded model is named by its repository, a downloaded one may be named by its folder. */
++export type EditModel = { id: string; also?: string; label: string; detail: string | null } & (
+   | { kind: "loaded"; status: DiffusionStatus }
+   | { kind: "downloaded"; source: ChatImageModel }
+   | { kind: "connected"; source: ConnectedImageModel }
+@@ -41,10 +42,20 @@ export function editWorkflow(workflows: readonly string[] | null | undefined): E
+ 
+ const splitsIntoLayers = (family: string | null | undefined) => family === "qwen-image-layered";
+ 
+-function loadedModel(status: DiffusionStatus | null): EditModel | null {
++const localId = (path: string | null | undefined, file: string | null | undefined) => `local:${path}:${file ?? ""}`;
++
++function loadedModel(status: DiffusionStatus | null, downloaded: readonly ChatImageModel[]): EditModel | null {
+   if (!status?.loaded || status.yours === false || !editWorkflow(status.workflows) || splitsIntoLayers(status.family)) return null;
+   const { name = "", quant = null } = loadedMediaName(status) ?? {};
+-  return { kind: "loaded", id: `local:${status.repo_id}:${status.gguf_filename ?? ""}`, label: name, detail: quant, status };
++  const onDisk = downloaded.find((model) => model.loaded);
++  return {
++    kind: "loaded",
++    id: localId(status.repo_id, status.gguf_filename),
++    also: onDisk && localId(onDisk.model_path, onDisk.gguf_filename),
++    label: name,
++    detail: quant,
++    status,
++  };
+ }
+ 
+ export function editModels(
+@@ -52,14 +63,21 @@ export function editModels(
+   downloaded: readonly ChatImageModel[],
+   connected: readonly ConnectedImageModel[],
+ ): EditModel[] {
+-  const loaded = loadedModel(status);
++  const loaded = loadedModel(status, downloaded);
+   return [
+     ...(loaded ? [loaded] : []),
+     ...downloaded
+       .filter((model) => !(loaded && model.loaded))
+       .map((source): EditModel => {
+         const { name, quant } = mediaModelName(source.repo_id ?? source.model_path, source.gguf_filename, source.quant);
+-        return { kind: "downloaded", id: `local:${source.model_path}:${source.gguf_filename ?? ""}`, label: name, detail: quant, source };
++        return {
++          kind: "downloaded",
++          id: localId(source.model_path, source.gguf_filename),
++          also: source.repo_id ? localId(source.repo_id, source.gguf_filename) : undefined,
++          label: name,
++          detail: quant,
++          source,
++        };
+       }),
+     ...connected
+       .filter(({ remote }) => !remote || (editWorkflow(remote.workflows) && !splitsIntoLayers(remote.family)))
+@@ -75,11 +93,22 @@ export function editModels(
+ 
+ export const arrivingModel = ({ offer: { id, label, detail }, ready }: EditDownload): EditModel => ({ kind: "arriving", id, label, detail, ready });
+ 
++const isPicked = ({ id, also }: EditModel, picked: EditPick) =>
++  [picked.id, picked.also].some((name) => name !== undefined && (name === id || name === also));
++
++/** The model the user picked, when it cannot be had now: no other one takes its place unasked. */
++export function missingPick(models: readonly EditModel[], picked: EditPick | null): EditPick | null {
++  if (!picked || models[0]?.kind === "arriving" || models.some((option) => isPicked(option, picked))) return null;
++  const loaded = loadedId(models);
++  return loaded === null || loaded === picked.over ? picked : null;
++}
++
+ /** Never a connected model in place of a local pick: the picture would leave this computer, and may cost money. */
+ export function chosenModel(models: readonly EditModel[], picked: EditPick | null, listed: boolean): EditModel | null {
+-  const own = models.find((option) => option.id === picked?.id);
++  if (missingPick(models, picked)) return null;
++  const own = picked && models.find((option) => isPicked(option, picked));
+   const loaded = loadedId(models);
+-  if (own && (loaded === null || loaded === own.id || loaded === picked?.over)) return own;
++  if (own && (loaded === null || loaded === own.id || loaded === picked.over)) return own;
+   const first = models[0];
+   if (!first || (first.kind === "connected" && (!listed || picked?.id.startsWith("local:")))) return null;
+   return first;
+@@ -89,6 +118,14 @@ export function chosenModel(models: readonly EditModel[], picked: EditPick | nul
+ export interface EditPick {
+   id: string;
+   over: string | null;
++  also?: string;
++  label?: string;
++}
++
++function pickLabel({ id, label }: EditPick): string {
++  if (label) return label;
++  const [, path, file] = /^local:(.*):([^:]*)$/.exec(id) ?? [];
++  return path ? mediaModelName(path, file || null).name : translate("imageEdit.model");
+ }
+ 
+ export const loadedId = (models: readonly EditModel[]) => models.find(({ kind }) => kind === "loaded")?.id ?? null;
+@@ -97,8 +134,8 @@ export function storedPick(text: string | null): EditPick | null {
+   if (!text) return null;
+   if (!text.startsWith("{")) return { id: text, over: null };
+   try {
+-    const { id, over } = JSON.parse(text) as Partial<EditPick>;
+-    return typeof id === "string" ? { id, over: over ?? null } : null;
++    const { id, over, also, label } = JSON.parse(text) as Partial<EditPick>;
++    return typeof id === "string" ? { id, over: over ?? null, ...(also && { also }), ...(label && { label }) } : null;
+   } catch {
+     return null;
+   }
+@@ -118,7 +155,7 @@ export function useEditModels(busy: boolean) {
+   const [known, setKnown] = useState(false);
+   const [listed, setListed] = useState(false);
+   const [picked, setPicked] = useState(readPick);
+-  const { models: connected } = useImageConnections();
++  const { models: connected, checking } = useImageConnections();
+   const arriving = useEditDownload((state) => state.now);
+   const refresh = useCallback(async () => {
+     const [now, onDisk] = await Promise.allSettled([getDiffusionStatus(), listChatImageModels(true)]);
+@@ -143,9 +180,15 @@ export function useEditModels(busy: boolean) {
+     } catch {
+     }
+   }, []);
+-  if (picked && loaded === picked.id && picked.over !== loaded) setPicked({ id: loaded, over: loaded });
+-  const pick = (id: string) => keep({ id, over: loaded });
+-  return { models, model, known, pick };
++  if (picked && model?.kind === "loaded" && picked.over !== loaded && isPicked(model, picked)) setPicked({ ...picked, over: loaded });
++  const pick = (id: string) => {
++    const chosen = models.find((option) => option.id === id);
++    keep({ id, over: loaded, also: chosen?.also, label: chosen?.label });
++  };
++  const missing = missingPick(models, picked);
++  const reading = missing !== null && !missing.id.startsWith("local:") && checking?.length !== 0;
++  const gone = missing && listed && !reading ? pickLabel(missing) : null;
++  return { models, model, known: known && !reading, gone, pick };
+ }
+ 
+ function conditioningOf(model: EditModel): DiffusionConditioning | null {
+diff --git a/studio/frontend/src/features/images/edit-bar/image-edit-bar.tsx b/studio/frontend/src/features/images/edit-bar/image-edit-bar.tsx
+index ff010ec4d84..7db1aff2da8 100644
+--- a/studio/frontend/src/features/images/edit-bar/image-edit-bar.tsx
++++ b/studio/frontend/src/features/images/edit-bar/image-edit-bar.tsx
+@@ -391,7 +391,7 @@ export default function ImageEditBar({
+   const session = useEditSession();
+   const { mode, marks, erased, pins, color, shape, extend, set, clear, leaveTool } = session;
+   const job = useEditJob((state) => state.job);
+-  const { models, model, known, pick } = useEditModels(job !== null);
++  const { models, model, known, gone, pick } = useEditModels(job !== null);
+   const [text, setText] = useState("");
+   useImperativeHandle(promptRef, () => text, [text]);
+   const [references, setReferences] = useState<{ id: number; url: string }[]>([]);
+@@ -423,6 +423,7 @@ export default function ImageEditBar({
+       run(model);
+       return;
+     }
++    if (gone) toast.info(t("imageEdit.pickGone", { model: gone }));
+     setWaiting({ needs, run });
+     setModelsOpen(true);
+   };
+diff --git a/studio/frontend/src/i18n/locales/ar.ts b/studio/frontend/src/i18n/locales/ar.ts
+index a000ab5c02f..66ba4daf151 100644
+--- a/studio/frontend/src/i18n/locales/ar.ts
++++ b/studio/frontend/src/i18n/locales/ar.ts
+@@ -228,6 +228,7 @@ export const ar = {
+     noResult: "لم يُرجع النموذج صورة. حاول مرة أخرى.",
+     loadFailed: "تعذّر تحميل {model}. افتحه مرة واحدة في صفحة الصور ثم حاول مرة أخرى.",
+     cannotEdit: "يمكن للنموذج {model} إنشاء صور جديدة فقط. اختر نموذجًا آخر لتعديل هذه الصورة.",
++    pickGone: "النموذج {model} غير متاح الآن. اختر نموذجًا آخر لهذا التعديل.",
+     notExtended: "تعذّر توسيع الصورة",
+     notExtendedHint: "ترك النموذج الحواف الجديدة فارغة. لم يتغير شيء.",
+     notExtendedPaid: "ترك النموذج الحواف الجديدة فارغة. لا يزال المزوّد يحاسبك على هذا الطلب. ستظهر الصورة في معرضك خلال بضع دقائق مع العلامة «{mark}».",
+diff --git a/studio/frontend/src/i18n/locales/cs.ts b/studio/frontend/src/i18n/locales/cs.ts
+index 9acd89de010..ed6b05fc4df 100644
+--- a/studio/frontend/src/i18n/locales/cs.ts
++++ b/studio/frontend/src/i18n/locales/cs.ts
+@@ -228,6 +228,7 @@ export const cs = {
+     noResult: "Model nevrátil žádný obrázek. Zkuste to znovu.",
+     loadFailed: "{model} se nepodařilo načíst. Otevřete ho jednou na stránce Obrázky a zkuste to znovu.",
+     cannotEdit: "{model} umí jen vytvářet nové obrázky. K úpravě tohoto vyberte jiný model.",
++    pickGone: "{model} teď není k dispozici. Vyberte pro tuto úpravu jiný model.",
+     notExtended: "Obrázek se nepodařilo rozšířit",
+     notExtendedHint: "Model nechal nové okraje prázdné. Nic se nezměnilo.",
+     notExtendedPaid: "Model nechal nové okraje prázdné. Poskytovatel tuto objednávku přesto účtuje. Obrázek se za několik minut objeví v galerii s označením „{mark}“.",
+diff --git a/studio/frontend/src/i18n/locales/de.ts b/studio/frontend/src/i18n/locales/de.ts
+index 8709045f0f9..5a9a2bd0c10 100644
+--- a/studio/frontend/src/i18n/locales/de.ts
++++ b/studio/frontend/src/i18n/locales/de.ts
+@@ -228,6 +228,7 @@ export const de = {
+     noResult: "Das Modell hat kein Bild geliefert. Versuche es erneut.",
+     loadFailed: "{model} konnte nicht geladen werden. Öffne es einmal auf der Seite „Bilder“ und versuche es dann erneut.",
+     cannotEdit: "{model} kann nur neue Bilder erstellen. Wähle ein anderes Modell, um dieses zu bearbeiten.",
++    pickGone: "{model} ist gerade nicht verfügbar. Wähle für diese Bearbeitung ein anderes Modell.",
+     notExtended: "Bild konnte nicht erweitert werden",
+     notExtendedHint: "Das Modell hat die neuen Ränder leer gelassen. Es wurde nichts geändert.",
+     notExtendedPaid: "Das Modell hat die neuen Ränder leer gelassen. Der Anbieter berechnet diese Bestellung trotzdem. Das Bild erscheint in ein paar Minuten in deiner Galerie, markiert als „{mark}“.",
+diff --git a/studio/frontend/src/i18n/locales/en.ts b/studio/frontend/src/i18n/locales/en.ts
+index 5fd50bfbb9d..9705bdbffdf 100644
+--- a/studio/frontend/src/i18n/locales/en.ts
++++ b/studio/frontend/src/i18n/locales/en.ts
+@@ -225,6 +225,7 @@ export const en = {
+     noResult: "The model did not return a picture. Try again.",
+     loadFailed: "Could not load {model}. Open it once on the Images page, then try again.",
+     cannotEdit: "{model} can only draw new pictures. Pick another model to edit this one.",
++    pickGone: "{model} is not available right now. Pick another model for this edit.",
+     notExtended: "Could not extend the picture",
+     notExtendedHint: "The model left the new edges empty. Nothing was changed.",
+     notExtendedPaid: "The model left the new edges empty. The provider still charges for this order. Its picture appears in your gallery in a few minutes, marked “{mark}”.",
+diff --git a/studio/frontend/src/i18n/locales/es-419.ts b/studio/frontend/src/i18n/locales/es-419.ts
+index ba1271b721a..356bf65d014 100644
+--- a/studio/frontend/src/i18n/locales/es-419.ts
++++ b/studio/frontend/src/i18n/locales/es-419.ts
+@@ -229,6 +229,7 @@ export const es419 = {
+     noResult: "El modelo no devolvió ninguna imagen. Inténtalo de nuevo.",
+     loadFailed: "No se pudo cargar {model}. Ábrelo una vez en la página Imágenes y vuelve a intentarlo.",
+     cannotEdit: "{model} solo puede crear imágenes nuevas. Elige otro modelo para editar esta.",
++    pickGone: "{model} no está disponible en este momento. Elige otro modelo para esta edición.",
+     notExtended: "No se pudo ampliar la imagen",
+     notExtendedHint: "El modelo dejó vacíos los bordes nuevos. No se cambió nada.",
+     notExtendedPaid: "El modelo dejó vacíos los bordes nuevos. El proveedor cobra este pedido de todos modos. Su imagen aparecerá en tu galería en unos minutos, marcada como «{mark}».",
+diff --git a/studio/frontend/src/i18n/locales/es.ts b/studio/frontend/src/i18n/locales/es.ts
+index f793115b2ab..a082c8278dd 100644
+--- a/studio/frontend/src/i18n/locales/es.ts
++++ b/studio/frontend/src/i18n/locales/es.ts
+@@ -228,6 +228,7 @@ export const es = {
+     noResult: "El modelo no devolvió ninguna imagen. Inténtalo de nuevo.",
+     loadFailed: "No se pudo cargar {model}. Ábrelo una vez en la página Imágenes y vuelve a intentarlo.",
+     cannotEdit: "{model} solo puede crear imágenes nuevas. Elige otro modelo para editar esta.",
++    pickGone: "{model} no está disponible en este momento. Elige otro modelo para esta edición.",
+     notExtended: "No se pudo ampliar la imagen",
+     notExtendedHint: "El modelo dejó vacíos los bordes nuevos. No se cambió nada.",
+     notExtendedPaid: "El modelo dejó vacíos los bordes nuevos. El proveedor cobra igualmente este pedido. Su imagen aparecerá en tu galería en unos minutos, marcada como «{mark}».",
+diff --git a/studio/frontend/src/i18n/locales/fa.ts b/studio/frontend/src/i18n/locales/fa.ts
+index 7ea29f04e32..4d4a4502707 100644
+--- a/studio/frontend/src/i18n/locales/fa.ts
++++ b/studio/frontend/src/i18n/locales/fa.ts
+@@ -228,6 +228,7 @@ export const fa = {
+     noResult: "مدل تصویری برنگرداند. دوباره امتحان کنید.",
+     loadFailed: "بارگذاری {model} ممکن نشد. یک بار آن را در صفحهٔ تصاویر باز کنید و دوباره امتحان کنید.",
+     cannotEdit: "{model} فقط می‌تواند تصویر جدید بسازد. برای ویرایش این تصویر مدل دیگری انتخاب کنید.",
++    pickGone: "{model} اکنون در دسترس نیست. برای این ویرایش مدل دیگری انتخاب کنید.",
+     notExtended: "گسترش تصویر ممکن نشد",
+     notExtendedHint: "مدل لبه‌های جدید را خالی گذاشت. چیزی تغییر نکرد.",
+     notExtendedPaid: "مدل لبه‌های جدید را خالی گذاشت. ارائه‌دهنده همچنان هزینهٔ این سفارش را دریافت می‌کند. تصویر آن تا چند دقیقهٔ دیگر با نشان «{mark}» در گالری شما ظاهر می‌شود.",
+diff --git a/studio/frontend/src/i18n/locales/fr.ts b/studio/frontend/src/i18n/locales/fr.ts
+index 20665e5b048..5947d761331 100644
+--- a/studio/frontend/src/i18n/locales/fr.ts
++++ b/studio/frontend/src/i18n/locales/fr.ts
+@@ -228,6 +228,7 @@ export const fr = {
+     noResult: "Le modèle n'a renvoyé aucune image. Réessayez.",
+     loadFailed: "Impossible de charger {model}. Ouvrez-le une fois sur la page Images, puis réessayez.",
+     cannotEdit: "{model} ne peut que créer de nouvelles images. Choisissez un autre modèle pour modifier celle-ci.",
++    pickGone: "{model} n'est pas disponible pour le moment. Choisissez un autre modèle pour cette modification.",
+     notExtended: "Impossible d’étendre l’image",
+     notExtendedHint: "Le modèle a laissé les nouveaux bords vides. Rien n’a été modifié.",
+     notExtendedPaid: "Le modèle a laissé les nouveaux bords vides. Le fournisseur facture quand même cette commande. Son image apparaîtra dans votre galerie dans quelques minutes, avec la mention « {mark} ».",
+diff --git a/studio/frontend/src/i18n/locales/he.ts b/studio/frontend/src/i18n/locales/he.ts
+index 16282599565..29b2fece30f 100644
+--- a/studio/frontend/src/i18n/locales/he.ts
++++ b/studio/frontend/src/i18n/locales/he.ts
+@@ -229,6 +229,7 @@ export const he = {
+     noResult: "המודל לא החזיר תמונה. נסו שוב.",
+     loadFailed: "לא ניתן לטעון את {model}. פתחו אותו פעם אחת בדף התמונות ונסו שוב.",
+     cannotEdit: "{model} יכול רק ליצור תמונות חדשות. בחרו מודל אחר כדי לערוך את התמונה הזו.",
++    pickGone: "{model} אינו זמין כרגע. בחרו מודל אחר לעריכה הזו.",
+     notExtended: "לא ניתן היה להרחיב את התמונה",
+     notExtendedHint: "המודל השאיר את הקצוות החדשים ריקים. דבר לא השתנה.",
+     notExtendedPaid: "המודל השאיר את הקצוות החדשים ריקים. הספק עדיין מחייב על ההזמנה הזו. התמונה תופיע בגלריה בעוד כמה דקות עם הסימון „{mark}”.",
+diff --git a/studio/frontend/src/i18n/locales/hi.ts b/studio/frontend/src/i18n/locales/hi.ts
+index e0f3a58e8a3..24eff34dbd7 100644
+--- a/studio/frontend/src/i18n/locales/hi.ts
++++ b/studio/frontend/src/i18n/locales/hi.ts
+@@ -228,6 +228,7 @@ export const hi = {
+     noResult: "मॉडल ने कोई इमेज नहीं दी। फिर से कोशिश करें।",
+     loadFailed: "{model} लोड नहीं हो सका। इसे एक बार इमेज पेज पर खोलें, फिर दोबारा कोशिश करें।",
+     cannotEdit: "{model} केवल नई इमेज बना सकता है। इसे संपादित करने के लिए दूसरा मॉडल चुनें।",
++    pickGone: "{model} अभी उपलब्ध नहीं है। इस संपादन के लिए दूसरा मॉडल चुनें।",
+     notExtended: "चित्र बढ़ाया नहीं जा सका",
+     notExtendedHint: "मॉडल ने नए किनारे खाली छोड़ दिए। कुछ भी नहीं बदला गया।",
+     notExtendedPaid: "मॉडल ने नए किनारे खाली छोड़ दिए। प्रदाता इस ऑर्डर का शुल्क फिर भी लेता है। इसका चित्र कुछ मिनटों में आपकी गैलरी में “{mark}” चिह्न के साथ दिखाई देगा।",
+diff --git a/studio/frontend/src/i18n/locales/id.ts b/studio/frontend/src/i18n/locales/id.ts
+index 19e93d518a6..66cd1257db3 100644
+--- a/studio/frontend/src/i18n/locales/id.ts
++++ b/studio/frontend/src/i18n/locales/id.ts
+@@ -228,6 +228,7 @@ export const id = {
+     noResult: "Model tidak menghasilkan gambar. Coba lagi.",
+     loadFailed: "Tidak dapat memuat {model}. Buka sekali di halaman Gambar, lalu coba lagi.",
+     cannotEdit: "{model} hanya dapat membuat gambar baru. Pilih model lain untuk mengedit gambar ini.",
++    pickGone: "{model} sedang tidak tersedia. Pilih model lain untuk pengeditan ini.",
+     notExtended: "Gambar tidak dapat diperluas",
+     notExtendedHint: "Model membiarkan tepi baru kosong. Tidak ada yang diubah.",
+     notExtendedPaid: "Model membiarkan tepi baru kosong. Penyedia tetap menagih pesanan ini. Gambarnya muncul di galeri Anda dalam beberapa menit dengan tanda “{mark}”.",
+diff --git a/studio/frontend/src/i18n/locales/it.ts b/studio/frontend/src/i18n/locales/it.ts
+index 7933a340813..ea00b64d0a4 100644
+--- a/studio/frontend/src/i18n/locales/it.ts
++++ b/studio/frontend/src/i18n/locales/it.ts
+@@ -225,6 +225,7 @@ export const it = {
+     noResult: "Il modello non ha restituito un'immagine. Riprova.",
+     loadFailed: "Impossibile caricare {model}. Aprilo una volta nella pagina Immagini, poi riprova.",
+     cannotEdit: "{model} può solo creare nuove immagini. Scegli un altro modello per modificare questa.",
++    pickGone: "{model} non è disponibile al momento. Scegli un altro modello per questa modifica.",
+     notExtended: "Impossibile estendere l’immagine",
+     notExtendedHint: "Il modello ha lasciato vuoti i nuovi bordi. Nulla è stato modificato.",
+     notExtendedPaid: "Il modello ha lasciato vuoti i nuovi bordi. Il fornitore addebita comunque questo ordine. L’immagine comparirà nella galleria tra qualche minuto, contrassegnata come “{mark}”.",
+diff --git a/studio/frontend/src/i18n/locales/ja.ts b/studio/frontend/src/i18n/locales/ja.ts
+index 1a67d0fcce9..0fabdd2153c 100644
+--- a/studio/frontend/src/i18n/locales/ja.ts
++++ b/studio/frontend/src/i18n/locales/ja.ts
+@@ -229,6 +229,7 @@ export const ja = {
+     noResult: "モデルが画像を返しませんでした。もう一度お試しください。",
+     loadFailed: "{model} を読み込めませんでした。画像ページで一度開いてから、もう一度お試しください。",
+     cannotEdit: "{model} は新しい画像の作成のみに対応しています。この画像を編集するには別のモデルを選んでください。",
++    pickGone: "{model} は現在利用できません。この編集には別のモデルを選んでください。",
+     notExtended: "画像を拡張できませんでした",
+     notExtendedHint: "モデルが新しい端を空のまま残しました。何も変更されていません。",
+     notExtendedPaid: "モデルが新しい端を空のまま残しました。この注文の料金はプロバイダーから請求されます。画像は数分後に「{mark}」の印付きでギャラリーに表示されます。",
+diff --git a/studio/frontend/src/i18n/locales/ko.ts b/studio/frontend/src/i18n/locales/ko.ts
+index 1e6371e38e7..4d416f9dfcb 100644
+--- a/studio/frontend/src/i18n/locales/ko.ts
++++ b/studio/frontend/src/i18n/locales/ko.ts
+@@ -228,6 +228,7 @@ export const ko = {
+     noResult: "모델이 이미지를 반환하지 않았습니다. 다시 시도하세요.",
+     loadFailed: "{model} 모델을 불러올 수 없습니다. 이미지 페이지에서 한 번 연 후 다시 시도하세요.",
+     cannotEdit: "{model} 모델은 새 이미지만 만들 수 있습니다. 이 이미지를 편집하려면 다른 모델을 선택하세요.",
++    pickGone: "지금은 {model} 모델을 사용할 수 없습니다. 이 편집에 사용할 다른 모델을 선택하세요.",
+     notExtended: "이미지를 확장하지 못했습니다",
+     notExtendedHint: "모델이 새 가장자리를 비워 두었습니다. 변경된 내용이 없습니다.",
+     notExtendedPaid: "모델이 새 가장자리를 비워 두었습니다. 제공업체는 이 주문 요금을 그대로 청구합니다. 이미지는 몇 분 후 갤러리에 “{mark}” 표시와 함께 나타납니다.",
+diff --git a/studio/frontend/src/i18n/locales/nl.ts b/studio/frontend/src/i18n/locales/nl.ts
+index d9fb31c4c51..507a2f18d4e 100644
+--- a/studio/frontend/src/i18n/locales/nl.ts
++++ b/studio/frontend/src/i18n/locales/nl.ts
+@@ -228,6 +228,7 @@ export const nl = {
+     noResult: "Het model gaf geen afbeelding terug. Probeer het opnieuw.",
+     loadFailed: "Kan {model} niet laden. Open het één keer op de pagina Afbeeldingen en probeer het opnieuw.",
+     cannotEdit: "{model} kan alleen nieuwe afbeeldingen maken. Kies een ander model om deze te bewerken.",
++    pickGone: "{model} is nu niet beschikbaar. Kies een ander model voor deze bewerking.",
+     notExtended: "Afbeelding kon niet worden uitgebreid",
+     notExtendedHint: "Het model liet de nieuwe randen leeg. Er is niets gewijzigd.",
+     notExtendedPaid: "Het model liet de nieuwe randen leeg. De aanbieder rekent deze bestelling toch. De afbeelding verschijnt over een paar minuten in je galerij, gemarkeerd als ‘{mark}’.",
+diff --git a/studio/frontend/src/i18n/locales/pl.ts b/studio/frontend/src/i18n/locales/pl.ts
+index 19f7785ade9..88684cd8c6e 100644
+--- a/studio/frontend/src/i18n/locales/pl.ts
++++ b/studio/frontend/src/i18n/locales/pl.ts
+@@ -228,6 +228,7 @@ export const pl = {
+     noResult: "Model nie zwrócił obrazu. Spróbuj ponownie.",
+     loadFailed: "Nie udało się wczytać {model}. Otwórz go raz na stronie Obrazy i spróbuj ponownie.",
+     cannotEdit: "{model} potrafi tylko tworzyć nowe obrazy. Wybierz inny model, aby edytować ten.",
++    pickGone: "{model} jest teraz niedostępny. Wybierz inny model do tej edycji.",
+     notExtended: "Nie udało się rozszerzyć obrazu",
+     notExtendedHint: "Model pozostawił nowe krawędzie puste. Nic nie zmieniono.",
+     notExtendedPaid: "Model pozostawił nowe krawędzie puste. Dostawca i tak naliczy opłatę za to zamówienie. Obraz pojawi się w galerii za kilka minut z oznaczeniem „{mark}”.",
+diff --git a/studio/frontend/src/i18n/locales/pt-br.ts b/studio/frontend/src/i18n/locales/pt-br.ts
+index 72d6a0a64a9..ab69f8502c8 100644
+--- a/studio/frontend/src/i18n/locales/pt-br.ts
++++ b/studio/frontend/src/i18n/locales/pt-br.ts
+@@ -228,6 +228,7 @@ export const ptBR = {
+     noResult: "O modelo não retornou uma imagem. Tente de novo.",
+     loadFailed: "Não foi possível carregar {model}. Abra-o uma vez na página Imagens e tente de novo.",
+     cannotEdit: "{model} só pode criar imagens novas. Escolha outro modelo para editar esta.",
++    pickGone: "{model} não está disponível no momento. Escolha outro modelo para esta edição.",
+     notExtended: "Não foi possível estender a imagem",
+     notExtendedHint: "O modelo deixou as novas bordas vazias. Nada foi alterado.",
+     notExtendedPaid: "O modelo deixou as novas bordas vazias. O provedor cobra este pedido mesmo assim. A imagem aparecerá na sua galeria em alguns minutos, marcada como “{mark}”.",
+diff --git a/studio/frontend/src/i18n/locales/ru.ts b/studio/frontend/src/i18n/locales/ru.ts
+index 6cf09edc6b4..65fb6e5f6e6 100644
+--- a/studio/frontend/src/i18n/locales/ru.ts
++++ b/studio/frontend/src/i18n/locales/ru.ts
+@@ -228,6 +228,7 @@ export const ru = {
+     noResult: "Модель не вернула изображение. Повторите попытку.",
+     loadFailed: "Не удалось загрузить {model}. Откройте её один раз на странице «Изображения» и повторите попытку.",
+     cannotEdit: "{model} умеет только создавать новые изображения. Выберите другую модель, чтобы изменить это.",
++    pickGone: "{model} сейчас недоступна. Выберите другую модель для этого изменения.",
+     notExtended: "Не удалось расширить изображение",
+     notExtendedHint: "Модель оставила новые края пустыми. Ничего не изменено.",
+     notExtendedPaid: "Модель оставила новые края пустыми. Провайдер всё равно возьмёт плату за этот заказ. Изображение появится в галерее через несколько минут с пометкой «{mark}».",
+diff --git a/studio/frontend/src/i18n/locales/sv.ts b/studio/frontend/src/i18n/locales/sv.ts
+index 9b188b3f872..3aeea5fd061 100644
+--- a/studio/frontend/src/i18n/locales/sv.ts
++++ b/studio/frontend/src/i18n/locales/sv.ts
+@@ -226,6 +226,7 @@ export const sv = {
+     noResult: "Modellen returnerade ingen bild. Försök igen.",
+     loadFailed: "Det gick inte att läsa in {model}. Öppna den en gång på sidan Bilder och försök sedan igen.",
+     cannotEdit: "{model} kan bara skapa nya bilder. Välj en annan modell för att redigera den här.",
++    pickGone: "{model} är inte tillgänglig just nu. Välj en annan modell för den här redigeringen.",
+     notExtended: "Det gick inte att utöka bilden",
+     notExtendedHint: "Modellen lämnade de nya kanterna tomma. Inget ändrades.",
+     notExtendedPaid: "Modellen lämnade de nya kanterna tomma. Leverantören debiterar ändå beställningen. Bilden visas i ditt galleri om några minuter, märkt ”{mark}”.",
+diff --git a/studio/frontend/src/i18n/locales/th.ts b/studio/frontend/src/i18n/locales/th.ts
+index e735dd98a6e..814243349a7 100644
+--- a/studio/frontend/src/i18n/locales/th.ts
++++ b/studio/frontend/src/i18n/locales/th.ts
+@@ -227,6 +227,7 @@ export const th = {
+     noResult: "โมเดลไม่ได้ส่งรูปภาพกลับมา ลองอีกครั้ง",
+     loadFailed: "ไม่สามารถโหลด {model} ได้ เปิดโมเดลหนึ่งครั้งในหน้ารูปภาพ แล้วลองอีกครั้ง",
+     cannotEdit: "{model} สร้างได้เฉพาะรูปภาพใหม่ เลือกโมเดลอื่นเพื่อแก้ไขรูปภาพนี้",
++    pickGone: "{model} ยังใช้งานไม่ได้ในขณะนี้ เลือกโมเดลอื่นสำหรับการแก้ไขนี้",
+     notExtended: "ขยายรูปภาพไม่สำเร็จ",
+     notExtendedHint: "โมเดลปล่อยขอบใหม่ไว้ว่างเปล่า ไม่มีอะไรเปลี่ยนแปลง",
+     notExtendedPaid: "โมเดลปล่อยขอบใหม่ไว้ว่างเปล่า ผู้ให้บริการยังคงคิดค่าใช้จ่ายสำหรับคำสั่งนี้ รูปภาพจะปรากฏในแกลเลอรีภายในไม่กี่นาที พร้อมเครื่องหมาย “{mark}”",
+diff --git a/studio/frontend/src/i18n/locales/tr.ts b/studio/frontend/src/i18n/locales/tr.ts
+index 9842f18f720..5de2215d40a 100644
+--- a/studio/frontend/src/i18n/locales/tr.ts
++++ b/studio/frontend/src/i18n/locales/tr.ts
+@@ -228,6 +228,7 @@ export const tr = {
+     noResult: "Model bir görsel döndürmedi. Yeniden deneyin.",
+     loadFailed: "{model} yüklenemedi. Görseller sayfasında bir kez açıp yeniden deneyin.",
+     cannotEdit: "{model} yalnızca yeni görseller oluşturabilir. Bunu düzenlemek için başka bir model seçin.",
++    pickGone: "{model} şu anda kullanılamıyor. Bu düzenleme için başka bir model seçin.",
+     notExtended: "Görsel genişletilemedi",
+     notExtendedHint: "Model yeni kenarları boş bıraktı. Hiçbir şey değiştirilmedi.",
+     notExtendedPaid: "Model yeni kenarları boş bıraktı. Sağlayıcı bu siparişi yine de ücretlendirir. Görsel birkaç dakika içinde galerinizde “{mark}” işaretiyle görünür.",
+diff --git a/studio/frontend/src/i18n/locales/uk.ts b/studio/frontend/src/i18n/locales/uk.ts
+index 99828136714..432fa3675b6 100644
+--- a/studio/frontend/src/i18n/locales/uk.ts
++++ b/studio/frontend/src/i18n/locales/uk.ts
+@@ -228,6 +228,7 @@ export const uk = {
+     noResult: "Модель не повернула зображення. Спробуйте ще раз.",
+     loadFailed: "Не вдалося завантажити {model}. Відкрийте її один раз на сторінці «Зображення» й спробуйте ще раз.",
+     cannotEdit: "{model} може лише створювати нові зображення. Виберіть іншу модель, щоб змінити це.",
++    pickGone: "{model} зараз недоступна. Виберіть іншу модель для цієї зміни.",
+     notExtended: "Не вдалося розширити зображення",
+     notExtendedHint: "Модель залишила нові краї порожніми. Нічого не змінено.",
+     notExtendedPaid: "Модель залишила нові краї порожніми. Провайдер усе одно стягне плату за це замовлення. Зображення з’явиться в галереї за кілька хвилин із позначкою «{mark}».",
+diff --git a/studio/frontend/src/i18n/locales/vi.ts b/studio/frontend/src/i18n/locales/vi.ts
+index 3881aca6766..e4d8f2463d4 100644
+--- a/studio/frontend/src/i18n/locales/vi.ts
++++ b/studio/frontend/src/i18n/locales/vi.ts
+@@ -228,6 +228,7 @@ export const vi = {
+     noResult: "Mô hình không trả về hình ảnh. Hãy thử lại.",
+     loadFailed: "Không thể tải {model}. Hãy mở mô hình một lần ở trang Hình ảnh rồi thử lại.",
+     cannotEdit: "{model} chỉ có thể tạo hình ảnh mới. Hãy chọn mô hình khác để chỉnh sửa hình ảnh này.",
++    pickGone: "{model} hiện không khả dụng. Hãy chọn mô hình khác cho lần chỉnh sửa này.",
+     notExtended: "Không thể mở rộng hình ảnh",
+     notExtendedHint: "Mô hình để trống các cạnh mới. Không có gì thay đổi.",
+     notExtendedPaid: "Mô hình để trống các cạnh mới. Nhà cung cấp vẫn tính phí cho đơn đặt này. Hình ảnh sẽ xuất hiện trong thư viện của bạn sau vài phút với dấu “{mark}”.",
+diff --git a/studio/frontend/src/i18n/locales/zh-CN.ts b/studio/frontend/src/i18n/locales/zh-CN.ts
+index 56fe2540e5c..26f1310b7ad 100644
+--- a/studio/frontend/src/i18n/locales/zh-CN.ts
++++ b/studio/frontend/src/i18n/locales/zh-CN.ts
+@@ -228,6 +228,7 @@ export const zhCN = {
+     noResult: "模型没有返回图片。请重试。",
+     loadFailed: "无法加载 {model}。请先在图像页面打开一次，然后重试。",
+     cannotEdit: "{model} 只能生成新图片。请选择其他模型来编辑这张图片。",
++    pickGone: "{model} 目前不可用。请为这次编辑选择其他模型。",
+     notExtended: "无法扩展图片",
+     notExtendedHint: "模型没有填充新的边缘。未做任何更改。",
+     notExtendedPaid: "模型没有填充新的边缘。提供商仍会对此订单收费。图片会在几分钟后出现在图库中，并标记为“{mark}”。",
+diff --git a/studio/frontend/src/i18n/locales/zh-TW.ts b/studio/frontend/src/i18n/locales/zh-TW.ts
+index 84003575cab..2cdcbc5e718 100644
+--- a/studio/frontend/src/i18n/locales/zh-TW.ts
++++ b/studio/frontend/src/i18n/locales/zh-TW.ts
+@@ -227,6 +227,7 @@ export const zhTW = {
+     noResult: "模型沒有傳回圖片。請再試一次。",
+     loadFailed: "無法載入 {model}。請先在圖片頁面開啟一次，然後再試一次。",
+     cannotEdit: "{model} 只能產生新圖片。請選擇其他模型來編輯這張圖片。",
++    pickGone: "{model} 目前無法使用。請為這次編輯選擇其他模型。",
+     notExtended: "無法擴展圖片",
+     notExtendedHint: "模型沒有填滿新的邊緣。未做任何變更。",
+     notExtendedPaid: "模型沒有填滿新的邊緣。供應商仍會對此訂單收費。圖片會在幾分鐘後出現在圖庫中，並標記為「{mark}」。",
+diff --git a/studio/frontend/tests/image-edit.test.ts b/studio/frontend/tests/image-edit.test.ts
+index 697793abcf7..53a21d0fff6 100644
+--- a/studio/frontend/tests/image-edit.test.ts
++++ b/studio/frontend/tests/image-edit.test.ts
+@@ -128,6 +128,7 @@ type Model = { kind: string; id: string; label: string };
+ const models = loadWithStubs<{
+   chosenModel: (models: Model[], picked: { id: string; over: string | null } | null, known: boolean) => Model | null;
+   storedPick: (text: string | null) => { id: string; over: string | null } | null;
++  missingPick: (models: Model[], picked: { id: string; over: string | null; also?: string } | null) => object | null;
+   editModels: (status: object | null, downloaded: object[], connected: object[]) => Model[];
+   editRequest: (model: Model, ask: object) => Record<string, unknown>;
+   maxReferences: (model: object) => number;
+@@ -325,6 +326,36 @@ test("a picture never goes to a connected model the user did not pick", () => {
+   assert.equal(chosenModel([local, cloud], "local:gone:", true), local);
+ });
+ 
++test("no other model takes the place of the picked one: Send says that it cannot be used", () => {
++  const { chosenModel, missingPick } = models;
++  const klein = { ...onDisk, loaded: false };
++  const turbo = { id: "local:Qwen/turbo:", over: null };
++  assert.equal(chosenModel(editModels(null, [klein], [hosted]), turbo, true), null);
++  assert.equal(missingPick(editModels(null, [klein], [hosted]), turbo), turbo);
++  const [loaded] = editModels(status, [onDisk], []);
++  assert.equal(chosenModel([loaded], { ...turbo, over: loaded.id }, true), null, "picked while the loaded one was there");
++  assert.equal(chosenModel([loaded], turbo, true), loaded, "loaded after the pick");
++  assert.equal(missingPick([loaded], turbo), null);
++  assert.equal(missingPick(editModels(null, [klein], []), null), null, "nothing was picked");
++  const cloud = { id: "p1:gone", over: null };
++  assert.equal(chosenModel(editModels(null, [klein], []), cloud, true), null);
++
++  const bar = readSrc("features/images/edit-bar/image-edit-bar.tsx");
++  assert.match(bar, /if \(gone\) toast\.info\(t\("imageEdit\.pickGone", \{ model: gone \}\)\);\s*setWaiting/);
++});
++
++test("a pick finds its model under the name it had while loaded and the one it has on disk", () => {
++  const { chosenModel, storedPick } = models;
++  const row = { model_path: "Qwen/turbo", repo_id: "unsloth/turbo-FP8", gguf_filename: null };
++  const [loaded] = editModels({ ...status, repo_id: "unsloth/turbo", gguf_filename: null }, [{ ...row, loaded: true }], []);
++  const { id, also } = loaded as Model & { also?: string };
++  const picked = { id, over: id, also };
++  const later = editModels(null, [{ ...row, loaded: false }, { ...onDisk, loaded: false }], []);
++  assert.equal(chosenModel(later, picked, true), later[0]);
++  assert.equal(chosenModel(later, { id: "local:unsloth/turbo-FP8:", over: null }, true), later[0]);
++  assert.deepEqual(storedPick(JSON.stringify({ ...picked, label: "Turbo" })), { ...picked, label: "Turbo" });
++});
++
+ test("the loaded model edits, unless another one was picked while it was loaded", () => {
+   const { chosenModel, storedPick } = models;
+   const other = { name: "u/other", model_path: "u/other", repo_id: "u/other", gguf_filename: null };
