@@ -1,0 +1,19 @@
+name: Mac script
+on:
+  push:
+    branches: [mac-script-*]
+permissions:
+  contents: read
+jobs:
+  pic:
+    runs-on: macos-15
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4.4.0
+      - run: |
+          MACDEC29=$PWD/work SIDE=256 STEPS=2 bash pic.sh; echo "rc $?"; cat work/results/pic.log; tail -25 work/results/zimage_own1.log | cut -c1-200
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02  # v4.6.2
+        if: always()
+        with:
+          name: pic
+          path: work/results
