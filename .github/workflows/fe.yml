@@ -1,0 +1,26 @@
+name: Studio frontend tests
+on:
+  push:
+    branches: ['cpubench-r44n-fe']
+permissions:
+  contents: read
+jobs:
+  fe:
+    name: fe-${{ matrix.arm }}-${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    defaults: {run: {shell: bash}}
+    timeout-minutes: 100
+    strategy: {fail-fast: false, matrix: {os: [ubuntu-24.04, windows-latest], arm: [base, r44n, b28553]}}
+    steps:
+      - uses: actions/checkout@v4
+        with: {path: h}
+      - uses: actions/setup-node@v4
+        with: {node-version: 24}
+      - run: |
+          set +e; git config --global core.autocrlf false; git config --global core.longpaths true
+          mkdir u; cd u; git init -q; git fetch -q --depth 1 https://github.com/unslothai/unsloth 8262be02c3d1afb377bc03b714ba049501fa9e91 && git checkout -q FETCH_HEAD || exit 1
+          [ ${{ matrix.arm }} = base ] || { git apply --index ../h/${{ matrix.arm }}.patch || exit 1; }; git diff --cached --stat | tail -1
+          cd studio/frontend; npm ci --no-audit --no-fund > ../npm.log 2>&1 || { tail -30 ../npm.log; exit 1; }
+          npm run typecheck > ../tc.log 2>&1; echo "Z FE ${{ matrix.arm }} typecheck rc $?"; grep -E 'error TS' ../tc.log | head
+          npx eslint $(ls  src/components/download-offers.tsx src/components/image-download-consent-dialog.tsx src/features/chat/api/chat-adapter.ts src/features/chat/create-image-download-dialog.tsx src/features/chat/create-image-mode.ts src/features/chat/create-image-model-picker.tsx src/features/chat/stores/create-image-store.ts src/features/chat/types/api.ts src/features/hub/catalog/download-section.tsx src/features/hub/catalog/gguf-download-card.tsx src/features/hub/catalog/model-inspector.tsx src/features/hub/catalog/safetensors-download-card.tsx src/features/hub/catalog/use-required-assets-download.tsx src/features/hub/download-manager/required-assets-dialog.tsx src/features/hub/hooks/use-media-companion-bytes.ts src/features/hub/hub-page.tsx src/features/hub/lib/model-run-selection.ts src/features/images/api.ts src/features/images/images-page.tsx src/features/images/lib/engine-choice.ts src/features/loaded-models/loaded-models-sources.ts src/features/media-catalog/download-offers.ts src/features/media-catalog/index.ts src/features/media-catalog/offer-plans.ts src/features/media-catalog/starter-choice.ts src/features/media-catalog/use-download-offers.ts src/features/media-catalog/use-media-gguf-host.ts src/features/media-catalog/use-starter-cards.ts src/features/model-picker/components/model-selector/host-artifact-policy.ts src/features/model-picker/components/model-selector/leading-gguf.ts src/features/model-picker/components/model-selector/model-catalog.ts src/features/model-picker/components/model-selector/pickers.tsx src/features/model-picker/components/model-selector/variant-order.ts src/features/model-picker/index.ts src/features/video/video-page.tsx src/hooks/index.ts src/hooks/use-gpu-info.ts src/hooks/use-host-class.ts src/hooks/use-system.ts src/lib/media-load-cards.ts src/lib/media-offers.ts src/lib/resolved-precision.ts tests/apple-unified-gguf-fit.test.ts tests/apu-unified-gguf-fit.test.ts tests/create-image-followups.test.ts tests/create-image-mode.test.ts tests/dense-quant-schemes-identity.test.ts tests/engine-gpu-devices.test.ts tests/fixtures/media-gguf-files.json tests/host-artifact-policy.test.ts tests/hub-gguf-card-unified-budget.test.ts tests/hub-media-download-plan-inflight.test.ts tests/hub-media-model-kinds.test.ts tests/hub-own-media-files.test.ts tests/hub-runtime-boundary.test.ts tests/hub-safetensors-card-size.test.ts tests/image-engine-choice.test.ts tests/image-host-quant-ladder.test.ts tests/image-list-without-a-graphics-card.test.ts tests/images-download-consent.test.ts tests/images-loaded-precision-header.test.ts tests/larger-card-leads-with-no-smaller-gguf.test.ts tests/loaded-models-platform-matrix.test.ts tests/loaded-models-sources.test.ts tests/media-capability-first-use.test.ts tests/media-card-without-pytorch.test.ts tests/media-gpu-choices-steady.test.ts tests/media-load-cards.test.ts tests/media-offers.test.ts tests/memory-probe-known.test.ts tests/mig-gpu-instances.test.ts tests/model-picker-hub-list-row.test.ts tests/on-device-dot-and-header-alignment.test.ts tests/rocm-no-kernel-gpus.test.ts tests/spark-dedicated-memory.test.ts tests/system-status-verdict.test.ts tests/torchless-gguf-gpu-picker.test.ts tests/video-download-plan-payload.test.ts tests/video-loaded-precision-header.test.ts tests/video-lora-load.test.ts  2>/dev/null) > ../l.log 2>&1; echo "Z FE eslint rc $? $(tail -3 ../l.log | tr '\n' ' ')"
+          npm test > ../t.log 2>&1; echo "Z FE ${{ matrix.arm }} tests rc $?"; grep -E '^ℹ (tests|pass|fail) ' ../t.log | sed 's/^/Z FE /'; grep -E '^✖ ' ../t.log | sed 's/ (.*ms)$//' | sort -u | sed 's/^/Z FE /' | cut -c1-200 | head -60; true
