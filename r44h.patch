@@ -1,0 +1,1156 @@
+diff --git a/studio/backend/core/inference/diffusion.py b/studio/backend/core/inference/diffusion.py
+index 0c3e28f0d0f..91610635631 100644
+--- a/studio/backend/core/inference/diffusion.py
++++ b/studio/backend/core/inference/diffusion.py
+@@ -19271,6 +19271,79 @@ class DiffusionBackend:
+         )
+         return torchao_survives_plan(plan, TQ_INT8, reclaimable_host_mib = reclaimable_host_mib)
+ 
++    def lacks_denoiser_files(
++        self,
++        fam: Any,
++        repo_id: str,
++        *,
++        kind: str,
++        transformer_quant: Optional[str] = None,
++        speed_mode: Optional[str] = None,
++        memory_mode: Optional[str] = None,
++        cpu_offload: bool = False,
++        loras: Any = None,
++        transformer_prequant_path: Any = None,
++        fast_accum: Optional[bool] = None,
++        gpu_ordinal: Optional[int] = None,
++        hf_token: Optional[str] = None,
++    ) -> bool:
++        """Whether a cache-only load of these settings would find no denoiser. Any doubt is False."""
++        from .diffusion_transformer_quant import TQ_SCHEMES
++        from .files_not_here import weights_missing
++
++        if (
++            kind != "pipeline"
++            or fam is None
++            or _is_local_path(repo_id)
++            or transformer_prequant_path
++            or getattr(fam, "name", None) == MINIMAX_H3_IMAGE_FAMILY_NAME
++        ):
++            return False
++        component = getattr(fam, "denoiser_attr", None) or "transformer"
++        if not weights_missing((repo_id, prefer_ungated_mirror(repo_id)), (component,)):
++            return False
++        cache = hub_cache_dir()
++
++        def cached(scheme: Optional[str]) -> bool:
++            return denoiser_prequant_cached(fam, scheme, base_repo = repo_id, cache_dir = cache)
++
++        auto = transformer_quant is None or str(transformer_quant).strip().lower() in ("", "auto")
++        kept_exact = auto and str(speed_mode or "").strip().lower() == SPEED_OFF
++        if not kept_exact and not _memory_request_forces_offload(memory_mode, cpu_offload):
++            schemes = TQ_SCHEMES if auto else (transformer_quant,)
++            return not any(cached(scheme) for scheme in schemes)
++        if not auto and cached(TQ_INT8):
++            with diffusion_device_scope(gpu_ordinal):
++                # A float16-only card reads the hosted INT8 file for an INT8 pick under any memory setting.
++                if fp16_card_hosted_int8_planned_scheme(
++                    fam,
++                    self._target_for_ordinal(fam, gpu_ordinal),
++                    transformer_quant,
++                    kind = kind,
++                    speed_mode = speed_mode,
++                    forces_offload = True,
++                    has_lora = _has_active_lora(loras),
++                    base = repo_id,
++                    cache_dir = cache,
++                ):
++                    return False
++        planned = self._pipeline_planned_denoiser_scheme(
++            fam,
++            base = repo_id,
++            kind = kind,
++            transformer_quant = transformer_quant,
++            speed_mode = speed_mode,
++            memory_mode = memory_mode,
++            cpu_offload = cpu_offload,
++            loras = loras,
++            gpu_ordinal = gpu_ordinal,
++            repo_id = repo_id,
++            fast_accum = fast_accum,
++            local_files_only = True,
++            hf_token = hf_token,
++        )
++        return planned in (None, PIPELINE_SEED_DECLINED) or not cached(planned)
++
+     def _released_transformer_on_disk(self, fetch_base: Any, base: Any, repo_id: Any) -> bool:
+         repos = (fetch_base, base, repo_id, prefer_ungated_mirror(base or repo_id or ""))
+         return any(self._released_transformer_cached(repo) for repo in dict.fromkeys(repos) if repo)
+diff --git a/studio/backend/core/inference/files_not_here.py b/studio/backend/core/inference/files_not_here.py
+new file mode 100644
+index 00000000000..67b74da34ff
+--- /dev/null
++++ b/studio/backend/core/inference/files_not_here.py
+@@ -0,0 +1,113 @@
++# SPDX-License-Identifier: AGPL-3.0-only
++# Copyright 2026-present the Unsloth AI Inc. team. All rights reserved. See /studio/LICENSE.AGPL-3.0
++
++"""A load that may not download is refused while the loaded model is still there, not after it was unloaded for it."""
++
++from __future__ import annotations
++
++import re
++from pathlib import Path
++from typing import Any, Callable, Iterable, Optional
++
++from loggers import get_logger
++
++from . import hub_reachability
++
++logger = get_logger(__name__)
++
++REFUSAL_HEADERS = {"X-Unsloth-Refusal": "files-not-here"}
++_WEIGHT = re.compile(r"\.(safetensors|bin)$")
++
++
++class FilesNotHereError(RuntimeError):
++    def __init__(
++        self,
++        kind: str,
++        model: str,
++        missing_bytes: Optional[int],
++        unreachable: bool = False,
++    ) -> None:
++        self.kind, self.missing_bytes = kind, missing_bytes
++        name = model.rstrip("/").rsplit("/", 1)[-1]
++        gb, mb = (missing_bytes or 0) / 1000**3, (missing_bytes or 0) / 1000**2
++        size = f"{gb:.1f} GB of " if gb >= 0.1 else f"{mb:.1f} MB of " if mb else ""
++        then = (
++            "Hugging Face does not answer now, so try again later, or choose other settings."
++            if unreachable
++            else "Download them first, or choose other settings."
++        )
++        super().__init__(
++            f"{name} needs {size}files that are not on this computer for these settings. "
++            f"Nothing was unloaded. {then}"
++        )
++
++    def as_http_exception(self) -> Any:
++        from fastapi import HTTPException
++        from utils.api_errors import problem_headers
++
++        headers = {**REFUSAL_HEADERS, **problem_headers("needs_download", kind = self.kind)}
++        return HTTPException(status_code = 409, detail = str(self), headers = headers)
++
++
++def weights_missing(repos: Iterable[Optional[str]], components: Iterable[str]) -> bool:
++    """True only when a cached copy of the model surely lacks the weights of one of ``components``."""
++    from .diffusion import DiffusionBackend, _transformer_folder_complete
++
++    snapshots = []
++    for repo in dict.fromkeys(repo for repo in repos if repo):
++        for root in DiffusionBackend._hub_cache_repo_dirs(repo):
++            snapshot = DiffusionBackend._live_snapshot_dir(root)
++            if snapshot is not None:
++                snapshots.append(snapshot)
++            elif (root / "snapshots").is_dir():
++                return False  # A copy without a main ref: only the load knows which one it opens.
++    return bool(snapshots) and not any(
++        all(_has_weights(snapshot / name, _transformer_folder_complete) for name in components)
++        for snapshot in snapshots
++    )
++
++
++def _has_weights(folder: Path, complete: Callable[[Path], bool]) -> bool:
++    if not folder.is_dir():
++        return False
++    if complete(folder):
++        return True
++    names = [entry.name for entry in folder.iterdir()]
++    # A sharded model with a shard missing is incomplete; another file name may be a variant the load opens.
++    return not any(name.endswith(".index.json") for name in names) and any(
++        _WEIGHT.search(name) for name in names
++    )
++
++
++def refuse(
++    kind: str,
++    model: str,
++    lacks: Callable[[], bool],
++    plan: Callable[[], dict],
++    may_download: bool = False,
++) -> None:
++    """``plan`` asks the Hub for the size, and a plan without a missing file overrules ``lacks``.
++    A load that ``may_download`` is refused only while the Hub does not answer."""
++    try:
++        if not lacks():
++            return
++    except Exception as exc:  # noqa: BLE001 -- unanswerable: the load itself decides, as before
++        logger.debug("media.files_not_here: skipped (%r)", exc)
++        return
++    size: Optional[int] = None
++    unanswered = False
++    try:
++        planned = plan()
++        unanswered = bool(planned.get("plan_failed"))
++        if not unanswered:
++            entries = planned.get("entries") or []
++            size = sum(int(entry.get("bytes") or 0) for entry in entries)
++            if not entries:
++                return
++    except Exception as exc:  # noqa: BLE001 -- offline: refused without a size
++        logger.info("media.files_not_here: no size for %s (%s)", model, type(exc).__name__)
++        unanswered = hub_reachability.hub_unanswered(exc)
++    if may_download and not unanswered:
++        return
++    logger.info("media.files_not_here: %s is refused before anything is unloaded", model)
++    raise FilesNotHereError(kind, model, size, unreachable = may_download)
+diff --git a/studio/backend/core/inference/media_load_ids.py b/studio/backend/core/inference/media_load_ids.py
+index 4edceb5efc9..6ebf1550b8a 100644
+--- a/studio/backend/core/inference/media_load_ids.py
++++ b/studio/backend/core/inference/media_load_ids.py
+@@ -117,6 +117,16 @@ def admitting(modality: str, engine: Any, load_token: Optional[str]) -> Any:
+     return state
+ 
+ 
++def keeps_loaded(modality: str, engine: Any, same: Callable[[Any, Any], bool]) -> bool:
++    """Whether ``rejoin`` would keep the loaded model, without joining it."""
++    with _lock:
++        record = _current.get(modality)
++        state = getattr(engine, "_state", None)
++        if record is None or record.key is None or state is None or not _describes(record, engine):
++            return False
++        return same(record.key, state)
++
++
+ def rejoin(
+     modality: str, engine: Any, load_token: Optional[str], same: Callable[[Any, Any], bool]
+ ) -> bool:
+diff --git a/studio/backend/core/inference/video.py b/studio/backend/core/inference/video.py
+index aa0629e2849..51ab3545c54 100644
+--- a/studio/backend/core/inference/video.py
++++ b/studio/backend/core/inference/video.py
+@@ -12782,6 +12782,72 @@ class VideoBackend:
+         except Exception:  # noqa: BLE001 -- unanswerable: the bf16 load and its guard, as before
+             return False
+ 
++    def lacks_denoiser_files(
++        self,
++        fam: Any,
++        repo_id: str,
++        *,
++        kind: str,
++        transformer_quant: Optional[str] = None,
++        text_encoder_quant: Optional[str] = None,
++        speed_mode: Optional[str] = None,
++        memory_mode: Optional[str] = None,
++        loras: Any = None,
++        gpu_ordinal: Optional[int] = None,
++        hf_token: Optional[str] = None,
++    ) -> bool:
++        """Whether a cache-only load of these settings would find no denoiser. Any doubt is False."""
++        from .diffusion_families import _is_local_path, mirror_repo
++        from .diffusion_transformer_quant import TQ_SCHEMES
++        from .files_not_here import weights_missing
++
++        components = _planned_denoiser_components(fam, kind)
++        if (
++            not components
++            or _is_local_path(repo_id)
++            or not weights_missing((repo_id, mirror_repo(repo_id)), components)
++        ):
++            return False
++
++        def cached(scheme: Optional[str], native: bool = False) -> bool:
++            return self._denoiser_prequant_verified(
++                fam,
++                scheme,
++                repo_id,
++                None,
++                hf_token,
++                local_files_only = True,
++                kind = kind,
++                native_hosted = native,
++                gpu_ordinal = gpu_ordinal,
++            )
++
++        if not any(cached(scheme, native) for scheme in TQ_SCHEMES for native in (False, True)):
++            return True
++        if video_lora.has_active(loras):
++            return True
++        te_quant, _ = video_te_quant_request(
++            fam, text_encoder_quant, base = repo_id, speed_mode = speed_mode
++        )
++        native_hosted: list = []
++        planned = self._video_planned_auto_denoiser_scheme(
++            fam,
++            base = repo_id,
++            kind = kind,
++            transformer_quant = transformer_quant,
++            speed_mode = speed_mode,
++            memory_mode = memory_mode,
++            text_encoder_quant = te_quant,
++            gpu_ordinal = gpu_ordinal,
++            hf_token = hf_token,
++            native_hosted = native_hosted,
++            local_files_only = True,
++            before_eviction = True,
++        )
++        if planned not in (None, DENOISER_SEED_DECLINED):
++            return not cached(planned)
++        return not (native_hosted and cached(native_hosted[0], True))
++
+     def _video_planned_auto_denoiser_scheme(
+         self,
+         fam: Any,
+diff --git a/studio/backend/routes/inference.py b/studio/backend/routes/inference.py
+index bb509acf6a7..947ae2c5c97 100644
+--- a/studio/backend/routes/inference.py
++++ b/studio/backend/routes/inference.py
+@@ -59587,6 +59587,42 @@ async def media_load_cards(
+     return await asyncio.to_thread(_cards)
+ 
+ 
++def _plan_image_files(
++    request: DiffusionLoadRequest,
++    planner: Any,
++    kind: str,
++    gpu_ordinal: Optional[int],
++    memory_verdict: bool = True,
++) -> dict:
++    from core.inference.diffusion_memory import unified_oversize_scoped
++    plan = unified_oversize_scoped(request.allow_oversized_load, planner.download_plan)
++    return plan(
++        request.model_path,
++        gpu_ordinal = gpu_ordinal,
++        gguf_filename = request.gguf_filename,
++        base_repo = request.base_repo,
++        family_override = request.family_override,
++        model_kind = kind,
++        hf_token = request.hf_token,
++        transformer_quant = request.transformer_quant,
++        # An fp8 encoder request must stage the hosted pre-cast checkpoint, not dense encoder shards.
++        text_encoder_quant = request.text_encoder_quant,
++        speed_mode = request.speed_mode,
++        # The plan must see the same dense-quant inputs as the load.
++        memory_mode = request.memory_mode,
++        cpu_offload = request.cpu_offload,
++        transformer_prequant_path = request.transformer_prequant_path,
++        display_repo_id = request.display_repo_id,
++        # Forced accumulate the checkpoint cannot bake declines the seed, else the plan stages a refused file
++        transformer_quant_fast_accum = request.transformer_quant_fast_accum,
++        loras = request.loras,
++        **({"pinned_path": request.pinned_path} if request.pinned_path else {}),
++        **_component_file_kwargs(request),
++        # The probe only reads capability, never allocates; without it a GGUF pick's plan reports 21 GB short.
++        memory_verdict = memory_verdict,
++    )
++
++
+ @studio_router.post("/images/download-plan", response_model = DiffusionDownloadPlanResponse)
+ @hub_replay.replays_plan("image")
+ async def diffusion_download_plan(
+@@ -59734,33 +59770,8 @@ async def diffusion_download_plan(
+                     display_repo_id = request.display_repo_id,
+                     transformer_prequant_path = request.transformer_prequant_path,
+                 )
+-        from core.inference.diffusion_memory import unified_oversize_scoped
+-
+         plan = await asyncio.to_thread(
+-            unified_oversize_scoped(request.allow_oversized_load, planner.download_plan),
+-            request.model_path,
+-            gpu_ordinal = gpu_ordinal,
+-            gguf_filename = request.gguf_filename,
+-            base_repo = request.base_repo,
+-            family_override = request.family_override,
+-            model_kind = kind,
+-            hf_token = request.hf_token,
+-            transformer_quant = request.transformer_quant,
+-            # An fp8 encoder request must stage the hosted pre-cast checkpoint, not dense encoder shards.
+-            text_encoder_quant = request.text_encoder_quant,
+-            speed_mode = request.speed_mode,
+-            # The plan must see the same dense-quant inputs as the load.
+-            memory_mode = request.memory_mode,
+-            cpu_offload = request.cpu_offload,
+-            transformer_prequant_path = request.transformer_prequant_path,
+-            display_repo_id = request.display_repo_id,
+-            # Forced accumulate the checkpoint cannot bake declines the seed, else the plan stages a refused file
+-            transformer_quant_fast_accum = request.transformer_quant_fast_accum,
+-            loras = request.loras,
+-            **({"pinned_path": request.pinned_path} if request.pinned_path else {}),
+-            **_component_file_kwargs(request),
+-            # The probe only reads capability, never allocates; without it a GGUF pick's plan reports 21 GB short.
+-            memory_verdict = not training,
++            _plan_image_files, request, planner, kind, gpu_ordinal, memory_verdict = not training
+         )
+         if fam is not None and planner is backend:
+             from utils.torch_warmup import warm_media_imports_on_page_open
+@@ -60066,7 +60077,7 @@ async def load_diffusion_model_gated(
+     from core.inference.diffusion_hub_evidence import prefetch_for_pick
+     from utils.native_path_leases import redact_native_paths
+ 
+-    from core.inference import media_load_ids
++    from core.inference import files_not_here, hub_reachability, media_load_ids
+ 
+     backend = get_diffusion_backend()
+     try:
+@@ -60259,6 +60270,40 @@ async def load_diffusion_model_gated(
+             preflighted = engine_for(pending_name)
+             await asyncio.to_thread(_preflight, preflighted)
+ 
++        if pending_name == ENGINE_DIFFUSERS:
++
++            def _lacks_files() -> bool:
++                from core.inference.same_media_load import load_key, same_load
++
++                if not backend.lacks_denoiser_files(
++                    fam,
++                    request.model_path,
++                    kind = kind,
++                    transformer_quant = request.transformer_quant,
++                    speed_mode = request.speed_mode,
++                    memory_mode = request.memory_mode,
++                    cpu_offload = bool(request.cpu_offload),
++                    loras = request.loras,
++                    transformer_prequant_path = request.transformer_prequant_path,
++                    fast_accum = request.transformer_quant_fast_accum,
++                    gpu_ordinal = gpu_ordinal,
++                    hf_token = request.hf_token,
++                ):
++                    return False
++                key = load_key(asked, gpu_ordinal, backend) if user_initiated else None
++                return key is None or not media_load_ids.keeps_loaded(
++                    "diffusion", backend, lambda then, state: same_load(then, key, state)
++                )
++
++            await asyncio.to_thread(
++                files_not_here.refuse,
++                "image",
++                request.display_repo_id or request.model_path,
++                _lacks_files,
++                lambda: _plan_image_files(request, backend, kind, gpu_ordinal),
++                may_download = allow_network and not hub_reachability.offline_mode(),
++            )
++
+         from utils.multi_model_settings import get_multi_model_mode
+ 
+         # Read outside the arbiter lock.
+@@ -60598,6 +60643,8 @@ async def load_diffusion_model_gated(
+         raise account_access.gpu_busy_error() from exc
+     except MultiModelAlwaysRefusal as exc:
+         raise exc.as_http_exception() from exc
++    except files_not_here.FilesNotHereError as exc:
++        raise exc.as_http_exception() from exc
+     except RuntimeError as exc:
+         raise HTTPException(status_code = 409, detail = str(exc))
+ 
+diff --git a/studio/backend/routes/video.py b/studio/backend/routes/video.py
+index a4e2ebefc11..cf5018a8457 100644
+--- a/studio/backend/routes/video.py
++++ b/studio/backend/routes/video.py
+@@ -189,6 +189,39 @@ def _loras_active(loras: Any) -> bool:
+     return video_lora.has_active(loras)
+ 
+ 
++def _plan_video_files(
++    request: VideoLoadRequest,
++    backend: Any,
++    kind: str,
++    gpu_ordinal: Optional[int],
++    allow_device_probe: bool = True,
++) -> dict:
++    from core.inference.diffusion_memory import unified_oversize_scoped
++
++    # "Load anyway" keeps the bf16 DiT, so the plan must know it, as the load does.
++    plan = unified_oversize_scoped(request.allow_oversized_load, backend.download_plan)
++    return plan(
++        request.model_path,
++        gpu_ordinal = gpu_ordinal,
++        gguf_filename = request.gguf_filename,
++        base_repo = request.base_repo,
++        family_override = request.family_override,
++        display_repo_id = request.display_repo_id,
++        **({"pinned_path": request.pinned_path} if request.pinned_path else {}),
++        model_kind = kind,
++        hf_token = request.hf_token,
++        text_encoder_quant = request.text_encoder_quant,
++        transformer_quant = request.transformer_quant,
++        h3_task = request.h3_task,
++        # An fp8 LTX-2.3 pick under balanced / low_vram loads bf16 and must not stage the FP8 DiT.
++        memory_mode = request.memory_mode,
++        speed_mode = request.speed_mode,
++        allow_device_probe = allow_device_probe,
++        # A LoRA load bakes into the dense denoiser, so no hosted quantized one may be staged.
++        loras = request.loras,
++    )
++
++
+ @router.post("/video/download-plan", response_model = DiffusionDownloadPlanResponse)
+ @hub_replay.replays_plan("video")
+ async def video_download_plan(
+@@ -307,29 +340,13 @@ async def video_download_plan(
+                 request.hf_token,
+                 False,
+             )
+-        from core.inference.diffusion_memory import unified_oversize_scoped
+-
+         plan = await asyncio.to_thread(
+-            # "Load anyway" keeps the bf16 DiT, so the plan must know it, as the load does.
+-            unified_oversize_scoped(request.allow_oversized_load, backend.download_plan),
+-            request.model_path,
+-            gpu_ordinal = gpu_ordinal,
+-            gguf_filename = request.gguf_filename,
+-            base_repo = request.base_repo,
+-            family_override = request.family_override,
+-            display_repo_id = request.display_repo_id,
+-            **({"pinned_path": request.pinned_path} if request.pinned_path else {}),
+-            model_kind = kind,
+-            hf_token = request.hf_token,
+-            text_encoder_quant = request.text_encoder_quant,
+-            transformer_quant = request.transformer_quant,
+-            h3_task = request.h3_task,
+-            # An fp8 LTX-2.3 pick under balanced / low_vram loads bf16 and must not stage the FP8 DiT.
+-            memory_mode = request.memory_mode,
+-            speed_mode = request.speed_mode,
++            _plan_video_files,
++            request,
++            backend,
++            kind,
++            gpu_ordinal,
+             allow_device_probe = not training,
+-            # A LoRA load bakes into the dense denoiser, so no hosted quantized one may be staged.
+-            loras = request.loras,
+         )
+         if fam is not None:
+             from core.inference.video_minimax_h3 import is_h3_native
+@@ -502,7 +519,7 @@ async def load_video_model_gated(
+     from core.inference.video_minimax_h3 import is_h3_native
+     from utils.native_path_leases import redact_native_paths
+ 
+-    from core.inference import media_load_ids
++    from core.inference import files_not_here, hub_reachability, media_load_ids
+ 
+     backend = get_video_backend()
+     try:
+@@ -599,6 +616,37 @@ async def load_video_model_gated(
+             request.hf_token,
+             not user_initiated,
+         )
++        from core.inference.same_media_load import load_key, same_load
++
++        def _lacks_files() -> bool:
++            if not backend.lacks_denoiser_files(
++                fam,
++                request.model_path,
++                kind = kind,
++                transformer_quant = request.transformer_quant,
++                text_encoder_quant = request.text_encoder_quant,
++                speed_mode = request.speed_mode,
++                memory_mode = request.memory_mode,
++                loras = request.loras,
++                gpu_ordinal = gpu_ordinal,
++                hf_token = request.hf_token,
++            ):
++                return False
++            key = load_key(asked, gpu_ordinal, backend, fam) if user_initiated else None
++            return key is None or not media_load_ids.keeps_loaded(
++                "video", backend, lambda then, state: same_load(then, key, state)
++            )
++
++        await asyncio.to_thread(
++            files_not_here.refuse,
++            "video",
++            request.display_repo_id or request.model_path,
++            _lacks_files,
++            lambda: _plan_video_files(request, backend, kind, gpu_ordinal),
++            may_download = user_initiated
++            and not request.local_files_only
++            and not hub_reachability.offline_mode(),
++        )
+         # CPU loads take no GPU from chat; they only release stale VIDEO ownership, owner-guarded.
+         device = await asyncio.to_thread(
+             lambda: video_sd_cpp.host_device()
+@@ -613,8 +661,6 @@ async def load_video_model_gated(
+             if await asyncio.to_thread(native_engine_on_gpu_beside_cpu_torch):
+                 device = "gpu"
+ 
+-        from core.inference.same_media_load import load_key, same_load
+-
+         same_key = (
+             await asyncio.to_thread(load_key, asked, gpu_ordinal, backend, fam)
+             if user_initiated
+@@ -814,6 +860,8 @@ async def load_video_model_gated(
+         raise HTTPException(status_code = 400, detail = redact_native_paths(str(exc)))
+     except account_access.GpuBusyForAnotherAccountError as exc:
+         raise account_access.gpu_busy_error() from exc
++    except files_not_here.FilesNotHereError as exc:
++        raise exc.as_http_exception() from exc
+     except MultiModelAlwaysRefusal as exc:
+         raise exc.as_http_exception() from exc
+     except RuntimeError as exc:
+diff --git a/studio/backend/tests/test_media_files_not_here.py b/studio/backend/tests/test_media_files_not_here.py
+new file mode 100644
+index 00000000000..ad100cba667
+--- /dev/null
++++ b/studio/backend/tests/test_media_files_not_here.py
+@@ -0,0 +1,284 @@
++# SPDX-License-Identifier: AGPL-3.0-only
++# Copyright 2026-present the Unsloth AI Inc. team. All rights reserved. See /studio/LICENSE.AGPL-3.0
++
++"""A cache-only image or video load without its 16-bit weights is refused before the loaded model goes."""
++
++from __future__ import annotations
++
++import json
++
++import pytest
++
++import core.inference.diffusion as diffusion_module
++import core.inference.gpu_arbiter as gpu_arbiter
++import core.inference.video as video_module
++from test_diffusion_routes import _FakeBackend, client as image_client  # noqa: F401
++from test_video_routes import _FakeBackend as _FakeVideo, client as video_client  # noqa: F401
++
++KLEIN, WAN = "unsloth/FLUX.2-klein-4B", "Wan-AI/Wan2.2-T2V-A14B-Diffusers"
++EXACT = [{"speed_mode": "off"}, {"memory_mode": "balanced"}, {"memory_mode": "low_vram"}]
++COMMIT = "a" * 40
++
++
++@pytest.fixture
++def cache(monkeypatch, tmp_path):
++    from huggingface_hub import constants
++
++    monkeypatch.setattr(diffusion_module, "hub_cache_dir", lambda: str(tmp_path))
++    monkeypatch.setattr(constants, "HF_HUB_CACHE", str(tmp_path))
++    hosted: list[str] = []
++    monkeypatch.setattr(
++        diffusion_module, "denoiser_prequant_cached", lambda fam, scheme, **_kw: scheme in hosted
++    )
++    monkeypatch.setattr(
++        video_module.VideoBackend,
++        "_denoiser_prequant_verified",
++        lambda self, fam, scheme, *_a, **_kw: scheme in hosted,
++    )
++    return tmp_path, hosted
++
++
++def _snapshot(
++    root,
++    repo,
++    *files,
++    ref = True,
++):
++    entry = root / f"models--{repo.replace('/', '--')}"
++    folder = entry / "snapshots" / COMMIT
++    for name in ("model_index.json", "transformer/config.json", *files):
++        (folder / name).parent.mkdir(parents = True, exist_ok = True)
++        (folder / name).write_bytes(b"{}")
++    if ref:
++        (entry / "refs").mkdir()
++        (entry / "refs" / "main").write_text(COMMIT)
++    return folder
++
++
++def _image_lacks(**settings):
++    from core.inference.diffusion_families import detect_family
++    return diffusion_module.DiffusionBackend().lacks_denoiser_files(
++        detect_family(KLEIN), KLEIN, **{"kind": "pipeline", **settings}
++    )
++
++
++def _video_lacks(repo = WAN, **settings):
++    fam = video_module.detect_video_family(repo)
++    return video_module.VideoBackend().lacks_denoiser_files(
++        fam, repo, **{"kind": "pipeline", **settings}
++    )
++
++
++@pytest.mark.parametrize("settings", [*EXACT, {"cpu_offload": True}])
++def test_after_an_int8_load_the_settings_that_need_the_16_bit_weights_lack_them(cache, settings):
++    root, hosted = cache
++    _snapshot(root, KLEIN)
++    hosted.append("int8")
++    assert not _image_lacks()
++    assert not _image_lacks(speed_mode = "eager")
++    assert _image_lacks(**settings)
++    folder = root / f"models--{KLEIN.replace('/', '--')}" / "snapshots" / COMMIT
++    (folder / "transformer/diffusion_pytorch_model.safetensors").write_bytes(b"x")
++    assert not _image_lacks(**settings)
++
++
++def test_balanced_takes_the_int8_file_where_the_load_streams_it(cache, monkeypatch):
++    root, hosted = cache
++    _snapshot(root, KLEIN)
++    hosted.append("int8")
++    monkeypatch.setattr(
++        diffusion_module.DiffusionBackend,
++        "_pipeline_planned_denoiser_scheme",
++        lambda self, fam, **kw: "int8" if kw["local_files_only"] else None,
++    )
++    assert not _image_lacks(memory_mode = "balanced")
++
++
++def test_a_named_precision_needs_its_own_file_or_the_16_bit_weights(cache):
++    root, hosted = cache
++    _snapshot(root, KLEIN)
++    hosted.append("int8")
++    assert not _image_lacks(transformer_quant = "int8")
++    assert _image_lacks(transformer_quant = "fp8")
++    assert _image_lacks(transformer_quant = "none")
++
++
++def test_a_float16_card_reads_the_int8_file_for_an_int8_pick_under_any_memory_setting(
++    cache, monkeypatch
++):
++    root, hosted = cache
++    _snapshot(root, KLEIN)
++    hosted.append("int8")
++    asked = []
++    monkeypatch.setattr(
++        diffusion_module,
++        "fp16_card_hosted_int8_planned_scheme",
++        lambda fam, target, quant, **kw: asked.append(quant) or "int8",
++    )
++    assert not _image_lacks(transformer_quant = "int8", memory_mode = "low_vram")
++    assert asked == ["int8"]
++    # Automatic takes the 16-bit weights there once the model is offloaded.
++    assert _image_lacks(memory_mode = "low_vram")
++
++
++def test_a_missing_shard_is_missing_and_an_unknown_file_name_is_not(cache):
++    root, _hosted = cache
++    index = "transformer/diffusion_pytorch_model.safetensors.index.json"
++    folder = _snapshot(root, KLEIN, index, "transformer/one.safetensors")
++    shards = {"weight_map": {"a": "one.safetensors", "b": "two.safetensors"}}
++    (folder / index).write_text(json.dumps(shards))
++    assert _image_lacks()
++    (folder / "transformer/two.safetensors").write_bytes(b"x")
++    assert not _image_lacks()
++    (folder / index).unlink()
++    assert not _image_lacks()
++
++
++def test_doubt_leaves_the_load_as_it_was(cache, tmp_path):
++    root, _hosted = cache
++    assert not _image_lacks()  # nothing of the model is here: the load says so itself
++    _snapshot(root, KLEIN, ref = False)
++    assert not _image_lacks()  # no main ref: only the load knows its snapshot
++    assert not _image_lacks(kind = "gguf")
++    assert not _image_lacks(transformer_prequant_path = "/models/own.safetensors")
++
++
++def test_a_video_model_needs_both_of_its_denoisers(cache):
++    root, hosted = cache
++    name = "diffusion_pytorch_model.safetensors"
++    folder = _snapshot(root, WAN, f"transformer/{name}")
++    assert _video_lacks(speed_mode = "off")
++    (folder / "transformer_2").mkdir()
++    (folder / "transformer_2" / name).write_bytes(b"x")
++    assert not _video_lacks(speed_mode = "off")
++    (folder / "transformer" / name).unlink()
++    hosted.append("fp8")
++    assert _video_lacks(speed_mode = "off")
++
++
++def _entries(size = 7_751_109_744):
++    files = ["transformer/diffusion_pytorch_model.safetensors"]
++    return [{"repo_id": KLEIN, "files": files, "bytes": size, "gguf_filename": None}]
++
++
++def _backend(
++    base,
++    lacks = True,
++    plan = None,
++):
++    class Backend(base):
++        def lacks_denoiser_files(self, fam, repo_id, **kwargs):
++            self.asked = kwargs
++            return lacks
++
++        def download_plan(self, model_path, **kwargs):
++            self.last_plan_kwargs = dict(kwargs)
++            if isinstance(plan, Exception):
++                raise plan
++            return plan or {"entries": _entries(), "total_bytes": 7_751_109_744}
++
++    return Backend()
++
++
++@pytest.fixture(params = ["images", "video"])
++def route(request, monkeypatch):
++    kind = request.param
++    http = request.getfixturevalue("image_client" if kind == "images" else "video_client")
++    model = KLEIN if kind == "images" else "Lightricks/LTX-2"
++    evicted: list = []
++    monkeypatch.setattr(gpu_arbiter, "_owner", gpu_arbiter.CHAT)
++    monkeypatch.setitem(gpu_arbiter._EVICTORS, gpu_arbiter.CHAT, lambda: evicted.append(True))
++
++    def load(
++        lacks = True,
++        plan = None,
++        **body,
++    ):
++        backend = _backend(_FakeBackend if kind == "images" else _FakeVideo, lacks, plan)
++        module = diffusion_module if kind == "images" else video_module
++        name = "get_diffusion_backend" if kind == "images" else "get_video_backend"
++        monkeypatch.setattr(module, name, lambda: backend)
++        answer = http.post(
++            f"/api/inference/{kind}/load",
++            json = {"model_path": model, "model_kind": "pipeline", "local_files_only": True, **body},
++        )
++        return answer, backend
++
++    return load, evicted
++
++
++def test_the_load_is_refused_with_the_size_before_anything_goes(route):
++    load, evicted = route
++    answer, backend = load(speed_mode = "off")
++    assert answer.status_code == 409
++    assert "7.8 GB" in answer.json()["detail"]
++    assert answer.headers["x-unsloth-refusal"] == "files-not-here"
++    assert answer.headers["x-unsloth-problem"].startswith("needs_download kind=")
++    assert evicted == [] and not getattr(backend, "last_load_kwargs", None)
++    assert backend.asked["speed_mode"] == backend.last_plan_kwargs["speed_mode"] == "off"
++
++
++@pytest.mark.parametrize("plan", [OSError("offline"), {"entries": [], "plan_failed": True}])
++def test_without_the_hub_it_is_refused_without_a_size(route, plan):
++    load, evicted = route
++    answer, _backend = load(plan = plan)
++    assert answer.status_code == 409 and " GB" not in answer.json()["detail"]
++    assert evicted == []
++
++
++@pytest.mark.parametrize(
++    "case",
++    [
++        {"lacks": False},
++        {"plan": {"entries": [], "total_bytes": 0}},
++        {"local_files_only": False},
++    ],
++)
++def test_a_load_that_has_or_may_fetch_its_files_goes_on(route, case):
++    load, _evicted = route
++    answer, backend = load(**case)
++    assert answer.status_code == 200, answer.text
++    assert backend.last_load_kwargs
++
++
++class _Answer(Exception):
++    def __init__(self, status):
++        super().__init__(status)
++        self.response = type("Response", (), {"status_code": status})()
++
++
++@pytest.mark.parametrize(
++    "plan", [{"entries": [], "plan_failed": True}, _Answer(503), ConnectionError("no network")]
++)
++def test_a_load_that_may_download_is_refused_while_the_hub_does_not_answer(route, plan):
++    load, evicted = route
++    answer, backend = load(plan = plan, local_files_only = False)
++    assert answer.status_code == 409 and "does not answer" in answer.json()["detail"]
++    assert evicted == [] and not getattr(backend, "last_load_kwargs", None)
++
++
++@pytest.mark.parametrize("plan", [_Answer(404), ValueError("no such file")])
++def test_another_failure_of_the_size_question_leaves_a_downloading_load_as_it_was(route, plan):
++    load, _evicted = route
++    answer, backend = load(plan = plan, local_files_only = False)
++    assert answer.status_code == 200, answer.text
++    assert backend.last_load_kwargs
++
++
++@pytest.mark.parametrize(
++    ("size", "said"),
++    [(7_751_109_744, "7.8 GB of files"), (30_610_136, "30.6 MB of files"), (None, "needs files")],
++)
++def test_the_size_is_said_in_a_readable_unit(size, said):
++    from core.inference.files_not_here import FilesNotHereError
++    assert said in str(FilesNotHereError("image", KLEIN, size))
++
++
++def test_an_answer_nobody_can_give_leaves_the_load_as_it_was(route, monkeypatch):
++    load, _evicted = route
++    broken = property(lambda self: (_ for _ in ()).throw(RuntimeError("no answer")))
++    base = _FakeBackend, _FakeVideo
++    for cls in base:
++        monkeypatch.setattr(cls, "asked", broken, raising = False)
++    answer, _backend = load()
++    assert answer.status_code == 200, answer.text
+diff --git a/studio/frontend/src/features/images/images-page.tsx b/studio/frontend/src/features/images/images-page.tsx
+index 2ba884503dd..0e38493a395 100644
+--- a/studio/frontend/src/features/images/images-page.tsx
++++ b/studio/frontend/src/features/images/images-page.tsx
+@@ -410,7 +410,7 @@ import { ejectWithToast } from "@/lib/media-eject";
+ import { useLoadAnywayPrompt } from "@/components/load-anyway-dialog";
+ import { readAllowOversizedLoad, retryWhileCurrent, shouldOfferLoadAnyway } from "@/lib/unified-memory-load-refusal";
+ import { evictedSlotsFrom, evictedToastOptions, resyncEvicted, type EvictedSlot } from "@/lib/evicted-toast";
+-import { failureMessage, isLoadCancelled, isMultiModelRefusal, MULTI_MODEL_REFUSAL_TITLE, refusalHeadersOf } from "@/lib/multi-model-refusal";
++import { failureMessage, isFilesNotHereRefusal, isLoadCancelled, isMultiModelRefusal, MULTI_MODEL_REFUSAL_TITLE, refusalHeadersOf } from "@/lib/multi-model-refusal";
+ import { isLoadInFlightPhase, watchSavingPhase } from "@/lib/swap-save-phase";
+ import { modelMemorySettingsAction } from "@/features/settings/lib/model-memory-action";
+ import { MAX_UPLOAD_IMAGE_SIDE, blobToDataUrl, fitImageDataUrl, uploadDataUrl } from "@/lib/image-fit";
+@@ -674,6 +674,7 @@ import {
+   loraFuseSelection,
+   type LoraFuseChoice,
+ } from "./lib/lora-fuse";
++import { loadedSpeedControls } from "./lib/loaded-controls";
+ import { MULTI_GPU_BATCH_NOTE, multiGpuPlacementRow } from "@/lib/multi-gpu-placement";
+ import {
+   ENGINE_HINT,
+@@ -2194,7 +2195,7 @@ export function ImagesPage({
+   const oversizedLoadOnce = useRef(false);
+   const lastLoadAttempt = useRef<{ overrideSent: boolean; retry: () => void } | null>(null);
+   // Synced after render (handleLoadRef is written during render).
+-  const retryLoadRef = useRef<((repoId: string, opts: ImageLoadOptions, pinned?: LoadAdvanced) => Promise<boolean>) | null>(null);
++  const retryLoadRef = useRef<((repoId: string, opts: ImageLoadOptions, pinned?: LoadAdvanced, pickToastId?: string, reload?: boolean) => Promise<boolean>) | null>(null);
+   const replanReloadRef = useRef<((repoId: string, opts: ImageLoadOptions, snapshot: LoadAdvanced) => Promise<boolean>) | null>(null);
+   const { offer: offerLoadAnyway, dismiss: dismissLoadAnyway, dialog: loadAnywayDialog } = useLoadAnywayPrompt();
+   // Queued: "Generate anyway" is clickable before the refused run releases busy.
+@@ -4479,17 +4480,21 @@ export function ImagesPage({
+       pickToastId?: string,
+       reload = false,
+     ): Promise<boolean> => {
++      const snapshot = pinned;
++      const replanReload = async (settings: LoadAdvanced): Promise<boolean> => {
++        const pending = pendingRecalledGeneration.current;
++        if (pending) pending.load = "next";
++        const started = await replanReloadRef.current?.(repoId, opts, settings) ?? false;
++        if (!started && pendingRecalledGeneration.current === pending) pendingRecalledGeneration.current = null;
++        return started;
++      };
+       if (reload && pinned) {
+         // Baked LoRAs can require dense weights even on Auto, and new component files need fetching.
+         if (pinned.loras?.length || pinned.text_encoder_quant || pinned.transformer_quant ||
+           pinned.text_encoder_file?.length || pinned.vae_file ||
+           status?.resolved?.text_encoder_quant?.source === "explicit" ||
+           status?.resolved?.transformer_quant?.source === "explicit") {
+-          const pending = pendingRecalledGeneration.current;
+-          if (pending) pending.load = "next";
+-          const started = await replanReloadRef.current?.(repoId, opts, pinned) ?? false;
+-          if (!started && pendingRecalledGeneration.current === pending) pendingRecalledGeneration.current = null;
+-          return started;
++          return replanReload(pinned);
+         }
+         pinned = { ...pinned, local_files_only: true };
+       }
+@@ -4548,7 +4553,7 @@ export function ImagesPage({
+       const retryPick = pickSeq.current;
+       const retryOversized = retryWhileCurrent(
+         () => retryPick === pickSeq.current && startLoad === loadSeq.current,
+-        () => void retryLoadRef.current?.(repoId, opts, { ...picked, allow_oversized_load: true }),
++        () => void retryLoadRef.current?.(repoId, opts, { ...picked, allow_oversized_load: true }, undefined, reload),
+       );
+       lastLoadAttempt.current = { overrideSent, retry: retryOversized };
+       const savePoll = watchSavingPhase(getDiffusionLoadProgress, () => {
+@@ -4597,6 +4602,18 @@ export function ImagesPage({
+         // Reset the Engine seed or Reapply would replay the refused pick.
+         setEngineSeed("");
+         dismissLoadToast();
++        if (reload && snapshot && startSeq === cancelSeq.current && isFilesNotHereRefusal(err)) {
++          // These settings need files that Automatic never fetched: ask, and on Cancel show the loaded model's settings.
++          setBusy(null);
++          settle(false);
++          if (await replanReload({ ...snapshot, local_files_only: undefined })) return true;
++          const loaded = loadedSpeedControls(status?.resolved);
++          if (loaded.speedMode) setSpeedMode(loaded.speedMode);
++          if (loaded.transformerCache) setTransformerCache(loaded.transformerCache);
++          if (loaded.cpuOffload !== null) setCpuOffload(loaded.cpuOffload);
++          void refreshStatus().finally(() => setFailedLoadReseed((n) => n + 1));
++          return false;
++        }
+         // This page's own Cancel says "Stopped loading the model" already.
+         const cancelledHere = startSeq !== cancelSeq.current && isLoadCancelled(err);
+         if (!cancelledHere && !offerLoadAnywayFor(err)) reportLoadFailure(err, "Failed to start load");
+@@ -5386,7 +5403,8 @@ export function ImagesPage({
+   const reloadPending = usePendingReload({
+     loaded: status?.loaded === true,
+     loading: busy === "loading",
+-    build: `${status?.resident_load_id ?? ""}|${status?.repo_id}|${status?.gguf_filename ?? ""}|${resolvedKey}`,
++    // A load that did not start puts the loaded model's settings back into the controls too.
++    build: `${status?.resident_load_id ?? ""}|${status?.repo_id}|${status?.gguf_filename ?? ""}|${resolvedKey}|${failedLoadReseed}`,
+     settings: {
+       cpuOffload,
+       speedMode,
+diff --git a/studio/frontend/src/features/images/lib/loaded-controls.ts b/studio/frontend/src/features/images/lib/loaded-controls.ts
+new file mode 100644
+index 00000000000..0ee597f5850
+--- /dev/null
++++ b/studio/frontend/src/features/images/lib/loaded-controls.ts
+@@ -0,0 +1,17 @@
++// SPDX-License-Identifier: AGPL-3.0-only
++// Copyright 2026-present the Unsloth AI Inc. team. All rights reserved. See /studio/LICENSE.AGPL-3.0
++
++import { type ResolvedControl, resolvedRequestSelectValue } from "../../../lib/resolved-precision.ts";
++
++/** The speed controls the loaded model runs with, which the reseed after a load leaves alone. Null: not recorded. */
++export function loadedSpeedControls(record: Record<string, ResolvedControl> | null | undefined) {
++  return {
++    speedMode: resolvedRequestSelectValue(record?.speed_mode, (v) =>
++      (["auto", "off", "eager", "default", "max"] as const).find((o) => o === v) ?? null,
++    ),
++    transformerCache: resolvedRequestSelectValue(record?.transformer_cache, (v) =>
++      (["auto", "off", "fbcache", "static"] as const).find((o) => o === v) ?? null,
++    ),
++    cpuOffload: record?.cpu_offload ? record.cpu_offload.source !== "auto" : null,
++  };
++}
+diff --git a/studio/frontend/src/lib/multi-model-refusal.ts b/studio/frontend/src/lib/multi-model-refusal.ts
+index 21823ff551b..7f1b7dd8b61 100644
+--- a/studio/frontend/src/lib/multi-model-refusal.ts
++++ b/studio/frontend/src/lib/multi-model-refusal.ts
+@@ -45,6 +45,11 @@ export async function loadRequestError(
+   );
+ }
+ 
++/** The server kept the loaded model: this load's files are not on this computer (files_not_here.py). */
++export function isFilesNotHereRefusal(failure: unknown): boolean {
++  return refusalHeaderValue(refusalHeadersOf(failure)) === "files-not-here";
++}
++
+ export async function parseLoadJson<T>(response: Response): Promise<T> {
+   if (!response.ok) throw await loadRequestError(response);
+   return (await response.json()) as T;
+diff --git a/studio/frontend/tests/failed-load-precision-reseed.test.ts b/studio/frontend/tests/failed-load-precision-reseed.test.ts
+index 7c9bebc03fb..445d4c1c135 100644
+--- a/studio/frontend/tests/failed-load-precision-reseed.test.ts
++++ b/studio/frontend/tests/failed-load-precision-reseed.test.ts
+@@ -31,7 +31,8 @@ for (const [page, path] of [
+ 
+   test(`${page}: both failure paths bump the reseed after re-reading status`, () => {
+     const bumps = src.match(/void refreshStatus\(\)\.finally\(\(\) => setFailedLoadReseed\(\(n\) => n \+ 1\)\);/g) ?? [];
+-    assert.equal(bumps.length, 2, "the polled phase: error branch and the start-request catch");
++    // Images has a third: the cancelled question for files the new settings need.
++    assert.equal(bumps.length, page === "images" ? 3 : 2, "the polled phase: error branch and the start-request catch");
+     const errorBranch = src.slice(src.indexOf('if (p.phase === "error") {'));
+     assert.match(errorBranch.slice(0, errorBranch.indexOf("return;")), /setFailedLoadReseed/);
+     const startCatch = src.slice(src.indexOf('reportLoadFailure(err, "Failed to start load")'));
+diff --git a/studio/frontend/tests/image-component-recall.test.ts b/studio/frontend/tests/image-component-recall.test.ts
+index f11bc457f30..23dd5b562da 100644
+--- a/studio/frontend/tests/image-component-recall.test.ts
++++ b/studio/frontend/tests/image-component-recall.test.ts
+@@ -297,7 +297,7 @@ test("a Load anyway retry keeps the requested files, which a native load strips
+   const source = readSrc("features/images/images-page.tsx");
+   const start = source.indexOf("const retryOversized = retryWhileCurrent(");
+   const retry = source.slice(start, source.indexOf("lastLoadAttempt.current = {", start));
+-  assert.match(retry, /retryLoadRef\.current\?\.\(repoId, opts, \{ \.\.\.picked, allow_oversized_load: true \}\)/);
++  assert.match(retry, /retryLoadRef\.current\?\.\(repoId, opts, \{ \.\.\.picked, allow_oversized_load: true \}, undefined, reload\)/);
+ });
+ 
+ test("an upgrade seeds the map from the last-model slot, so picking that model keeps its paths", () => {
+diff --git a/studio/frontend/tests/images-download-consent.test.ts b/studio/frontend/tests/images-download-consent.test.ts
+index 2c83fb60b60..206a72a461b 100644
+--- a/studio/frontend/tests/images-download-consent.test.ts
++++ b/studio/frontend/tests/images-download-consent.test.ts
+@@ -2,6 +2,7 @@
+ // Copyright 2026-present the Unsloth AI Inc. team. All rights reserved. See /studio/LICENSE.AGPL-3.0
+ 
+ import assert from "node:assert/strict";
++import { register } from "node:module";
+ import test from "node:test";
+ import ts from "./helpers/typescript.mjs";
+ import type { DiffusionDownloadPlan, DiffusionLoadRequest } from "../src/features/images/api.ts";
+@@ -18,8 +19,12 @@ import {
+   pinnedPipelinePath,
+   stagedDownloadLabel,
+ } from "../src/lib/diffusion-pipeline-load-target.ts";
++import { loadedSpeedControls } from "../src/features/images/lib/loaded-controls.ts";
+ import { readSrc } from "./helpers/kit.ts";
+ 
++register("./helpers/settings-api-resolver.mjs", import.meta.url);
++const { isFilesNotHereRefusal, isLoadCancelled, loadRequestError } = await import("../src/lib/multi-model-refusal.ts");
++
+ type Consent = Parameters<ReturnType<typeof useImageDownloadConsent>["requestConsent"]>[0];
+ type Settings = Partial<DiffusionLoadRequest>;
+ const repo = "unsloth/Qwen-Image-2.1-GGUF";
+@@ -413,3 +418,93 @@ test("Auto carries a planned BF16 encoder through both staged and already cached
+     assert.equal(settings.text_encoder_quant, undefined);
+   }
+ });
++
++// The page's reload callback, with a server whose answer to the load is given.
++function reloadFlow(answer: (request: Settings) => Promise<unknown>, accept: boolean) {
++  const flow = setup({ entries: [{ ...checkpoint, gguf_filename: null, files: ["transformer/model.safetensors"] }] }, {
++    choose: async (request) => accept ? { ...request, upgrade: false } : null,
++  });
++  const requests: Settings[] = [];
++  const failures: unknown[] = [];
++  const controls: Record<string, unknown> = {};
++  const set = (name: string) => (value: unknown) => { controls[name] = value; };
++  const noOp = () => {};
++  const last = { repoId: "org/model" };
++  const lastLoad = { current: last };
++  const scope = {
++    pendingRecalledGeneration: { current: null },
++    replanReloadRef: { current: (id: string, opts: unknown, snapshot: Settings) =>
++      flow.run(id, opts, "hub", undefined, true, undefined, true, snapshot) },
++    status: { loaded: true, resolved: {
++      speed_mode: { requested: null, value: "deferred", source: "auto" },
++      transformer_cache: { requested: "static", value: "static", source: "explicit" },
++      cpu_offload: { requested: null, value: false, source: "auto" },
++    } },
++    setExternalModelId: noOp, pollTimer: { current: null }, cancelSeq: { current: 0 }, loadSeq: { current: 0 },
++    pickSeq: { current: 0 }, pendingStart: { current: null }, dismissLoadAnyway: noOp, dismissLoadToast: noOp,
++    setBusy: set("busy"), lastLoadSig: { current: null }, lastLoad, lastLoadRevert: { current: null }, lastLoadAttempt: { current: null },
++    loadToast: { open: noOp, update: noOp }, pickToast: { take: noOp }, IDLE_PROGRESS: {}, SAVING_PROGRESS: {},
++    currentLoadAdvanced: () => assert.fail("a reload keeps its own settings"), nativeLoadAdvanced: (picked: Settings) => picked,
++    engineFor: () => undefined, engineSelection: { current: {} }, sendsEngine: () => false, sendsTransformerQuant: () => true,
++    bakedLorasOnLoad: { current: false }, componentFileFields: () => ({}), rememberPendingImageLoad: noOp, clearPendingImageLoad: noOp,
++    setCanReapply: noOp, readAllowOversizedLoad: () => false, retryWhileCurrent: noOp, watchSavingPhase: () => ({ stop: noOp }),
++    getDiffusionLoadProgress: noOp, hfApiToken: noOp, getHfToken: noOp, pendingEvicted: { current: [] }, evictedSlotsFrom: () => [], resyncEvicted: noOp,
++    loadDiffusionModel: (request: Settings) => (requests.push(request), answer(request)),
++    pollLoadProgress: noOp, setEngineSeed: noOp, dropRefusedLoras: noOp, offerLoadAnywayFor: () => false,
++    reportLoadFailure: (error: unknown) => failures.push(error), refreshStatus: async () => {}, setFailedLoadReseed: () => { controls.reseeded = true; },
++    setSpeedMode: set("speed"), setTransformerCache: set("cache"), setCpuOffload: set("offload"),
++    isFilesNotHereRefusal, isLoadCancelled, loadedSpeedControls,
++  };
++  const load = new Function(...Object.keys(scope), callbackBody("handleLoad"))(...Object.values(scope));
++  return { flow, load, requests, failures, controls, kept: () => lastLoad.current === last };
++}
++
++const filesNotHere = async () => {
++  throw await loadRequestError(new Response(JSON.stringify({ detail: "org/model needs 7.8 GB of files" }), {
++    status: 409, headers: { "x-unsloth-refusal": "files-not-here" },
++  }));
++};
++
++test("a reload whose files are not here asks for them, and Cancel shows the loaded model's settings again", async () => {
++  const cancelled = reloadFlow(filesNotHere, false);
++  assert.equal(await cancelled.load("org/model", { kind: "pipeline" }, { speed_mode: "off", cpu_offload: true }, undefined, true), false);
++  await new Promise((resolve) => setImmediate(resolve));
++  assert.equal(cancelled.requests.length, 1);
++  assert.equal(cancelled.requests[0].local_files_only, true);
++  assert.equal(cancelled.flow.prompts.length, 1);
++  assert.equal(cancelled.flow.staged.length, 0);
++  assert.equal(cancelled.flow.loads.length, 0);
++  assert.deepEqual(cancelled.failures, []);
++  assert.equal(cancelled.kept(), true);
++  assert.deepEqual(cancelled.controls, { busy: null, speed: "auto", cache: "static", offload: false, reseeded: true });
++
++  const accepted = reloadFlow(filesNotHere, true);
++  assert.equal(await accepted.load("org/model", { kind: "pipeline" }, { speed_mode: "off" }, undefined, true), true);
++  assert.equal(accepted.requests.length, 1);
++  assert.equal(accepted.flow.staged.length, 1);
++  assert.equal(accepted.flow.plans[0].speed_mode, "off");
++  assert.equal(accepted.flow.plans[0].local_files_only, undefined);
++  assert.equal(accepted.flow.pendingStagedLoad.current?.advanced.speed_mode, "off");
++  // The controls keep the settings the download is for.
++  assert.deepEqual(accepted.controls, { busy: null });
++});
++
++test("only a reload refused for its files asks: other loads and other refusals show their error", async () => {
++  const first = reloadFlow(filesNotHere, true);
++  assert.equal(await first.load("org/model", { kind: "pipeline" }, { speed_mode: "off", local_files_only: true }), false);
++  const other = reloadFlow(async () => { throw new Error("no"); }, true);
++  assert.equal(await other.load("org/model", { kind: "pipeline" }, { speed_mode: "off" }, undefined, true), false);
++  for (const flow of [first, other]) {
++    assert.equal(flow.flow.prompts.length, 0);
++    assert.equal(flow.failures.length, 1);
++    assert.equal("speed" in flow.controls, false);
++  }
++});
++
++test("a load that did not start is no pending change once the loaded model's settings are back", () => {
++  assert.match(source, /build: `[^`]*\$\{resolvedKey\}\|\$\{failedLoadReseed\}`/);
++});
++
++test("Load anyway after a refused reload is still a reload, so it asks for missing files too", () => {
++  assert.match(source, /retryLoadRef\.current\?\.\(repoId, opts, \{ \.\.\.picked, allow_oversized_load: true \}, undefined, reload\)/);
++});
