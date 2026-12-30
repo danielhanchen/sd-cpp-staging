@@ -1,0 +1,25 @@
+name: Studio frontend tests
+on:
+  push:
+    branches: ['cpubench-r39s-fe']
+permissions:
+  contents: read
+jobs:
+  fe:
+    name: fe-${{ matrix.arm }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    strategy: {fail-fast: false, matrix: {arm: [base, r39s, r40c]}}
+    steps:
+      - uses: actions/checkout@v4
+        with: {path: h}
+      - uses: actions/setup-node@v4
+        with: {node-version: 24}
+      - run: |
+          set +e
+          mkdir u; cd u; git init -q; git fetch -q --depth 1 https://github.com/unslothai/unsloth 85885a659b01b9708964ac72a94d501fc4526a59 && git checkout -q FETCH_HEAD || exit 1
+          [ ${{ matrix.arm }} = base ] || { git apply --index ../h/${{ matrix.arm }}.patch || exit 1; }; git diff --cached --stat | tail -1
+          cd studio/frontend; npm ci --no-audit --no-fund > ../npm.log 2>&1 || { tail -30 ../npm.log; exit 1; }
+          npm run typecheck > ../tc.log 2>&1; echo "Z FE ${{ matrix.arm }} typecheck rc $?"; grep -E 'error TS' ../tc.log | head
+          npx eslint $(ls  src/features/images/api.ts src/features/images/image-model-recall.ts src/features/images/images-page.tsx src/features/images/lib/recipe-form.ts src/features/video/api.ts src/features/video/video-page.tsx src/hooks/use-on-return.ts tests/image-generate-upstream-error.test.ts tests/image-generation-queue.test.ts tests/image-model-loaded-elsewhere.test.ts tests/image-model-recall.test.ts tests/image-restore-negative-prompt.test.ts tests/image-restore-settings-size.test.ts tests/images-compare-grid.test.ts tests/images-xy-api.test.ts tests/restored-recipe-keeps-steps.test.ts  src/features/audio/api.ts src/features/audio/audio-page.tsx src/features/chat/types/api.ts src/features/images/api.ts src/features/images/image-model-recall.ts src/features/images/images-page.tsx src/features/images/lib/recipe-form.ts src/features/video/api.ts src/features/video/video-page.tsx src/hooks/use-on-return.ts tests/audio-run-api.test.ts tests/image-generate-upstream-error.test.ts tests/image-generation-queue.test.ts tests/image-model-loaded-elsewhere.test.ts tests/image-model-recall.test.ts tests/image-restore-negative-prompt.test.ts tests/image-restore-settings-size.test.ts tests/images-compare-grid.test.ts tests/images-xy-api.test.ts tests/read-aloud-beside-chat.test.ts tests/restored-recipe-keeps-steps.test.ts  2>/dev/null) > ../l.log 2>&1; echo "Z FE eslint rc $? $(tail -3 ../l.log | tr '\n' ' ')"
+          npm test > ../t.log 2>&1; echo "Z FE ${{ matrix.arm }} tests rc $?"; grep -E '^ℹ (tests|pass|fail) ' ../t.log | sed 's/^/Z FE /'; grep -E '^✖ ' ../t.log | sed 's/ (.*ms)$//' | sort -u | sed 's/^/Z FE /' | cut -c1-200 | head -60; true
