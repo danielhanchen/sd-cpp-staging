@@ -1,0 +1,141 @@
+diff --git a/studio/frontend/src/features/video/generation-failure.ts b/studio/frontend/src/features/video/generation-failure.ts
+index 292a8ff2d0e..baa9f9ec312 100644
+--- a/studio/frontend/src/features/video/generation-failure.ts
++++ b/studio/frontend/src/features/video/generation-failure.ts
+@@ -10,6 +10,26 @@ export interface VideoFailureToast {
+   detail: string | null;
+ }
+ 
++// The server repeats its last outcome to every page that opens, so a failure already told is remembered here.
++const TOLD_KEY = "unsloth_video_failure_told";
++
++export function rememberFailureTold(videoId: string): void {
++  try {
++    localStorage.setItem(TOLD_KEY, videoId);
++  } catch {
++    // Without storage the notice can come again.
++  }
++}
++
++export function failureTold(videoId: string | null | undefined): boolean {
++  if (!videoId) return false;
++  try {
++    return localStorage.getItem(TOLD_KEY) === videoId;
++  } catch {
++    return false;
++  }
++}
++
+ export function videoFailureToast(error: string | null | undefined): VideoFailureToast | null {
+   const msg = error?.trim() || VIDEO_GENERATION_FAILED;
+   if (!msg.startsWith(VIDEO_GENERATION_FAILED)) {
+diff --git a/studio/frontend/src/features/video/use-more-clips.ts b/studio/frontend/src/features/video/use-more-clips.ts
+index 4eb86acc846..51689d35bfc 100644
+--- a/studio/frontend/src/features/video/use-more-clips.ts
++++ b/studio/frontend/src/features/video/use-more-clips.ts
+@@ -21,7 +21,7 @@ export function useMoreClips({
+   onLate,
+ }: {
+   onCompleted: (clip: GalleryVideo) => void;
+-  onFailed: (error: string | null, tryAgain?: () => void) => void;
++  onFailed: (error: string | null, tryAgain?: () => void, videoId?: string) => void;
+   onLate: (count: number) => void;
+ }) {
+   const [clips, setClips] = useState<MoreClip[]>([]);
+@@ -113,7 +113,7 @@ export function useMoreClips({
+           drop(clip.videoId);
+           if (reading.kind === "completed" && reading.progress.video) handlers.current.onCompleted(reading.progress.video);
+           if (reading.kind === "failed") {
+-            handlers.current.onFailed(reading.error, reading.progress && tryAgain(reading.progress));
++            handlers.current.onFailed(reading.error, reading.progress && tryAgain(reading.progress), clip.videoId);
+           }
+         }
+       } catch {
+diff --git a/studio/frontend/src/features/video/video-page.tsx b/studio/frontend/src/features/video/video-page.tsx
+index bc381c426e5..f217729fa75 100644
+--- a/studio/frontend/src/features/video/video-page.tsx
++++ b/studio/frontend/src/features/video/video-page.tsx
+@@ -393,7 +393,7 @@ import { WAITING_FOR_PREVIOUS_LOAD, watchSavingPhase } from "@/lib/swap-save-pha
+ import { modelMemorySettingsAction } from "@/features/settings/lib/model-memory-action";
+ import { subscribeModelEjected } from "@/lib/model-lifecycle-events";
+ 
+-import { videoFailureToast } from "./generation-failure";
++import { failureTold, rememberFailureTold, videoFailureToast } from "./generation-failure";
+ import {
+   defaultVideoResolution,
+   familyFirstRenderResolution,
+@@ -497,9 +497,14 @@ function useVideoModels(
+ const FAILURE_WITH_REASON_TOAST_MS = 10_000;
+ const STATUS_RETRY_MS = 1000;
+ 
+-function showVideoFailureToast(error: string | null | undefined, tryAgain?: () => void): boolean {
++function showVideoFailureToast(
++  error: string | null | undefined,
++  tryAgain?: () => void,
++  videoId?: string | null,
++): boolean {
+   const failure = videoFailureToast(error);
+   if (!failure) return false;
++  if (videoId) rememberFailureTold(videoId);
+   const { title, errorType, detail } = failure;
+   const hasReason = Boolean(errorType || detail);
+   const reason = [errorType, detail].filter(Boolean).join(": ");
+@@ -2624,7 +2629,7 @@ function VideoGenerator({
+           if (p.phase === "completed" && p.video) {
+             showNewClip(p.video);
+           } else if (p.phase === "failed") {
+-            showVideoFailureToast(p.error, tryClipAgain(p));
++            showVideoFailureToast(p.error, tryClipAgain(p), p.video_id);
+           }
+           return;
+         }
+@@ -2810,7 +2815,9 @@ function VideoGenerator({
+           notifyGalleryChanged("videos");
+         } else if (g.phase === "failed") {
+           if (savedJob) storeVideoJob(null, savedJob);
+-          showVideoFailureToast(g.error, tryClipAgain(g));
++          const tryAgain = tryClipAgain(g);
++          // The notice with "Try again" is the only way to fetch that clip, so it stays.
++          if (tryAgain || !failureTold(g.video_id)) showVideoFailureToast(g.error, tryAgain, g.video_id);
+         }
+       } catch {
+         // Best-effort resume: a failed probe leaves the idle view.
+diff --git a/studio/frontend/tests/video-generation-failure-toast.test.ts b/studio/frontend/tests/video-generation-failure-toast.test.ts
+index 8e32fd58931..ed0627f3f10 100644
+--- a/studio/frontend/tests/video-generation-failure-toast.test.ts
++++ b/studio/frontend/tests/video-generation-failure-toast.test.ts
+@@ -6,7 +6,7 @@
+ import assert from "node:assert/strict";
+ import test from "node:test";
+ 
+-import { readSrc } from "./helpers/kit.ts";
++import { installLocalStorageFake, readSrc } from "./helpers/kit.ts";
+ 
+ const MISMATCH =
+   "Video generation failed. RuntimeError: Input type (CPUBFloat16Type) and weight type " +
+@@ -71,9 +71,24 @@ test("the user's own Cancel stays silent", async () => {
+   assert.equal(videoFailureToast(refused)?.title, refused);
+ });
+ 
++test("a failure is told once: a reopened page asks before it repeats the server's last outcome", async () => {
++  const { store } = installLocalStorageFake();
++  const { failureTold, rememberFailureTold } = await import("../src/features/video/generation-failure.ts");
++  assert.equal(failureTold("one"), false);
++  rememberFailureTold("one");
++  assert.equal(failureTold("one"), true);
++  assert.equal(failureTold("two"), false, "the next failed clip is told");
++  assert.equal(failureTold(null), false, "a failure without a name is always told");
++  store.clear();
++  assert.equal(failureTold("one"), false);
++  // Clips that rendered beside the followed one are told by the same helper.
++  assert.match(readSrc("features/video/use-more-clips.ts"), /tryAgain\(reading\.progress\), clip\.videoId\);/);
++});
++
+ test("every failure toast on the Video page goes through one helper", () => {
+   const page = readSrc("features/video/video-page.tsx");
+-  assert.equal(page.match(/showVideoFailureToast\(([pg])\.error, tryClipAgain\(\1\)\);/g)?.length, 2);
++  assert.match(page, /showVideoFailureToast\(p\.error, tryClipAgain\(p\), p\.video_id\);/);
++  assert.match(page, /if \(tryAgain \|\| !failureTold\(g\.video_id\)\) showVideoFailureToast\(g\.error, tryAgain, g\.video_id\);/);
+   assert.match(page, /if \(!showVideoFailureToast\(refusal\) && refusal\) toast\.error\(refusal\);/);
+   assert.match(page, /action: tryAgain \? \{ label: "Try again", onClick: tryAgain \} : generationFailureLogsAction\(title\)/);
+   assert.match(page, /onFailed: showVideoFailureToast,/);
