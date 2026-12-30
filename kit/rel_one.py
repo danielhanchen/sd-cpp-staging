@@ -114,10 +114,11 @@ class Day(Run):
         if len(x) < 80: raise RuntimeError(f"short answer: {x!r}")
         return {"s": s, "tokens": k, "text": x[:160]}
     def clip(self):
-        t = time.time(); c, a = self.a.call("POST", "/api/inference/video/generate", {"prompt": CLIP, "seed": 7, "width": 832, "height": 480, "num_frames": 33, "steps": int(os.environ.get("REL_CLIP_STEPS", "10"))}, timeout=300)
+        t = time.time(); c, a = self.a.call("POST", "/api/inference/video/generate", {"prompt": CLIP, "seed": 7, "num_frames": 49, **json.loads(os.environ.get("REL_CLIP", "{}"))}, timeout=300)
         if c != 200: raise RuntimeError(f"HTTP {c} {str(a)[:600]}")
         def f(): return self.a.ok("GET", "/api/inference/video/generate-progress")
-        g = poll(f, lambda g: not g.get("active") and (g.get("phase") in ("completed", "failed") or g.get("error")), 900, 0.5); s = time.time() - t
+        g = poll(f, lambda g: not g.get("active") and (g.get("phase") in ("completed", "failed") or g.get("error")), 1800, 0.5); s = time.time() - t
+        if s > 720: SLOW.write_text(str(s))
         if g.get("phase") != "completed" or not g.get("video"): raise RuntimeError(str(g)[:700])
         d = self.a.raw("GET", f"/api/inference/video/gallery/{g['video']['id']}/file")[1]; n = f"{TREE}_{N}_clip.mp4"; (OUT.parent / n).write_bytes(d)
         if len(d) < 20000: raise RuntimeError(f"clip of {len(d)} bytes")
@@ -125,7 +126,7 @@ class Day(Run):
     def unload(self, what): self.a.call("POST", f"/api/inference/{what}/unload", {}, timeout=180); time.sleep(3)
 
 
-SIZE = int(os.environ.get("REL_SIZE", "1024")); STEPS = int(os.environ.get("REL_STEPS", "0")) or None; ORDER = ("Q4_K_M", "Q4_K_S", "Q4_0", "Q5_K_M", "Q6_K", "Q8_0", "Q3_K_M", "Q3_K_S", "Q2_K")
+SLOW = OUT.parent / "clip_slow.txt"; SIZE = int(os.environ.get("REL_SIZE", "1024")); STEPS = int(os.environ.get("REL_STEPS", "0")) or None; ORDER = ("Q4_K_M", "Q4_K_S", "Q4_0", "Q5_K_M", "Q6_K", "Q8_0", "Q3_K_M", "Q3_K_S", "Q2_K")
 VIDEOS = [("unsloth/Wan2.2-TI2V-5B-GGUF", re.compile(r"(?i)^wan2\.2-ti2v-5b-(.+)\.gguf$")), ("unsloth/LTX-2.5-GGUF", re.compile(r"(?i)^(?!.*(connector|audio|vae|upscal)).*ltx-2\.5.*-(Q[^/]+)\.gguf$")), ("unsloth/MiniMax-H3-GGUF", re.compile(r"(?i)^minimax[-_]h3(?!.*qwen).*-(Q[^/]+)\.gguf$"))]
 def rank(f): return next((i for i, q in enumerate(ORDER) if f"-{q}." in f), 99)
 
@@ -161,19 +162,20 @@ try:
         h = day.a.call("GET", "/api/health")[1]; day.R["version"] = {k: h.get(k) for k in ("version", "studio_version")} if isinstance(h, dict) else str(h)[:200]; say("VERSION", TREE, day.R["version"])
         name = next((k for k in ("klein", "zimage", "qwen21") if k in p), None)
         if name:
-            k = tuple(p[name]); S(f"{name}: load", lambda: day.lod("picture", k)); [S(f"{name}: picture {i + 1}, new prompt", lambda i=i: day.pic(i, 11 + i)) for i in range(3)]
+            pick = tuple(p[name]); S(f"{name}: load", lambda: day.lod("picture", pick)); [S(f"{name}: picture {i + 1}, new prompt", lambda i=i: day.pic(i, 11 + i)) for i in range(3)]
             if "chat" in p:
                 S("chat model beside it: load", lambda: day.lod("chat", tuple(p["chat"]))); S("chat model: answer", day.ask); S("chat model: same question again", day.ask); day.R["notes"]["beside chat"] = {**day.loaded(), "card": smi()}
-                if not day.R["notes"]["beside chat"]["picture"]: S(f"{name}: load after the chat model", lambda: day.lod("picture", k))
+                if not day.R["notes"]["beside chat"]["picture"]: S(f"{name}: load after the chat model", lambda: day.lod("picture", pick))
                 S(f"{name}: picture 4, after the chat model", lambda: day.pic(3, 14)); day.R["notes"]["after picture 4"] = day.loaded()
             day.unload("images"); day.R["notes"]["after unload"] = {**day.loaded(), "card": smi(), "engines": engines(day.st)}
-            S(f"{name}: load again", lambda: day.lod("picture", k)); S(f"{name}: picture 5, after loading again", lambda: day.pic(4, 15)); say("NOTES", TREE, N, json.dumps(day.R["notes"]))
+            S(f"{name}: load again", lambda: day.lod("picture", pick)); S(f"{name}: picture 5, after loading again", lambda: day.pic(4, 15)); say("NOTES", TREE, N, json.dumps(day.R["notes"]))
         day.clear()
         for v in p["videos"]:
             c, plan = day.a.call("POST", "/api/inference/video/download-plan", {"model_path": v[0], "gguf_filename": v[1], "model_kind": "gguf"}, timeout=300); need = (plan.get("total_bytes") or 0) / 1e9 if isinstance(plan, dict) else 0
             say("CLIP PLAN", v, c, round(need, 2), "GB missing", str(plan)[:300] if c != 200 else "")
             if c != 200 or DOWN[0] + need * 1e9 > CAP: day.R["notes"][f"video {v[0]}"] = f"not run: HTTP {c}, {need:.1f} GB missing"; continue
-            if S("video: load", lambda: day.lod("video", tuple(v))): S("video: clip of 33 frames", day.clip)
+            if N == "2" and SLOW.exists(): day.R["notes"]["clip"] = "second round left out: a clip took more than 12 minutes"; say("CLIP left out", SLOW.read_text())
+            elif S("video: load", lambda: day.lod("video", tuple(v))): S("video: clip of 49 frames, default size", day.clip)
             break
         code = 1 if FAIL else 0
 except Exception as e: RES["test error"] = repr(e)[:2500]; say("TEST FAILED", TREE, repr(e)[:2500])

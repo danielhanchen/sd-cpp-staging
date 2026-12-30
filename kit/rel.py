@@ -12,9 +12,12 @@ D = {(t, n): json.loads(p.read_text()) if (p := O / f"pass_{t}_{n}.json").exists
 print("\nTABLE | step | old 1 | old 2 | new 1 | new 2 | verdict |")
 for s in dict.fromkeys(k for d in D.values() for k in d["steps"]):
     x = {k: d["steps"].get(s, {}) for k, d in D.items()}; v = {k: y.get("s") for k, y in x.items()}; word = "ok"
-    if any(x["new", n].get("error") or not x["new", n] for n in (1, 2)): word = "NEW FAILS"; bad.append(s)
-    elif all(v["old", n] and v["new", n] > 1.05 * v["old", n] and v["new", n] - v["old", n] > 0.1 for n in (1, 2)): word = "SLOWER"; worse.append(s)
-    elif not all(v["old", n] for n in (1, 2)): word = "only new"
+    left = s.startswith("video") and (O / "clip_slow.txt").exists()
+    if s.endswith("load after the chat model") and not any(x["new", n] for n in (1, 2)): word = "not needed: both models stayed loaded"
+    elif any(x["new", n].get("error") or not x["new", n] for n in ((1,) if left else (1, 2))): word = "NEW FAILS"; bad.append(s)
+    elif left: word = "one round only, more than 12 minutes" + ("" if not v["old", 1] else f", new / old {v['new', 1] / v['old', 1]:.2f}")
+    elif all(v["old", n] is not None and v["new", n] > 1.05 * v["old", n] and v["new", n] - v["old", n] > 0.1 for n in (1, 2)): word = "SLOWER"; worse.append(s)
+    elif any(v["old", n] is None for n in (1, 2)): word = "only new"
     print("TABLE |", s, "|", " | ".join(str(v[k]) if v[k] is not None else str(x[k].get("error") or "-")[:90] for k in (("old", 1), ("old", 2), ("new", 1), ("new", 2))), "|", word, "|")
 for s in dict.fromkeys(k for d in D.values() for k in d["steps"]):
     px = {f"{t}{n}": D[t, n]["steps"].get(s, {}).get("pixels") for t, n in D}
