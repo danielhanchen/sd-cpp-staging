@@ -1,0 +1,55 @@
+diff --git a/studio/frontend/tests/search-images.test.ts b/studio/frontend/tests/search-images.test.ts
+index d6434704a72..5ac5527f843 100644
+--- a/studio/frontend/tests/search-images.test.ts
++++ b/studio/frontend/tests/search-images.test.ts
+@@ -26,6 +26,11 @@ import {
+   searchResultText,
+   stripSearchImageTokens,
+ } from "../src/features/chat/search-images/search-images.ts";
++import {
++  contentBlocksToMarkdownBlocks,
++  renderConversationBlocks,
++} from "../src/features/chat/utils/conversation-markdown.ts";
++import { readableSourceMarks } from "../src/lib/source-marks.ts";
+ import { replayTextWithoutClips } from "../src/features/chat/utils/audio-player-tag.ts";
+ import { toolArgText } from "../src/components/assistant-ui/tool-arg-text.ts";
+ import {
+@@ -943,19 +948,27 @@ test("the automatic lookup reads this run's approval level, not the open chat's"
+   assert.match(captured, /\n\s*permissionMode,\n/);
+ });
+ 
+-test("every export path strips the tokens, not just the clipboard", () => {
++test("every export path strips the tokens, not just the clipboard", async () => {
+   // Tokens are renderer markup and must not reach exports or saved sources.
++  const reply = "The rent is due on the 5th 【source:3】.\n\n[[img:0123456789ab]]";
++  const readable = "The rent is due on the 5th [3].";
+   const threadSource = readSrc("components/assistant-ui/thread.tsx");
+-  const exporter = threadSource.slice(
+-    threadSource.indexOf("async function exportMessageMarkdown("),
+-    threadSource.indexOf("const AssistantActionBar"),
+-  );
+-  assert.ok(exporter.length > 0, "exportMessageMarkdown moved");
+-  assert.match(
+-    exporter,
+-    /downloadFile\(\s*(\/\/[^\n]*\n\s*)*stripSearchImageTokens\(content\)/,
+-    "the per-message markdown export must strip the tokens",
+-  );
++  const from = threadSource.indexOf("async function exportMessageMarkdown(");
++  assert.ok(from >= 0, "exportMessageMarkdown moved");
++  const { outputText } = ts.transpileModule(threadSource.slice(from, threadSource.indexOf("\n}\n", from) + 2), {
++    compilerOptions: { target: ts.ScriptTarget.ES2022 },
++  });
++  const files: string[] = [];
++  await new Function(
++    "downloadFile", "readableSourceMarks", "stripSearchImageTokens",
++    `${outputText}; return exportMessageMarkdown;`,
++  )(async (text: string) => files.push(text.trim()), readableSourceMarks, stripSearchImageTokens)(reply);
++  assert.deepEqual(files, [readable], "the per-message markdown export must strip the tokens");
++  // Every other readable export and saved source is made from these blocks.
++  for (const content of [reply, [{ type: "text", text: reply }]]) {
++    const markdown = renderConversationBlocks(contentBlocksToMarkdownBlocks(content));
++    assert.equal(stripSearchImageTokens(markdown).trim(), readable);
++  }
+   assert.match(
+     threadSource,
+     /stripSearchImageTokens\(\s*replySourceMarkdown\(/,
