@@ -1,0 +1,36 @@
+name: Windows script
+on:
+  push:
+    branches: [win-script-*]
+permissions:
+  contents: read
+jobs:
+  rel:
+    runs-on: windows-latest
+    timeout-minutes: 150
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4.4.0
+      - shell: powershell
+        env:
+          HF_HOME: C:\relw\hf
+          CLEAN_HF_HOME: C:\relw\hf
+          REL_SIZE: "256"
+          REL_STEPS: "1"
+          REL_MAX_GB: "12"
+          REL_MIN: "30"
+          PYTHONUTF8: "1"
+        run: |
+          python -m pip install -q huggingface_hub
+          hf download unsloth/FLUX.2-klein-4B-GGUF flux-2-klein-4b-Q3_K_M.gguf --quiet
+          hf download unsloth/Qwen3.5-0.8B-GGUF Qwen3.5-0.8B-UD-Q4_K_XL.gguf --quiet
+          Get-PSDrive C, D
+          python -u kit\rel.py C:\relw\out C:\relw\st 6c838cfb6d023ba9faadf8ed01069d0a1ad0889b 158960de42133e8f5743a8f74cba716f48c830b3 *>&1 | ForEach-Object { "$_" }
+          exit 0
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02  # v4.6.2
+        if: always()
+        with:
+          name: rel
+          path: |
+            C:\relw\out\*.json
+            C:\relw\out\*.png
+            C:\relw\out\*\*.log
