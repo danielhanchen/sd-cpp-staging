@@ -1,0 +1,1917 @@
+diff --git a/studio/backend/core/inference/damaged_files.py b/studio/backend/core/inference/damaged_files.py
+new file mode 100644
+index 00000000000..2b80304f98c
+--- /dev/null
++++ b/studio/backend/core/inference/damaged_files.py
+@@ -0,0 +1,206 @@
++# SPDX-License-Identifier: AGPL-3.0-only
++# Copyright 2026-present the Unsloth AI Inc. team. All rights reserved. See /studio/LICENSE.AGPL-3.0
++
++"""Says in plain words which model file on the disk is cut off or unreadable. Reads headers only, no torch."""
++
++from __future__ import annotations
++
++import json
++import os
++import struct
++import threading
++from pathlib import Path
++from typing import Iterable, Optional
++
++_SAFETENSORS_ERROR = "deserializing header"
++_MAX_HEADER = 128 * 1024 * 1024
++_MAX_FILES_CHECKED = 256
++_SMALLEST_REFUSED = 64
++_SUFFIXES = (".safetensors", ".sft", ".gguf")
++_AGAIN = "Download or copy the file again, then load it."
++
++# GGML type -> (values per block, bytes per block); another type counts as empty, so it is never called cut off.
++_GGML_BLOCKS = {
++    0: (1, 4),
++    1: (1, 2),
++    2: (32, 18),
++    3: (32, 20),
++    6: (32, 22),
++    7: (32, 24),
++    8: (32, 34),
++    10: (256, 84),
++    11: (256, 110),
++    12: (256, 144),
++    13: (256, 176),
++    14: (256, 210),
++    24: (1, 1),
++    25: (1, 2),
++    26: (1, 4),
++    27: (1, 8),
++    28: (1, 8),
++    30: (1, 2),
++}
++
++_CACHE: dict[tuple, Optional[str]] = {}
++_CACHE_LOCK = threading.Lock()
++_CACHE_MAX = 4096
++
++
++class _Unreadable(ValueError):
++    pass
++
++
++def _size(count: int) -> str:
++    value = float(count)
++    for unit in ("bytes", "KB", "MB"):
++        if value < 1000:
++            return f"{value:.0f} {unit}" if unit == "bytes" else f"{value:.1f} {unit}"
++        value /= 1000
++    return f"{value:.1f} GB"
++
++
++def _safetensors_bytes(path: str) -> int:
++    """The exact length: the reader refuses a longer file too."""
++    with open(path, "rb") as f:
++        head = f.read(8)
++        if len(head) < 8:
++            raise _Unreadable
++        (n,) = struct.unpack("<Q", head)
++        if n < 2 or n > _MAX_HEADER:
++            raise _Unreadable
++        raw = f.read(n)
++    if len(raw) < n:
++        # The start of a real header, so the file is cut off, not of another kind.
++        if raw[:1] == b"{":
++            return 8 + n
++        raise _Unreadable
++    try:
++        payload = json.loads(raw.decode("utf-8"))
++        ends = [
++            int(entry["data_offsets"][1]) for key, entry in payload.items() if key != "__metadata__"
++        ]
++    except (AttributeError, IndexError, KeyError, TypeError, ValueError, RecursionError) as exc:
++        raise _Unreadable from exc
++    return 8 + n + max(ends, default = 0)
++
++
++def _gguf_bytes(path: str) -> int:
++    from utils.models.gguf_metadata import (
++        iter_gguf_kv,
++        iter_gguf_tensor_offsets,
++        read_gguf_counts,
++        read_gguf_int,
++    )
++
++    alignment, end = 32, 0
++    with open(path, "rb") as f:
++        try:
++            n_tensors, n_kv = read_gguf_counts(f)
++            for key, vtype in iter_gguf_kv(f, n_kv):
++                if key == "general.alignment" and vtype == 4:
++                    alignment = read_gguf_int(f, vtype) or 32
++            for _name, shape, kind, offset in iter_gguf_tensor_offsets(f, n_tensors):
++                per_block, block_bytes = _GGML_BLOCKS.get(kind, (1, 0))
++                values = 1
++                for dim in shape:
++                    values *= dim
++                end = max(end, offset + values // per_block * block_bytes)
++        except (ValueError, struct.error) as exc:
++            raise _Unreadable from exc
++        start = f.tell()
++    return -(-start // alignment) * alignment + end
++
++
++def _damage(path: str, size: int) -> Optional[str]:
++    name = os.path.basename(path)
++    gguf = path.lower().endswith(".gguf")
++    try:
++        needed = (_gguf_bytes if gguf else _safetensors_bytes)(path)
++    except _Unreadable:
++        kind = "GGUF" if gguf else "safetensors"
++        return (
++            f"'{name}' cannot be read: it is empty, damaged or not a {kind} file, for example a download that "
++            f"stopped or a web page saved under this name. {_AGAIN}"
++        )
++    if size < needed:
++        # Equal after rounding would read as whole.
++        have, want = _size(size), _size(needed)
++        parts = f"only {have} of {want} are here" if have != want else "its end is missing"
++        return f"'{name}' is not complete: {parts}. {_AGAIN}"
++    if size > needed and not gguf:
++        return f"'{name}' is damaged: it is longer than its list of contents says. {_AGAIN}"
++    return None
++
++
++def damaged_file_reason(path: Optional[str]) -> Optional[str]:
++    """None for a whole file, for one of another type, and when nothing can be said about it."""
++    if not path or not str(path).lower().endswith(_SUFFIXES):
++        return None
++    try:
++        from utils.paths.path_utils import file_contents_available_locally
++
++        st = os.stat(path)
++        key = (os.path.realpath(path), st.st_size, st.st_mtime_ns)
++        with _CACHE_LOCK:
++            if key in _CACHE:
++                return _CACHE[key]
++        # Reading a file that waits in the cloud would fetch all of it.
++        if not file_contents_available_locally(str(path)):
++            return None
++        reason = _damage(str(path), st.st_size)
++    except (OSError, MemoryError):
++        return None
++    with _CACHE_LOCK:
++        if len(_CACHE) >= _CACHE_MAX:
++            _CACHE.clear()
++        _CACHE[key] = reason
++    return reason
++
++
++def refuse_damaged_pick(path: str) -> Optional[str]:
++    """Before a load. A file of a few bytes is no model of any kind: its load fails at once and says the same."""
++    try:
++        if os.path.getsize(path) < _SMALLEST_REFUSED:
++            return None
++    except OSError:
++        return None
++    return damaged_file_reason(path)
++
++
++def _model_files(place: str) -> Iterable[str]:
++    root = Path(place).expanduser()
++    if root.is_file():
++        return (str(root),)
++    if not root.is_dir():
++        return ()
++    found: list[str] = []
++    for folder, _dirs, names in os.walk(root):
++        found += [
++            os.path.join(folder, name) for name in sorted(names) if name.lower().endswith(_SUFFIXES)
++        ]
++        if len(found) >= _MAX_FILES_CHECKED:
++            break
++    return found[:_MAX_FILES_CHECKED]
++
++
++def damaged_load_message(exc: BaseException, *places: Optional[str]) -> Optional[str]:
++    """In place of the raw reader error. ``places``: files or folders the load read, the pick first."""
++    for place in places:
++        if place and os.path.isfile(str(place)) and (reason := damaged_file_reason(str(place))):
++            return reason
++    if _SAFETENSORS_ERROR not in str(exc):
++        return None
++    for place in places:
++        if not place:
++            continue
++        try:
++            for path in _model_files(str(place)):
++                reason = damaged_file_reason(path)
++                if reason:
++                    return reason
++        except OSError:
++            continue
++    return (
++        "One of the files of this model is damaged or not complete, so it cannot be loaded. Delete the model and "
++        "download it again."
++    )
+diff --git a/studio/backend/core/inference/diffusion.py b/studio/backend/core/inference/diffusion.py
+index a0198960abb..ba1fa4d0929 100644
+--- a/studio/backend/core/inference/diffusion.py
++++ b/studio/backend/core/inference/diffusion.py
+@@ -53,6 +53,7 @@ from utils.gpu_memory_events import invalidates_gpu_memory as _invalidates_gpu_m
+ from utils.account_context import account_thread, current_account_id
+ from utils.hardware import clear_gpu_cache, lost_card
+ 
++from .damaged_files import damaged_load_message
+ from .diffusion_content import (
+     assert_local_pick_is_dit,
+     content_variant_hint,
+@@ -10152,6 +10153,14 @@ class DiffusionBackend:
+                             exc, had_token = _hf_token_in_play(kwargs.get("hf_token"))
+                         )
+                         or dynamo_partial_init_message(exc)
++                        or damaged_load_message(
++                            exc,
++                            local_pick_file(kwargs.get("repo_id"), kwargs.get("gguf_filename"))
++                            or kwargs.get("repo_id"),
++                            *(kwargs.get("text_encoder_files") or ()),
++                            kwargs.get("vae_file"),
++                            kwargs.get("base_repo"),
++                        )
+                         or str(exc)
+                     )
+                 except Exception:  # noqa: BLE001
+diff --git a/studio/backend/core/inference/diffusion_comfy_components.py b/studio/backend/core/inference/diffusion_comfy_components.py
+index 210f53a201a..0f4acac0bba 100644
+--- a/studio/backend/core/inference/diffusion_comfy_components.py
++++ b/studio/backend/core/inference/diffusion_comfy_components.py
+@@ -1402,6 +1402,13 @@ def hub_repo_ids(
+     return tuple(out)
+ 
+ 
++def _refuse_damaged_file(path: str) -> None:
++    from .damaged_files import refuse_damaged_pick
++    reason = refuse_damaged_pick(path)
++    if reason:
++        raise ComponentFileError(reason)
++
++
+ def validate_component_specs(
+     text_encoder_files: Sequence[str],
+     vae_file: Optional[str],
+@@ -1414,6 +1421,7 @@ def validate_component_specs(
+     for spec in text_encoder_files or ():
+         ref = parse_component_file(spec, model_path = model_path, trusted_repo = trusted_repo)
+         if ref.local_path:
++            _refuse_damaged_file(ref.local_path)
+             header, _ = read_safetensors_header(ref.local_path)
+             keys = weight_keys(header)
+             kind = classify_text_encoder(
+@@ -1433,6 +1441,7 @@ def validate_component_specs(
+             vae_file, model_path = model_path, trusted_repo = trusted_repo, what = "vae_file"
+         )
+         if ref.local_path:
++            _refuse_damaged_file(ref.local_path)
+             header, _ = read_safetensors_header(ref.local_path)
+             if classify_vae(weight_keys(header)) is None:
+                 raise ComponentFileError(f"'{ref.name}' is not a recognised VAE file")
+diff --git a/studio/backend/core/inference/diffusion_content.py b/studio/backend/core/inference/diffusion_content.py
+index dbe32b9f572..3c036c1f338 100644
+--- a/studio/backend/core/inference/diffusion_content.py
++++ b/studio/backend/core/inference/diffusion_content.py
+@@ -213,6 +213,15 @@ def _match_dit(s: dict[str, list[int]]) -> Optional[CheckpointInfo]:
+     keys = s.keys()
+     tops = _tops(keys)
+ 
++    if {"early_stream_modulations", "txt_mode_blocks"} <= tops:
++        # Only the distilled model takes a second time.
++        distilled = bool(tops & {"ref_time_in", "target_timestep_embedder"})
++        return _dit(
++            "flux.3-klein" if distilled else "flux.3-klein-base",
++            f"a FLUX.3 Klein {'' if distilled else 'Base '}diffusion transformer",
++            "comfy" if "emb_in" in tops else "diffusers",
++        )
++
+     if "single_stream_modulation" in tops and "double_stream_modulation_img" in tops:
+         layout = "diffusers" if "x_embedder" in tops else "comfy"
+         width = _dim(s, "img_in.weight") or _dim(s, "x_embedder.weight")
+@@ -670,10 +679,12 @@ def resolve_family_with_content(
+ 
+ def assert_local_pick_is_dit(repo_id: Optional[str], filename: Optional[str], page: str) -> None:
+     """ValueError when a LOCAL pick is not this page's diffusion model. Header-only, before any load."""
++    from .damaged_files import refuse_damaged_pick
++
+     path = local_pick_file(repo_id, filename)
+     if not path:
+         return
+-    message = refusal_for(path, page)
++    message = refusal_for(path, page) or refuse_damaged_pick(path)
+     if message:
+         raise ValueError(message)
+ 
+diff --git a/studio/backend/core/inference/diffusion_lora_files.py b/studio/backend/core/inference/diffusion_lora_files.py
+index e67b7fdad9d..7eb1f3606a0 100644
+--- a/studio/backend/core/inference/diffusion_lora_files.py
++++ b/studio/backend/core/inference/diffusion_lora_files.py
+@@ -1708,7 +1708,9 @@ def _load_flux3(pipe: Any, path: str, name: str) -> None:
+ 
+ def load_adapter(pipe: Any, path: str, name: str, family: Optional[str]) -> None:
+     from . import diffusion_lora_dora as dora
++    from .damaged_files import damaged_file_reason
+     from .diffusion_lora import LoraSelectionError
++
+     try:
+         patched = dora.install()
+         _load_adapter(pipe, path, name, family)
+@@ -1718,6 +1720,9 @@ def load_adapter(pipe: Any, path: str, name: str, family: Optional[str]) -> None
+     except LoraSelectionError:
+         raise
+     except Exception as exc:
++        damaged = damaged_file_reason(path)
++        if damaged:
++            raise LoraSelectionError(damaged) from exc
+         # these families read LoKr and LoRA names themselves and say what is wrong
+         why = None if family in NORMALIZED_FAMILIES else _unusable_kind(path, exc)
+         if why is None:
+diff --git a/studio/backend/core/inference/video.py b/studio/backend/core/inference/video.py
+index 8fd246f3d65..209a81bd13b 100644
+--- a/studio/backend/core/inference/video.py
++++ b/studio/backend/core/inference/video.py
+@@ -11242,9 +11242,20 @@ class VideoBackend:
+             release_pinned_host_memory()
+             from utils.native_path_leases import redact_native_paths
+ 
++            from .damaged_files import damaged_load_message
++            from .diffusion_content import local_pick_file
++
++            repo_id = kwargs.get("repo_id")
++            damaged = damaged_load_message(
++                exc,
++                local_pick_file(repo_id, kwargs.get("gguf_filename")) or repo_id,
++                kwargs.get("base_repo"),
++            )
+             with self._lock:
+                 if self._load_token == token and self._loading is not None:
+-                    self._loading.error = modelscope_missing(exc) or redact_native_paths(str(exc))
++                    self._loading.error = (
++                        modelscope_missing(exc) or damaged or redact_native_paths(str(exc))
++                    )
+                     self._loading.error_code = unified_memory_refusal_code(exc)
+         finally:
+             self._end_int8_check_builds(token)
+diff --git a/studio/backend/hub/schemas/inventory.py b/studio/backend/hub/schemas/inventory.py
+index 584d1b44988..d37dff3d698 100644
+--- a/studio/backend/hub/schemas/inventory.py
++++ b/studio/backend/hub/schemas/inventory.py
+@@ -332,6 +332,12 @@ class LocalModelInfo(BaseModel):
+     audio_tools: Optional[List[str]] = Field(
+         None, description = "audio.cpp only: the Audio page tools this row's files serve"
+     )
++    media_family: Optional[str] = Field(
++        None, description = "Family the Images or Video page would load this row as, e.g. krea-2"
++    )
++    problem: Optional[str] = Field(
++        None, description = "Why this picture or video model cannot run, in words for the person"
++    )
+     base_model: Optional[str] = Field(
+         None,
+         description = "Base model from adapter_config.json when this is an adapter",
+diff --git a/studio/backend/hub/services/models/catalog_classification.py b/studio/backend/hub/services/models/catalog_classification.py
+index 63182f7321e..46936ea670d 100644
+--- a/studio/backend/hub/services/models/catalog_classification.py
++++ b/studio/backend/hub/services/models/catalog_classification.py
+@@ -589,6 +589,10 @@ def _local_model_task(model) -> Optional[str]:
+             return "text-to-speech"
+     except Exception:
+         pass
++    if getattr(model, "artifact_kind", None) == "single_file_checkpoint":
++        from hub.utils.comfy_models import is_unsupported_checkpoint
++        if is_unsupported_checkpoint(Path(path)):
++            return _UNSUPPORTED_DIFFUSION_TASK
+     if not _local_is_diffusers(model):
+         return None
+     try:
+@@ -709,6 +713,68 @@ def _local_model_classification(model) -> tuple[Optional[str], Optional[str]]:
+     return _local_model_classification_for_task(model, _local_model_task(model))
+ 
+ 
++def _unsupported_media_reason(file: Optional[Path], family: Optional[str]) -> str:
++    if family:
++        return "Unsloth knows this model, but cannot run this kind of file of it here."
++    if file is not None:
++        from core.inference import diffusion_content
++        info = diffusion_content.inspect_checkpoint(str(file))
++        if info.role == diffusion_content.ROLE_DIT and not info.family:
++            what = info.what.replace(" (not supported)", "")
++            return f"The file is {what}, which Unsloth cannot run."
++    return "Unsloth does not know this kind of picture or video model, so it cannot run it."
++
++
++def local_media_facts(model, task: Optional[str]) -> tuple[Optional[str], Optional[str]]:
++    """(family, why it cannot run) of a picture or video model of the person's own, as its page would load it."""
++    if model.source == "hf_cache":
++        return None, None
++    if task is None and _is_diffusers_pipeline_dir(Path(model.path)):
++        if not str(model.artifact_kind).startswith("diffusers_"):
++            return None, "Some files of this model are missing. Download or copy its folder again."
++        return None, (
++            "Unsloth cannot tell which model family this folder holds. Choose it under Family on the Images or "
++            "Video page, then pick the folder there."
++        )
++    if task not in (
++        *_LOADABLE_MEDIA_GGUF_TASKS,
++        _UNSUPPORTED_DIFFUSION_TASK,
++    ):
++        return None, None
++    from core.inference.damaged_files import damaged_file_reason
++    from core.inference.diffusion_families import detect_family_for_pick
++    from core.inference.diffusion_local_files import resolve_local_single_file
++
++    path = Path(model.path)
++    folder, name = (path.parent, path.name) if path.is_file() else (path, None)
++    if name is None:
++        if model.model_format == "gguf":
++            # The files of one row are quants of one model.
++            name = next((relative_name(file, folder) for file in _iter_gguf_paths(folder)), None)
++        else:
++            single = resolve_local_single_file(str(folder))
++            damaged = damaged_file_reason(str(folder / single)) if single else None
++            if damaged:
++                return None, damaged
++    file = folder / name if name else None
++    if name and model.model_format != "gguf" and task == _UNSUPPORTED_DIFFUSION_TASK:
++        return None, damaged_file_reason(str(file)) or _unsupported_media_reason(file, None)
++    family = None
++    if task != _VIDEO_GEN_TASK:
++        family = detect_family_for_pick(str(folder), name)
++    if family is None:
++        from core.inference.video import _resolve_load_family
++        family = _resolve_load_family(str(folder), name, None)
++    family = getattr(family, "name", None)
++    if path.is_file():
++        damaged = damaged_file_reason(str(path))
++        if damaged:
++            return family, damaged
++    if task == _UNSUPPORTED_DIFFUSION_TASK:
++        return family, _unsupported_media_reason(file, family)
++    return family, None
++
++
+ def _local_is_diffusers(model) -> bool:
+     model = _local_probe_model(model)
+     try:
+diff --git a/studio/backend/hub/services/models/local_inventory.py b/studio/backend/hub/services/models/local_inventory.py
+index 6a45347d943..15f9bca481c 100644
+--- a/studio/backend/hub/services/models/local_inventory.py
++++ b/studio/backend/hub/services/models/local_inventory.py
+@@ -482,7 +482,7 @@ def loose_diffusion_checkpoint_rows(
+     from hub.utils.comfy_models import loose_diffusion_checkpoints
+ 
+     rows: List[LocalModelInfo] = []
+-    for path in loose_diffusion_checkpoints(folder, entry_limit = entry_limit):
++    for path in loose_diffusion_checkpoints(folder, entry_limit = entry_limit, unsupported = True):
+         if limit is not None and len(rows) >= limit:
+             break
+         try:
+@@ -2196,12 +2196,19 @@ async def list_local_models_response(
+             for model in response.models:
+                 task, audio_type = catalog_classification._local_model_classification(model)
+                 workflows = catalog_classification.local_audio_workflows(model, audio_type)
++                try:
++                    family, problem = catalog_classification.local_media_facts(model, task)
++                except Exception as e:  # noqa: BLE001 -- the row is listed without them
++                    logger.warning("Could not read a local media model: %s", scrub_paths(e))
++                    family = problem = None
+                 models.append(
+                     model.model_copy(
+                         update = {
+                             "task": task,
+                             "audio_type": audio_type,
+                             "audio_tools": catalog_classification.local_audio_tools(model, task),
++                            "media_family": family,
++                            "problem": problem,
+                             **({"audio_workflows": workflows} if workflows else {}),
+                         }
+                     )
+diff --git a/studio/backend/hub/utils/comfy_models.py b/studio/backend/hub/utils/comfy_models.py
+index 4f590282147..551eac80372 100644
+--- a/studio/backend/hub/utils/comfy_models.py
++++ b/studio/backend/hub/utils/comfy_models.py
+@@ -299,7 +299,13 @@ def is_loose_checkpoint_candidate(path: Path) -> bool:
+     return True
+ 
+ 
+-def loose_diffusion_checkpoints(folder: Path, *, entry_limit: Optional[int] = None) -> list[Path]:
++def loose_diffusion_checkpoints(
++    folder: Path,
++    *,
++    entry_limit: Optional[int] = None,
++    unsupported: bool = False,
++) -> list[Path]:
++    """``unsupported``: also the picture and video models that no family of Unsloth covers, which a listing explains."""
+     try:
+         for marker in (
+             "config.json",
+@@ -333,13 +339,19 @@ def loose_diffusion_checkpoints(folder: Path, *, entry_limit: Optional[int] = No
+     offered = []
+     for path in sorted(files):
+         try:
+-            if _offer_loose_checkpoint(path):
++            if _offer_loose_checkpoint(path) or (unsupported and is_unsupported_checkpoint(path)):
+                 offered.append(path)
+         except Exception:  # noqa: BLE001 - an unreadable header is not a listing failure
+             continue
+     return offered
+ 
+ 
++def is_unsupported_checkpoint(path: Path) -> bool:
++    from core.inference import diffusion_content
++    info = diffusion_content.inspect_checkpoint(str(path))
++    return info.role == diffusion_content.ROLE_DIT and not info.family
++
++
+ def _single_file_loadable(image_fam, video_fam, filename: str) -> bool:
+     """Mirrors the loaders' single-file refusals; keep in sync."""
+     if image_fam is not None:
+diff --git a/studio/backend/tests/conftest.py b/studio/backend/tests/conftest.py
+index acaa0d421f7..165734a4355 100644
+--- a/studio/backend/tests/conftest.py
++++ b/studio/backend/tests/conftest.py
+@@ -1908,3 +1908,10 @@ def _fresh_remote_image_cache(monkeypatch):
+     if route is not None and hasattr(route, "_REMOTE_IMAGE_CACHE"):
+         monkeypatch.setattr(route, "_REMOTE_IMAGE_CACHE", collections.OrderedDict())
+         monkeypatch.setattr(route, "_remote_image_cache_chars", 0)
++
++
++@pytest.fixture
++def stand_in_model_files(monkeypatch):
++    """For tests whose model files are a header or a few bytes, which a load refuses as cut off."""
++    from core.inference import damaged_files
++    monkeypatch.setattr(damaged_files, "damaged_file_reason", lambda path: None)
+diff --git a/studio/backend/tests/test_comfy_file_detection.py b/studio/backend/tests/test_comfy_file_detection.py
+index bd77588b816..e9a5624f607 100644
+--- a/studio/backend/tests/test_comfy_file_detection.py
++++ b/studio/backend/tests/test_comfy_file_detection.py
+@@ -349,7 +349,7 @@ def test_name_veto_is_not_revived_by_content(tmp_path):
+ 
+ 
+ def test_unreadable_or_unknown_header_keeps_the_name_verdict(tmp_path):
+-    (tmp_path / "flux1-dev-broken.safetensors").write_bytes(b"\x00" * 4)
++    (tmp_path / "flux1-dev-broken.safetensors").write_bytes(b"\x00" * 400)
+     _write_safetensors(tmp_path / "flux1-dev-odd.safetensors", {"foo.weight": [4, 4]})
+     assert (
+         dc.inspect_checkpoint(str(tmp_path / "flux1-dev-broken.safetensors")).role
+@@ -358,7 +358,9 @@ def test_unreadable_or_unknown_header_keeps_the_name_verdict(tmp_path):
+     assert dc.offer_as_dit(str(tmp_path / "flux1-dev-odd.safetensors"))
+     for name in ("flux1-dev-broken.safetensors", "flux1-dev-odd.safetensors"):
+         assert df.detect_family_for_pick(str(tmp_path), name).name == "flux.1"
+-        dc.assert_local_pick_is_dit(str(tmp_path), name, "image")
++    dc.assert_local_pick_is_dit(str(tmp_path), "flux1-dev-odd.safetensors", "image")
++    with pytest.raises(ValueError, match = "cannot be read"):
++        dc.assert_local_pick_is_dit(str(tmp_path), "flux1-dev-broken.safetensors", "image")
+ 
+ 
+ def test_remote_and_override_picks_are_untouched(tmp_path):
+diff --git a/studio/backend/tests/test_comfy_scan_folders.py b/studio/backend/tests/test_comfy_scan_folders.py
+index 297f34dbefc..183048c0752 100644
+--- a/studio/backend/tests/test_comfy_scan_folders.py
++++ b/studio/backend/tests/test_comfy_scan_folders.py
+@@ -123,6 +123,10 @@ _EXPECTED_DIT_FILES = {
+ }
+ 
+ 
++# Listed with the reason why it cannot run; no page offers it.
++_LISTED_FILES = _EXPECTED_DIT_FILES | {"unsupported_arch_dit.safetensors"}
++
++
+ def test_loose_checkpoints_keep_only_offered_whole_files(tmp_path):
+     _comfy_diffusion_folder(tmp_path)
+     names = {p.name for p in comfy_models.loose_diffusion_checkpoints(tmp_path)}
+@@ -154,8 +158,8 @@ def test_hub_scan_lists_each_dit_file_of_a_multi_file_folder(tmp_path):
+     _comfy_diffusion_folder(tmp_path)
+     rows = _rows_by_name(local_inventory._scan_custom_folder(tmp_path))
+     files = {name for name in rows if name.endswith(".safetensors")}
+-    assert files == _EXPECTED_DIT_FILES
+-    for name in _EXPECTED_DIT_FILES:
++    assert files == _LISTED_FILES
++    for name in _LISTED_FILES:
+         row = rows[name]
+         assert row.artifact_kind == "single_file_checkpoint"
+         assert row.load_id == str(tmp_path / name)
+@@ -298,7 +302,7 @@ def test_an_install_in_a_denied_location_keeps_only_its_own_yaml_folders(tmp_pat
+     assert layout.vae_dirs == ()
+ 
+ 
+-_COMFY_FILES = _EXPECTED_DIT_FILES | {
++_COMFY_FILES = _LISTED_FILES | {
+     "wan2.2_ti2v_5B_fp16.safetensors",
+     "flux1-schnell-fp8.safetensors",
+ }
+diff --git a/studio/backend/tests/test_diffusion_backend.py b/studio/backend/tests/test_diffusion_backend.py
+index 70b28c259fd..502d1312e30 100644
+--- a/studio/backend/tests/test_diffusion_backend.py
++++ b/studio/backend/tests/test_diffusion_backend.py
+@@ -18,6 +18,8 @@ from pathlib import Path
+ 
+ import pytest
+ 
++pytestmark = pytest.mark.usefixtures("stand_in_model_files")
++
+ # A sibling test may put this directory on sys.path and import this file top-level.
+ try:
+     from ._sparse_file import extend_sparse
+diff --git a/studio/backend/tests/test_diffusion_cache_root_change_offline.py b/studio/backend/tests/test_diffusion_cache_root_change_offline.py
+index 98e7512cd3e..52d53d9b6d0 100644
+--- a/studio/backend/tests/test_diffusion_cache_root_change_offline.py
++++ b/studio/backend/tests/test_diffusion_cache_root_change_offline.py
+@@ -8,6 +8,8 @@ from types import SimpleNamespace
+ import pytest
+ import torch
+ 
++pytestmark = pytest.mark.usefixtures("stand_in_model_files")
++
+ diffusers = pytest.importorskip("diffusers")
+ transformers = pytest.importorskip("transformers")
+ 
+diff --git a/studio/backend/tests/test_own_media_files.py b/studio/backend/tests/test_own_media_files.py
+new file mode 100644
+index 00000000000..60ee7686a50
+--- /dev/null
++++ b/studio/backend/tests/test_own_media_files.py
+@@ -0,0 +1,291 @@
++# SPDX-License-Identifier: AGPL-3.0-only
++# Copyright 2026-present the Unsloth AI Inc. team. All rights reserved. See /studio/LICENSE.AGPL-3.0
++
++"""What the On Device list says about a person's own picture and video files, and what a load says about a damaged one."""
++
++import asyncio
++import json
++import struct
++from pathlib import Path
++
++import pytest
++
++from core.inference import damaged_files as damaged
++from core.inference import diffusion_content as dc
++from core.inference.diffusion_comfy_components import ComponentFileError, validate_component_specs
++from hub.services.models import local_inventory as inventory
++from hub.utils import comfy_models
++
++_HEADERS = json.loads(
++    (Path(__file__).parent / "fixtures" / "comfy_checkpoint_headers.json").read_text(
++        encoding = "utf-8"
++    )
++)
++_KREA2 = "Comfy-Org/Krea-2/diffusion_models/krea2_turbo_bf16.safetensors"
++_WAN = "Comfy-Org/Wan_2.2_ComfyUI_Repackaged/split_files/diffusion_models/wan2.2_ti2v_5B_fp16.safetensors"
++_WAN_I2V = "Comfy-Org/Wan_2.2_ComfyUI_Repackaged/split_files/diffusion_models/wan2.2_i2v_high_noise_14B_fp16.safetensors"
++_FAMILIES = {
++    "a": ("Comfy-Org/flux1-dev/flux1-dev.safetensors", "text-to-image", "flux.1"),
++    "b": (
++        "Comfy-Org/flux2-dev/split_files/diffusion_models/flux2_dev_fp8mixed.safetensors",
++        "text-to-image",
++        "flux.2-dev",
++    ),
++    "c": (
++        "Comfy-Org/Qwen-Image_ComfyUI/split_files/diffusion_models/qwen_image_bf16.safetensors",
++        "text-to-image",
++        "qwen-image",
++    ),
++    "d": (
++        "Comfy-Org/z_image_turbo/split_files/diffusion_models/z_image_turbo_bf16.safetensors",
++        "text-to-image",
++        "z-image",
++    ),
++    "e": (_KREA2, "text-to-image", "krea-2"),
++    "f": (_WAN, "text-to-video", "wan2.2-ti2v-5b"),
++    "g": ("Lightricks/LTX-2.3/ltx-2.3-22b-dev.safetensors", "text-to-video", "ltx-2"),
++}
++
++
++def _shapes(key: str) -> dict:
++    row = _HEADERS[key]
++    return row.get("shapes") or row
++
++
++def _safetensors(path: Path, shapes: dict) -> Path:
++    """Whole for the reader: every tensor is there, as one byte each."""
++    header = {
++        name: {"dtype": "BF16", "shape": shape, "data_offsets": [i, i + 1]}
++        for i, (name, shape) in enumerate(shapes.items())
++    }
++    raw = json.dumps(header).encode()
++    path.parent.mkdir(parents = True, exist_ok = True)
++    path.write_bytes(struct.pack("<Q", len(raw)) + raw + b"\0" * len(shapes))
++    return path
++
++
++def _gguf(
++    path: Path,
++    arch: str,
++    shapes: dict,
++    alignment: int = 32,
++) -> Path:
++    def text(value: str) -> bytes:
++        return struct.pack("<Q", len(value)) + value.encode()
++
++    out = struct.pack("<IIQQ", 0x46554747, 3, len(shapes), 2)
++    out += text("general.architecture") + struct.pack("<I", 8) + text(arch)
++    out += text("general.alignment") + struct.pack("<II", 4, alignment)
++    at = 0
++    for name, shape in shapes.items():
++        out += text(name) + struct.pack("<I", len(shape))
++        out += struct.pack(f"<{len(shape)}Q", *reversed(shape)) + struct.pack("<IQ", 0, at)
++        size = 4
++        for dim in shape:
++            size *= dim
++        at += -(-size // alignment) * alignment
++    out += b"\0" * (-len(out) % alignment)
++    path.parent.mkdir(parents = True, exist_ok = True)
++    path.write_bytes(out + b"\0" * at)
++    return path
++
++
++def _cut(path: Path, keep: float = 0.5) -> Path:
++    raw = path.read_bytes()
++    path.write_bytes(raw[: int(len(raw) * keep)])
++    return path
++
++
++@pytest.fixture
++def listed(tmp_path, monkeypatch):
++    files = tmp_path / "files"
++    files.mkdir()
++    empty = tmp_path / "empty"
++    empty.mkdir()
++    sources = inventory._LocalInventorySources(empty, empty, empty, (), (), (), (), ())
++
++    async def folders():
++        return [{"path": str(files)}]
++
++    monkeypatch.setattr(inventory, "_load_custom_folders", folders)
++
++    def rows() -> dict:
++        response = asyncio.run(inventory.list_local_models_response(str(empty), sources = sources))
++        return {Path(row.path).name: row for row in response.models}
++
++    return files, rows
++
++
++def test_each_own_file_states_its_kind_its_family_and_its_size(listed):
++    files, rows = listed
++    for name, (key, _task, _family) in _FAMILIES.items():
++        _safetensors(files / f"my-{name}.safetensors", _shapes(key))
++    _gguf(files / "my-h-Q8_0.gguf", "krea2", {"x.weight": [4, 32]})
++    found = rows()
++    for name, (_key, task, family) in _FAMILIES.items():
++        row = found[f"my-{name}.safetensors"]
++        assert (row.task, row.media_family, row.problem) == (task, family, None)
++        assert row.size_bytes == (files / f"my-{name}.safetensors").stat().st_size
++    row = found["my-h-Q8_0.gguf"]
++    assert (row.task, row.media_family, row.problem) == ("text-to-image", "krea-2", None)
++
++
++@pytest.mark.parametrize(
++    "extra, family",
++    [
++        (["ref_time_in.in_layer.weight"], "flux.3-klein"),
++        (["target_timestep_embedder.linear_1.weight"], "flux.3-klein"),
++        ([], "flux.3-klein-base"),
++    ],
++)
++def test_a_renamed_flux3_file_is_known_by_its_tensors(listed, extra, family):
++    files, rows = listed
++    keys = [
++        "content_mode_blocks.image.0.attn_out.weight",
++        "early_stream_modulations.image.linear.weight",
++        "txt_mode_blocks.0.attn_out.weight",
++        "single_stream_modulations.0.linear.weight",
++        "emb_in.image.weight",
++        "time_in.in_layer.weight",
++        *extra,
++    ]
++    shapes = {key: [4, 32] for key in keys}
++    _safetensors(files / "my-mix.safetensors", shapes)
++    # Its architecture is only "flux", which was read as FLUX.1.
++    _gguf(files / "my-mix-Q8_0.gguf", "flux", shapes)
++    found = rows()
++    for name in ("my-mix.safetensors", "my-mix-Q8_0.gguf"):
++        assert (found[name].task, found[name].media_family) == ("text-to-image", family)
++
++
++def test_a_damaged_own_file_says_so_in_the_list(listed):
++    files, rows = listed
++    _safetensors(files / "cut-in-data.safetensors", _shapes(_KREA2))
++    raw = (files / "cut-in-data.safetensors").read_bytes()
++    (files / "cut-in-data.safetensors").write_bytes(raw[:-10])
++    _cut(_gguf(files / "cut-Q8_0.gguf", "krea2", {"x.weight": [4, 32]}), 0.9)
++    (files / "krea2-page.safetensors").write_bytes(b"<!DOCTYPE html>" * 40)
++    found = rows()
++    for name in ("cut-in-data.safetensors", "cut-Q8_0.gguf", "krea2-page.safetensors"):
++        row = found[name]
++        assert row.task == "text-to-image" and row.media_family == "krea-2"
++        assert f"'{name}'" in row.problem and "Download or copy the file again" in row.problem
++        assert str(files) not in row.problem
++
++
++def test_a_model_of_no_known_family_is_listed_with_the_reason(listed):
++    files, rows = listed
++    _safetensors(files / "strange.safetensors", _shapes(_WAN_I2V))
++    # A family in the name does not make it loadable.
++    _safetensors(files / "flux1-dev-mix.safetensors", _shapes(_WAN_I2V))
++    _gguf(files / "strange-Q8_0.gguf", "sd3", {"x.weight": [4, 32]})
++    found = rows()
++    for name in ("strange.safetensors", "flux1-dev-mix.safetensors", "strange-Q8_0.gguf"):
++        row = found[name]
++        assert row.task == "image-diffusion-unsupported"
++        assert "cannot run" in row.problem
++    # What the loaders offer stays as it was.
++    assert comfy_models.loose_diffusion_checkpoints(files) == []
++
++
++def test_a_pipeline_folder_of_no_known_family_says_where_to_name_it(listed):
++    files, rows = listed
++    folder = files / "my-pipeline"
++    (folder / "transformer").mkdir(parents = True)
++    (folder / "model_index.json").write_text(
++        json.dumps({"_class_name": "MyPipeline", "transformer": ["diffusers", "MyTransformer"]})
++    )
++    _safetensors(folder / "transformer" / "diffusion_pytorch_model.safetensors", {"a": [1]})
++    row = rows()["my-pipeline"]
++    assert row.task is None and row.media_family is None
++    assert "are missing" in row.problem
++    (folder / "transformer" / "config.json").write_text("{}")
++    assert "under Family" in rows()["my-pipeline"].problem
++
++
++def test_loras_encoders_and_chat_models_get_no_media_row(listed):
++    files, rows = listed
++    lora = next(key for key in sorted(_HEADERS) if "/loras/" in key)
++    _safetensors(files / "my-style.safetensors", _shapes(lora))
++    encoder = next(key for key in sorted(_HEADERS) if "/text_encoders/" in key)
++    _safetensors(files / "my-encoder.safetensors", _shapes(encoder))
++    _gguf(files / "chat-Q8_0.gguf", "llama", {"token_embd.weight": [4, 32]})
++    found = rows()
++    assert set(found) == {"chat-Q8_0.gguf"}
++    row = found["chat-Q8_0.gguf"]
++    assert (row.task, row.media_family, row.problem) == ("text-generation", None, None)
++
++
++@pytest.mark.parametrize("alignment", [32, 64])
++def test_a_whole_gguf_is_never_called_damaged(tmp_path, alignment):
++    shapes = {"a": [3, 5], "b": [7], "c": [2, 2, 9]}
++    whole = _gguf(tmp_path / "whole.gguf", "krea2", shapes, alignment)
++    assert damaged.damaged_file_reason(str(whole)) is None
++    # Padding after the last tensor is optional.
++    raw = whole.read_bytes()
++    padding = -(2 * 2 * 9 * 4) % alignment
++    whole.write_bytes(raw[: len(raw) - padding])
++    assert damaged.damaged_file_reason(str(whole)) is None
++    whole.write_bytes(raw[: len(raw) - padding - 1])
++    assert "not complete" in damaged.damaged_file_reason(str(whole))
++
++
++def test_the_size_check_agrees_with_the_safetensors_reader(tmp_path):
++    torch = pytest.importorskip("torch")
++    from safetensors import safe_open
++    from safetensors.torch import save_file
++
++    path = tmp_path / "own.safetensors"
++    save_file({"a": torch.zeros(3, 5), "b": torch.zeros(7, dtype = torch.float16)}, str(path))
++    raw = path.read_bytes()
++    cases = [raw, raw[:-1], raw + b"\0", raw[:20], raw[:4], b"", b"<!DOCTYPE html>" * 9]
++    for i, data in enumerate(cases):
++        file = tmp_path / f"case-{i}.safetensors"
++        file.write_bytes(data)
++        try:
++            with safe_open(str(file), framework = "pt") as handle:
++                handle.keys()
++            opens = True
++        except Exception:  # noqa: BLE001 - any refusal
++            opens = False
++        assert (damaged.damaged_file_reason(str(file)) is None) is opens, i
++
++
++def test_a_damaged_pick_is_refused_before_the_load_in_plain_words(tmp_path):
++    _cut(_safetensors(tmp_path / "cut.safetensors", _shapes(_KREA2)), 0.99999)
++    with pytest.raises(ValueError, match = r"'cut\.safetensors' is not complete") as caught:
++        dc.assert_local_pick_is_dit(str(tmp_path), "cut.safetensors", "image")
++    assert "deserializing" not in str(caught.value)
++    with pytest.raises(ComponentFileError, match = r"'cut\.safetensors' is not complete"):
++        validate_component_specs([str(tmp_path / "cut.safetensors")], None, model_path = None)
++
++
++def test_a_failed_load_names_the_damaged_file(tmp_path):
++    raw = RuntimeError(
++        "Error while deserializing header: incomplete metadata, file not fully covered"
++    )
++    folder = tmp_path / "pipeline"
++    _safetensors(folder / "vae" / "good.safetensors", {"a": [1]})
++    _cut(_safetensors(folder / "transformer" / "bad.safetensors", {"a": [1], "b": [2]}), 0.99)
++    assert "'bad.safetensors'" in damaged.damaged_load_message(raw, None, str(folder))
++    # A file of the Hub cache is not named, but the message is still plain.
++    assert "download it again" in damaged.damaged_load_message(raw, "org/model")
++    assert damaged.damaged_load_message(RuntimeError("out of memory"), str(folder)) is None
++    # The picked file itself is named whatever its reader said.
++    (tmp_path / "empty.gguf").write_bytes(b"")
++    said = damaged.damaged_load_message(RuntimeError("bad magic"), str(tmp_path / "empty.gguf"))
++    assert "'empty.gguf' cannot be read" in said
++
++
++def test_a_damaged_lora_is_named_in_plain_words(tmp_path, monkeypatch):
++    pytest.importorskip("torch")
++    from core.inference import diffusion_lora_files as lora_files
++    from core.inference.diffusion_lora import LoraSelectionError
++
++    def raw(*_args):
++        raise RuntimeError("Error while deserializing header: incomplete metadata")
++
++    monkeypatch.setattr(lora_files, "_load_adapter", raw)
++    path = _cut(_safetensors(tmp_path / "my-style.safetensors", {"a": [1], "b": [2]}), 0.99)
++    with pytest.raises(LoraSelectionError, match = r"'my-style\.safetensors' is not complete"):
++        lora_files.load_adapter(object(), str(path), "my-style", "krea-2")
+diff --git a/studio/backend/tests/test_sdxl_whole_pipeline_gguf.py b/studio/backend/tests/test_sdxl_whole_pipeline_gguf.py
+index e3de7dc2d6e..dbf3ed9d070 100644
+--- a/studio/backend/tests/test_sdxl_whole_pipeline_gguf.py
++++ b/studio/backend/tests/test_sdxl_whole_pipeline_gguf.py
+@@ -15,6 +15,8 @@ from core.inference import diffusion_content as dc
+ from core.inference import diffusion_families as df
+ from hub.services.models import catalog_classification as cc
+ 
++pytestmark = pytest.mark.usefixtures("stand_in_model_files")
++
+ _FIXTURE = json.loads(
+     (Path(__file__).parent / "fixtures" / "sdxl_whole_pipeline_gguf_header.json").read_text(
+         encoding = "utf-8"
+diff --git a/studio/backend/tests/test_video_gguf_lora.py b/studio/backend/tests/test_video_gguf_lora.py
+index 66aba28296b..81fbbdbcee0 100644
+--- a/studio/backend/tests/test_video_gguf_lora.py
++++ b/studio/backend/tests/test_video_gguf_lora.py
+@@ -12,6 +12,8 @@ from pathlib import Path
+ 
+ import pytest
+ 
++pytestmark = pytest.mark.usefixtures("stand_in_model_files")
++
+ torch = pytest.importorskip("torch")
+ diffusers = pytest.importorskip("diffusers")
+ gguf = pytest.importorskip("gguf")
+diff --git a/studio/backend/tests/test_video_ltx25_connectors_linux_staged.py b/studio/backend/tests/test_video_ltx25_connectors_linux_staged.py
+index 8aa83ff10e4..132a7da68fd 100644
+--- a/studio/backend/tests/test_video_ltx25_connectors_linux_staged.py
++++ b/studio/backend/tests/test_video_ltx25_connectors_linux_staged.py
+@@ -10,6 +10,8 @@ from types import SimpleNamespace
+ 
+ import pytest
+ 
++pytestmark = pytest.mark.usefixtures("stand_in_model_files")
++
+ torch = pytest.importorskip("torch")
+ connectors_mod = pytest.importorskip("diffusers.pipelines.ltx2.connectors")
+ 
+diff --git a/studio/backend/tests/test_video_wan21_families.py b/studio/backend/tests/test_video_wan21_families.py
+index a8b1e666708..0f9511b81fb 100644
+--- a/studio/backend/tests/test_video_wan21_families.py
++++ b/studio/backend/tests/test_video_wan21_families.py
+@@ -14,6 +14,8 @@ import pytest
+ from core.inference import diffusion_content as dc
+ from core.inference import video_families as vf
+ 
++pytestmark = pytest.mark.usefixtures("stand_in_model_files")
++
+ _HEADERS = json.loads(
+     (Path(__file__).parent / "fixtures" / "wan21_checkpoint_headers.json").read_text(
+         encoding = "utf-8"
+diff --git a/studio/backend/utils/models/gguf_metadata.py b/studio/backend/utils/models/gguf_metadata.py
+index 4f30ad1c8c9..e39088265fe 100644
+--- a/studio/backend/utils/models/gguf_metadata.py
++++ b/studio/backend/utils/models/gguf_metadata.py
+@@ -497,7 +497,10 @@ def iter_gguf_kv(f, kv_count: int) -> Iterator[Tuple[str, int]]:
+             raise ValueError(f"cannot skip GGUF value type {vtype}")
+ 
+ 
+-def iter_gguf_tensors(f, tensor_count: int) -> Iterator[Tuple[bytes, Tuple[int, ...], int]]:
++def iter_gguf_tensor_offsets(
++    f, tensor_count: int
++) -> Iterator[Tuple[bytes, Tuple[int, ...], int, int]]:
++    """Yield ``(name, shape, GGML type, offset in the tensor data)``."""
+     if tensor_count > _MAX_COUNT:
+         raise ValueError(f"GGUF with {tensor_count} tensors")
+     for _ in range(tensor_count):
+@@ -505,8 +508,13 @@ def iter_gguf_tensors(f, tensor_count: int) -> Iterator[Tuple[bytes, Tuple[int,
+         (n_dims,) = _unpack(f, "<I")
+         if n_dims > 16:
+             raise ValueError(f"GGUF tensor with {n_dims} dimensions")
+-        *dims, ggml_type, _offset = _unpack(f, f"<{n_dims}QIQ")
+-        yield name, tuple(dims), ggml_type
++        *dims, ggml_type, offset = _unpack(f, f"<{n_dims}QIQ")
++        yield name, tuple(dims), ggml_type, offset
++
++
++def iter_gguf_tensors(f, tensor_count: int) -> Iterator[Tuple[bytes, Tuple[int, ...], int]]:
++    for name, dims, ggml_type, _offset in iter_gguf_tensor_offsets(f, tensor_count):
++        yield name, dims, ggml_type
+ 
+ 
+ def _parse_gguf_has_tensor(path: str, matches: Callable[[bytes], bool]) -> Optional[bool]:
+diff --git a/studio/frontend/src/features/audio/hooks/use-audio-handoff.ts b/studio/frontend/src/features/audio/hooks/use-audio-handoff.ts
+index 340ce747d82..bfe8315bca3 100644
+--- a/studio/frontend/src/features/audio/hooks/use-audio-handoff.ts
++++ b/studio/frontend/src/features/audio/hooks/use-audio-handoff.ts
+@@ -4,6 +4,7 @@
+ import { useEffect, useRef } from "react";
+ import { translate } from "@/i18n";
+ import { confirmLinkedModel, modelLinkedFromOutside } from "@/lib/linked-model-arrival";
++import { takeMediaPick, useHandedMediaPick } from "@/lib/media-pick-handoff";
+ import { toast } from "@/lib/toast";
+ import { useNavigate, useSearch } from "@tanstack/react-router";
+ import {
+@@ -168,6 +169,39 @@ export function useAudioHandoff({
+     openAddress,
+   ]);
+ 
++  // A model of the person's own, picked on the Hub page.
++  const handedPick = useHandedMediaPick("audio");
++  useEffect(() => {
++    if (!(active && routeResolved && handedPick)) return;
++    if (!takeMediaPick(handedPick)) return;
++    const { id, meta, audioTools } = handedPick;
++    const workflow = audioWorkflowForPick({
++      id,
++      task: meta.pipelineTag,
++      audioType: meta.audioType,
++      audioTools,
++    });
++    if (busyRef.current !== null || (workflow !== null && !openAddress(workflow, id))) {
++      toast.info("Audio is busy", {
++        description: "Wait until it is done, then choose Run again.",
++      });
++      return;
++    }
++    void handleModelSelect(id, meta);
++    const settled = workflow ?? committedWorkflow;
++    lastSyncedWorkflow.current = settled;
++    void navigateSelf({ to: "/audio", search: { workflow: settled }, replace: true });
++  }, [
++    active,
++    routeResolved,
++    handedPick,
++    busyRef,
++    committedWorkflow,
++    handleModelSelect,
++    navigateSelf,
++    openAddress,
++  ]);
++
+   // A counter, not cleanup: clearing the query must not cancel its own lookup.
+   const routedItem = active ? routeSearch.item : undefined;
+   const routedLookup = useRef(0);
+diff --git a/studio/frontend/src/features/hub/catalog/local-on-device-card.tsx b/studio/frontend/src/features/hub/catalog/local-on-device-card.tsx
+index a10f7c4d548..574c1f9f88e 100644
+--- a/studio/frontend/src/features/hub/catalog/local-on-device-card.tsx
++++ b/studio/frontend/src/features/hub/catalog/local-on-device-card.tsx
+@@ -97,6 +97,9 @@ interface LocalOnDeviceCardProps {
+   sourceLabel: string;
+   source: LocalModelInfo["source"];
+   path: string;
++  sizeBytes?: number | null;
++  /** Why this model cannot run, in place of its Run button. */
++  problem?: string | null;
+   isStrataPle?: boolean;
+   /** False for media GGUFs: they run through the media planner, so the KV estimate is wrong. */
+   showMemoryBar?: boolean;
+@@ -252,6 +255,8 @@ export function LocalOnDeviceCard({
+   sourceLabel,
+   source,
+   path,
++  sizeBytes,
++  problem,
+   isStrataPle,
+   showMemoryBar = true,
+   isGguf,
+@@ -515,7 +520,8 @@ export function LocalOnDeviceCard({
+         ? formatAdapterLabel(adapterType, trainingMethod)
+         : modelFormat === "checkpoint"
+           ? "Checkpoint"
+-          : modelFormat === "safetensors"
++          : modelFormat === "safetensors" ||
++              path.toLowerCase().endsWith(".safetensors")
+             ? "Safetensors"
+             : "Model";
+   const formatTone =
+@@ -561,6 +567,16 @@ export function LocalOnDeviceCard({
+           </span>
+         </div>
+       )}
++      {problem && (
++        <div className="flex items-start gap-2 rounded-lg border border-amber-500/20 bg-amber-500/8 px-3 py-2 text-ui-12 leading-5 text-amber-700 dark:text-amber-300">
++          <HugeiconsIcon
++            icon={Alert02Icon}
++            strokeWidth={1.75}
++            className="mt-[1px] size-3.5 shrink-0"
++          />
++          <span className="min-w-0 break-words">{problem}</span>
++        </div>
++      )}
+       <div className="hub-download-card">
+         <div className="group/dl flex items-center">
+           <div
+@@ -795,6 +811,11 @@ export function LocalOnDeviceCard({
+                     </PopoverContent>
+                   </Popover>
+                 )}
++                {!needsVariantSelection && Boolean(sizeBytes) && (
++                  <span className="shrink-0 tabular-nums">
++                    {formatBytes(sizeBytes ?? 0)}
++                  </span>
++                )}
+                 {source !== "hf_cache" && (
+                   <span className="truncate text-muted-foreground/85">
+                     {sourceLabel}
+diff --git a/studio/frontend/src/features/hub/catalog/model-inspector.tsx b/studio/frontend/src/features/hub/catalog/model-inspector.tsx
+index f8765d7ccb7..131146dc63d 100644
+--- a/studio/frontend/src/features/hub/catalog/model-inspector.tsx
++++ b/studio/frontend/src/features/hub/catalog/model-inspector.tsx
+@@ -26,6 +26,7 @@ import {
+ } from "@/features/hub/lib/format";
+ import { useHfTokenStore } from "@/features/hub/stores/hf-token-store";
+ import { taskForMediaPick } from "@/features/model-picker/components/model-selector/audio-picker-policy";
++import { familyLabel } from "@/features/model-picker/components/model-selector/family-override";
+ import { Tick02Icon } from "@/lib/tick-icon";
+ import { cn, formatCompact } from "@/lib/utils";
+ import {
+@@ -67,6 +68,7 @@ import {
+   hubSelectionRunsInChat,
+   isEmbeddingOnly,
+   isHubModelRunEligible,
++  ownFileProblem,
+ } from "../lib/model-run-selection";
+ import {
+   fp8MayRunDequantized,
+@@ -76,6 +78,7 @@ import {
+ } from "../lib/format-filters";
+ import { audioCppHubPath, isAudioCppFolderId } from "../../audio/audio-cpp-catalog";
+ import { useHubPageUrl } from "../lib/hub-page-url";
++import { shownTaskTag } from "../lib/own-media-model";
+ import { studioPageForTask } from "../lib/unsloth-support";
+ import {
+   formatLibrary,
+@@ -688,7 +691,8 @@ export const ModelInspector = memo(function ModelInspector({
+     ) : (
+       "Downloads"
+     );
+-  const taskLabel = formatPipelineTag(model.pipelineTag) ?? "General";
++  const taskTag = shownTaskTag(model);
++  const taskLabel = formatPipelineTag(taskTag) ?? "General";
+   const licenseLabel = model.license ?? "N/A";
+   const baseModelSearchTerm = model.baseModelHubId ?? model.baseModel ?? null;
+   const paramsLabel = model.totalParams
+@@ -797,13 +801,18 @@ export const ModelInspector = memo(function ModelInspector({
+           {!isDataset && (
+             <span className="inline-flex h-6 items-center gap-1.5 rounded-full bg-muted px-2.5 text-ui-11p5 font-medium text-foreground dark:bg-[rgb(255_255_255_/_calc(0.04*var(--contrast-wash-gain,1)))]">
+               <HugeiconsIcon
+-                icon={TASK_ICONS[model.pipelineTag ?? ""] ?? CubeIcon}
++                icon={TASK_ICONS[taskTag ?? ""] ?? CubeIcon}
+                 strokeWidth={1.75}
+                 className="size-3 text-muted-foreground"
+               />
+               {taskLabel}
+             </span>
+           )}
++          {model.mediaFamily && (
++            <span className="inline-flex h-6 items-center rounded-full bg-muted px-2.5 text-ui-11p5 font-medium text-foreground dark:bg-[rgb(255_255_255_/_calc(0.04*var(--contrast-wash-gain,1)))]">
++              {familyLabel(model.mediaFamily)}
++            </span>
++          )}
+           {model.private && <AccessChip label="Private" />}
+           {gatedAccess && <AccessChip label="Gated" />}
+           {capabilities.map((capability) => (
+@@ -860,6 +869,8 @@ export const ModelInspector = memo(function ModelInspector({
+               source={model.localSource ?? "custom"}
+               isStrataPle={model.isStrataPle}
+               path={model.path ?? model.displayId}
++              sizeBytes={model.cachedBytes}
++              problem={ownFileProblem(model)}
+               isGguf={model.isGguf}
+               requiresVariant={model.requiresVariant}
+               modelFormat={model.modelFormat}
+diff --git a/studio/frontend/src/features/hub/catalog/models-catalog-rows.tsx b/studio/frontend/src/features/hub/catalog/models-catalog-rows.tsx
+index 06e4d88785e..35720fec348 100644
+--- a/studio/frontend/src/features/hub/catalog/models-catalog-rows.tsx
++++ b/studio/frontend/src/features/hub/catalog/models-catalog-rows.tsx
+@@ -651,9 +651,11 @@ export const InventoryRow = memo(function InventoryRow({
+ 
+   const subLabel = row.owner;
+   const trailing =
+-    row.kind === "local" && row.updatedAt
+-      ? formatLocalUpdated(row.updatedAt)
+-      : null;
++    row.kind === "local" && !isDataset && row.bytes
++      ? formatBytes(row.bytes)
++      : row.kind === "local" && row.updatedAt
++        ? formatLocalUpdated(row.updatedAt)
++        : null;
+   const cacheDeletableRepoId =
+     row.kind === "cache"
+       ? row.repoId
+@@ -690,7 +692,9 @@ export const InventoryRow = memo(function InventoryRow({
+       ? "GGUF"
+       : row.modelFormat === "adapter"
+         ? "Adapter"
+-        : row.modelFormat === "safetensors" || row.modelFormat === "checkpoint"
++        : row.modelFormat === "safetensors" ||
++            row.modelFormat === "checkpoint" ||
++            (row.kind === "local" && row.path?.toLowerCase().endsWith(".safetensors"))
+           ? "Safetensors"
+           : null;
+   const paramLabel = useMemo(() => paramLabelFromId(title), [title]);
+diff --git a/studio/frontend/src/features/hub/hooks/use-selected-model-view.ts b/studio/frontend/src/features/hub/hooks/use-selected-model-view.ts
+index 6463093563f..8db9975d9bc 100644
+--- a/studio/frontend/src/features/hub/hooks/use-selected-model-view.ts
++++ b/studio/frontend/src/features/hub/hooks/use-selected-model-view.ts
+@@ -4,6 +4,7 @@
+ import { useMemo } from "react";
+ import { useHubName } from "@/lib/hf-endpoint";
+ import { detectCapabilities, detectLicense } from "../lib/model-capabilities";
++import { shownTaskTag } from "../lib/own-media-model.ts";
+ import {
+   buildSummary,
+   localSourceLabel,
+@@ -32,6 +33,22 @@ const hubStats = (result: HfResult) =>
+     ? {}
+     : { downloads: result?.downloads, likes: result?.likes };
+ 
++/** What the file itself says, where the Hub has no card for it. */
++function ownFileFields(row: LocalInventoryRow) {
++  return {
++    task: row.task ?? null,
++    audioType: row.audioType ?? null,
++    audioTools: row.audioTools ?? null,
++    mediaFamily: row.mediaFamily ?? null,
++    problem:
++      row.problem ??
++      (row.partial && row.source !== "hf_cache"
++        ? "Some files of this model are missing or not complete. Copy or download it again."
++        : null),
++    cachedBytes: row.bytes ?? undefined,
++  };
++}
++
+ function localFormatLabel(row: LocalInventoryRow): string {
+   if (row.modelFormat === "gguf") return "local GGUF";
+   if (row.modelFormat === "adapter") return "local adapter";
+@@ -102,6 +119,7 @@ export function useSelectedModelView({
+           capabilities: selectedDiscoverRow.capabilities,
+           license: detectLicense(selectedDiscoverRow.result.tags),
+           pipelineTag: selectedDiscoverRow.result.pipelineTag,
++          ...ownFileFields(selectedLocalRow),
+           libraryName: selectedDiscoverRow.result.libraryName,
+           gated: selectedDiscoverRow.result.gated,
+           private: selectedDiscoverRow.result.private,
+@@ -392,7 +410,7 @@ export function useSelectedModelView({
+         runtimeCanChat: selectedLocalRow.capabilities.canChat,
+         capabilities: detectViewCapabilities(
+           mergedTags,
+-          mergedPipelineTag,
++          mergedPipelineTag ?? shownTaskTag({ task: selectedLocalRow.task }),
+           selectedLocalRow.repoId ?? selectedLocalRow.title,
+           selectedLocalRow.baseModel,
+           selectedLocalRow.loadId,
+@@ -400,8 +418,7 @@ export function useSelectedModelView({
+         ),
+         license: detectLicense(mergedTags),
+         pipelineTag: mergedPipelineTag,
+-        task: selectedLocalRow.task ?? null,
+-        audioType: selectedLocalRow.audioType ?? null,
++        ...ownFileFields(selectedLocalRow),
+         libraryName: mergedLibraryName,
+         gated: localHubMetadata?.gated,
+         private: localHubMetadata?.private,
+diff --git a/studio/frontend/src/features/hub/hub-page.tsx b/studio/frontend/src/features/hub/hub-page.tsx
+index bee5fad82fc..f2425797557 100644
+--- a/studio/frontend/src/features/hub/hub-page.tsx
++++ b/studio/frontend/src/features/hub/hub-page.tsx
+@@ -51,6 +51,7 @@ import { useMediaLoadCards } from "@/hooks/use-media-load-cards";
+ import { usePersistedChoice } from "@/hooks/use-persisted-choice";
+ import { useVramBudgetFraction } from "@/hooks/use-vram-budget-fraction";
+ import { diffusionRouteSearch } from "@/lib/diffusion-route-search";
++import { handMediaPick } from "@/lib/media-pick-handoff";
+ import { audioCppCardGb } from "@/lib/gguf-fit";
+ import { subscribeModelLifecycle } from "@/lib/model-lifecycle-events";
+ import { cn } from "@/lib/utils";
+@@ -133,6 +134,7 @@ import { resultServesTool, withAudioCppResults } from "./lib/audio-cpp-models";
+ import { inventoryRowMatches } from "./lib/inventory-search";
+ import { modelSearchTerms } from "./lib/search-text";
+ import { routableToMediaPage } from "./lib/local-path";
++import { isOwnFileModel, ownMediaPickMeta } from "./lib/own-media-model";
+ import { residentModelIdMatches } from "./lib/model-identity";
+ import {
+   createHubModelConfigHandoff,
+@@ -1937,6 +1939,20 @@ export function ModelsPage() {
+       if (mediaPage) {
+         runConfigOpenCoordinator.cancel();
+         setRunConfigOpening(null);
++        if (isOwnFileModel(selectedModel) && selectedModel.loadId) {
++          handMediaPick({
++            page: mediaPage,
++            id: selectedModel.loadId,
++            meta: ownMediaPickMeta(
++              selectedModel,
++              taskForMediaPick(selectedModel.pipelineTag, selectedModel.task),
++              selection,
++            ),
++            audioTools: selection.audioTools ?? selectedModel.audioTools,
++          });
++          void navigate({ to: `/${mediaPage}`, search: {} });
++          return;
++        }
+         if (
+           !selectedModel.hubRepoId ||
+           !routableToMediaPage(selectedModel.kind, selectedModel.localSource)
+diff --git a/studio/frontend/src/features/hub/inventory/api.ts b/studio/frontend/src/features/hub/inventory/api.ts
+index ee783fa615e..e4ab861815a 100644
+--- a/studio/frontend/src/features/hub/inventory/api.ts
++++ b/studio/frontend/src/features/hub/inventory/api.ts
+@@ -133,6 +133,10 @@ export interface LocalModelInfo {
+   audio_type?: string | null;
+   audio_workflows?: string[] | null;
+   audio_tools?: string[] | null;
++  /** Family its page would load it as, e.g. "krea-2". */
++  media_family?: string | null;
++  /** Why this picture or video model cannot run. */
++  problem?: string | null;
+   tags?: string[];
+   library_name?: string | null;
+   quant_method?: string | null;
+diff --git a/studio/frontend/src/features/hub/inventory/types.ts b/studio/frontend/src/features/hub/inventory/types.ts
+index 90af15e2dae..17c0946aa6b 100644
+--- a/studio/frontend/src/features/hub/inventory/types.ts
++++ b/studio/frontend/src/features/hub/inventory/types.ts
+@@ -98,6 +98,8 @@ export interface LocalInventoryRow {
+   audioType?: string | null;
+   audioWorkflows?: string[] | null;
+   audioTools?: string[] | null;
++  mediaFamily?: string | null;
++  problem?: string | null;
+   updatedAt: number | null;
+   partial?: boolean;
+   partialTransport?: string | null;
+diff --git a/studio/frontend/src/features/hub/inventory/view-models.ts b/studio/frontend/src/features/hub/inventory/view-models.ts
+index a1e6a182ae2..d3fbdf6325a 100644
+--- a/studio/frontend/src/features/hub/inventory/view-models.ts
++++ b/studio/frontend/src/features/hub/inventory/view-models.ts
+@@ -346,6 +346,8 @@ export function buildLocalInventoryRows(
+         audioType: model.audio_type ?? null,
+         audioWorkflows: model.audio_workflows ?? null,
+         audioTools: model.audio_tools ?? null,
++        mediaFamily: model.media_family ?? null,
++        problem: model.problem ?? null,
+         tags: model.tags,
+         libraryName: model.library_name ?? null,
+         quantMethod: model.quant_method ?? null,
+diff --git a/studio/frontend/src/features/hub/lib/model-run-selection.ts b/studio/frontend/src/features/hub/lib/model-run-selection.ts
+index 91b7c877947..ede32dd0b2e 100644
+--- a/studio/frontend/src/features/hub/lib/model-run-selection.ts
++++ b/studio/frontend/src/features/hub/lib/model-run-selection.ts
+@@ -8,6 +8,7 @@ import {
+   audioPickIsRoutable,
+   curatedAudioInventoryTask,
+   speechGgufIsUndecodable,
++  taskForMediaPick,
+ } from "@/features/model-picker/components/model-selector/audio-picker-policy";
+ import {
+   AUDIO_CATALOG,
+@@ -16,6 +17,7 @@ import {
+ import type { SelectedModelView } from "../types";
+ import { EMBEDDING_TAGS } from "./hf-model-meta.ts";
+ import { routableToMediaPage } from "./local-path.ts";
++import { isOwnFileModel } from "./own-media-model.ts";
+ 
+ export interface HubModelRunSelection {
+   checkpointFilename?: string;
+@@ -173,10 +175,36 @@ export function hubAudioTask(
+   });
+ }
+ 
++/** The same question as for a row of the Audio page's own model menu. */
++function ownFileRunsOnAudioPage(
++  model: SelectedModelView,
++  task: string | null,
++): boolean {
++  const id = model.loadId;
++  const { audioType, audioTools } = model;
++  // Speech recognition cannot open a file of a folder yet.
++  if (!id || model.audioUnsupported || task === "automatic-speech-recognition") {
++    return false;
++  }
++  return (
++    audioWorkflowForPick({ id, task, audioType, audioTools }) !== null &&
++    audioPickIsRoutable({
++      id,
++      task,
++      audioType,
++      audioTools,
++      isGguf: model.isGguf,
++      isCurated: false,
++      taskFromGgufArch: true,
++    })
++  );
++}
++
+ export function hubModelRunsOnAudioPage(
+   model: SelectedModelView,
+   task: string | null,
+ ): boolean {
++  if (isOwnFileModel(model)) return ownFileRunsOnAudioPage(model, task);
+   const id = model.hubRepoId;
+   if (!id || !routableToMediaPage(model.kind, model.localSource)) return false;
+   // The shared audio.cpp repo's many models are listed on the Audio page.
+@@ -251,6 +279,19 @@ export function hubAudioRunRefused(
+   return !hubModelRunsOnAudioPage(model, task);
+ }
+ 
++/** Why an own file has no Run. Without it, a sound file no page takes would be offered as a chat model. */
++export function ownFileProblem(model: SelectedModelView): string | null {
++  if (!isOwnFileModel(model)) return null;
++  if (model.problem) return model.problem;
++  const task = taskForMediaPick(model.pipelineTag, model.task);
++  const isSound =
++    CHAT_UNLOADABLE_AUDIO_TASKS.has(task ?? "") ||
++    task === "speech-recognition-unsupported";
++  return isSound && !hubModelRunsOnAudioPage(model, task)
++    ? "Unsloth cannot run this kind of sound model yet. The Audio page lists the ones it runs."
++    : null;
++}
++
+ export function isHubModelRunEligible({
+   model,
+   isDataset,
+@@ -266,6 +307,11 @@ export function isHubModelRunEligible({
+     return false;
+   }
+ 
++  if (isOwnFileModel(model)) {
++    // A picture GGUF of no known family would otherwise be offered as a chat model.
++    if (ownFileProblem(model)) return false;
++    if (mediaRuntime) return hasCompleteInventoryModel(model);
++  }
+   if (mediaRuntime) {
+     return (
+       hasCompleteInventoryModel(model) &&
+diff --git a/studio/frontend/src/features/hub/lib/own-media-model.ts b/studio/frontend/src/features/hub/lib/own-media-model.ts
+new file mode 100644
+index 00000000000..4241f178153
+--- /dev/null
++++ b/studio/frontend/src/features/hub/lib/own-media-model.ts
+@@ -0,0 +1,51 @@
++// SPDX-License-Identifier: AGPL-3.0-only
++// Copyright 2026-present the Unsloth AI Inc. team. All rights reserved. See /studio/LICENSE.AGPL-3.0
++
++import type { ModelSelectorChangeMeta } from "../../model-picker/components/model-selector/types.ts";
++import type { SelectedModelView } from "../types";
++import type { HubModelRunSelection } from "./model-run-selection.ts";
++
++/** The folders whose models the Images, Video and Audio pages list themselves. */
++const OWN_SOURCES: ReadonlySet<string> = new Set(["custom", "models_dir", "lmstudio"]);
++
++export function isOwnFileModel(
++  model: Pick<SelectedModelView, "kind" | "localSource">,
++): boolean {
++  return model.kind === "local" && OWN_SOURCES.has(model.localSource ?? "");
++}
++
++/** The pick as the page's own model menu sends it. */
++export function ownMediaPickMeta(
++  model: Pick<SelectedModelView, "isGguf" | "audioType">,
++  task: string | null,
++  selection: HubModelRunSelection,
++): ModelSelectorChangeMeta {
++  return {
++    source: "local",
++    isLora: false,
++    isDownloaded: true,
++    pipelineTag: task,
++    audioType: model.audioType ?? null,
++    familyOverrideRequired: false,
++    ...(model.isGguf ? { isGguf: true } : {}),
++    ...(selection.ggufVariant ? { ggufVariant: selection.ggufVariant } : {}),
++    ...(selection.ggufFilename ? { ggufFilename: selection.ggufFilename } : {}),
++    ...(selection.expectedBytes ? { expectedBytes: selection.expectedBytes } : {}),
++  };
++}
++
++const UNSUPPORTED_TASK_TAGS: Readonly<Record<string, string>> = {
++  // The inventory does not say which of the two.
++  "image-diffusion-unsupported": "image-or-video",
++  "speech-recognition-unsupported": "automatic-speech-recognition",
++};
++
++/** The Hub's tag, else what the file itself says: an own file has no Hub card. */
++export function shownTaskTag(
++  model: Pick<SelectedModelView, "pipelineTag" | "task">,
++): string | undefined {
++  if (model.pipelineTag) return model.pipelineTag;
++  // The inventory calls any GGUF it cannot place text-generation.
++  if (!model.task || model.task === "text-generation") return undefined;
++  return UNSUPPORTED_TASK_TAGS[model.task] ?? model.task;
++}
+diff --git a/studio/frontend/src/features/hub/types.ts b/studio/frontend/src/features/hub/types.ts
+index 20600ce74aa..f54c94f8281 100644
+--- a/studio/frontend/src/features/hub/types.ts
++++ b/studio/frontend/src/features/hub/types.ts
+@@ -84,6 +84,9 @@ export interface SelectedModelView {
+   /** A cached GGUF has task, not pipelineTag. */
+   task?: string | null;
+   audioType?: string | null;
++  /** Family of an own picture or video file, and why it cannot run. */
++  mediaFamily?: string | null;
++  problem?: string | null;
+   audioTools?: readonly string[] | null;
+   audioUnsupported?: string | null;
+   audioAbout?: string | null;
+diff --git a/studio/frontend/src/features/images/images-page.tsx b/studio/frontend/src/features/images/images-page.tsx
+index c5b649545f0..b7562eb64bc 100644
+--- a/studio/frontend/src/features/images/images-page.tsx
++++ b/studio/frontend/src/features/images/images-page.tsx
+@@ -697,6 +697,7 @@ import {
+ } from "./lib/sd-controls";
+ import { useNavigate, useSearch } from "@tanstack/react-router";
+ import { confirmLinkedModel, modelLinkedFromOutside } from "@/lib/linked-model-arrival";
++import { takeMediaPick, useHandedMediaPick } from "@/lib/media-pick-handoff";
+ import { useStagedDownload, type StagedDownloadEntry } from "@/features/hub/download-manager";
+ import { DiffusionTrainPanel } from "./train/diffusion-train-panel";
+ import { FIRST_FAMILY } from "./train/train-families";
+@@ -5600,6 +5601,18 @@ export function ImagesPage({
+     ],
+   );
+ 
++  // A file of the person's own, picked on the Hub page.
++  const handedPick = useHandedMediaPick("images");
++  useEffect(() => {
++    if (!(active && imagePresets.hydrated && handedPick)) return;
++    if (!takeMediaPick(handedPick)) return;
++    if (busy !== null) {
++      toast.info("Images is busy", { description: "Wait until it is done, then choose Run again." });
++      return;
++    }
++    handleModelSelect(handedPick.id, handedPick.meta);
++  }, [active, busy, handedPick, handleModelSelect, imagePresets.hydrated]);
++
+   const handleDeployAdapter = useCallback(
+     (args: {
+       baseRepo: string;
+diff --git a/studio/frontend/src/features/model-picker/components/model-selector/family-override.ts b/studio/frontend/src/features/model-picker/components/model-selector/family-override.ts
+index 381b1db442c..7161ccdfc33 100644
+--- a/studio/frontend/src/features/model-picker/components/model-selector/family-override.ts
++++ b/studio/frontend/src/features/model-picker/components/model-selector/family-override.ts
+@@ -43,12 +43,16 @@ const LABELS: Readonly<Record<string, string>> = {
+   "cosmos3-edge": "Cosmos3-Edge",
+ };
+ 
++export function familyLabel(family: string): string {
++  return LABELS[family] ?? family;
++}
++
+ export const FAMILY_OVERRIDE_HINT =
+   "Architecture family. Auto detects it from the repository or pipeline metadata. Choose one only for a custom Diffusers pipeline whose metadata does not identify a supported family.";
+ 
+ export function familyOverrideOptions(supported: readonly string[] | null | undefined): [string, string][] {
+   const names = [...new Set(supported ?? [])].filter(Boolean);
+-  return [["auto", "Auto (detect)"], ...names.map((n): [string, string] => [n, LABELS[n] ?? n])];
++  return [["auto", "Auto (detect)"], ...names.map((n): [string, string] => [n, familyLabel(n)])];
+ }
+ 
+ export function explicitFamily(value: unknown): string | undefined {
+diff --git a/studio/frontend/src/features/video/video-page.tsx b/studio/frontend/src/features/video/video-page.tsx
+index 0bfc2890855..21df7e56ac4 100644
+--- a/studio/frontend/src/features/video/video-page.tsx
++++ b/studio/frontend/src/features/video/video-page.tsx
+@@ -338,6 +338,7 @@ import { looksLikeLocalPath } from "@/features/hub/lib/local-path";
+ import { generatePhaseLabel, sameGenerateProgress } from "@/lib/media-generate-phase";
+ import { useNavigate, useSearch } from "@tanstack/react-router";
+ import { confirmLinkedModel, modelLinkedFromOutside } from "@/lib/linked-model-arrival";
++import { takeMediaPick, useHandedMediaPick } from "@/lib/media-pick-handoff";
+ import { useStagedDownload } from "@/features/hub/download-manager";
+ import { isTauri } from "@/lib/api-base";
+ import { copyToClipboard } from "@/lib/copy-to-clipboard";
+@@ -3697,6 +3698,18 @@ function VideoGenerator({
+     ],
+   );
+ 
++  // A file of the person's own, picked on the Hub page.
++  const handedPick = useHandedMediaPick("video");
++  useEffect(() => {
++    if (!(active && videoPresets.hydrated && handedPick)) return;
++    if (!takeMediaPick(handedPick)) return;
++    if (busy !== null) {
++      toast.info("Video is busy", { description: "Wait until it is done, then choose Run again." });
++      return;
++    }
++    handleModelSelect(handedPick.id, handedPick.meta);
++  }, [active, busy, handedPick, handleModelSelect, videoPresets.hydrated]);
++
+   const loraCapable = videoLoraCapable(status);
+   const loraFamily = loraCapable ? (status?.family ?? null) : null;
+   const bakedLoraSpecs = useMemo(() => heldVideoLoraSpecs(status), [status]);
+diff --git a/studio/frontend/src/lib/media-pick-handoff.ts b/studio/frontend/src/lib/media-pick-handoff.ts
+new file mode 100644
+index 00000000000..daa953232a4
+--- /dev/null
++++ b/studio/frontend/src/lib/media-pick-handoff.ts
+@@ -0,0 +1,36 @@
++// SPDX-License-Identifier: AGPL-3.0-only
++// Copyright 2026-present the Unsloth AI Inc. team. All rights reserved. See /studio/LICENSE.AGPL-3.0
++
++import { create } from "zustand";
++import type { ModelSelectorChangeMeta } from "../features/model-picker/components/model-selector/types.ts";
++
++export type MediaPickPage = "images" | "video" | "audio";
++
++export interface MediaPick {
++  page: MediaPickPage;
++  /** A path on this computer. It stays out of the address, or any link could load a local file. */
++  id: string;
++  meta: ModelSelectorChangeMeta;
++  audioTools?: readonly string[] | null;
++  at: number;
++}
++
++/** The page is on its way; an older pick was left behind by a page that never opened. */
++const PICK_LIFETIME_MS = 30_000;
++
++export const useMediaPickStore = create<{ pick: MediaPick | null }>(() => ({ pick: null }));
++
++export function handMediaPick(pick: Omit<MediaPick, "at">): void {
++  useMediaPickStore.setState({ pick: { ...pick, at: Date.now() } });
++}
++
++export function useHandedMediaPick(page: MediaPickPage): MediaPick | null {
++  return useMediaPickStore((state) => (state.pick?.page === page ? state.pick : null));
++}
++
++/** True once per pick, for the page that starts it. */
++export function takeMediaPick(pick: MediaPick): boolean {
++  if (useMediaPickStore.getState().pick !== pick) return false;
++  useMediaPickStore.setState({ pick: null });
++  return Date.now() - pick.at < PICK_LIFETIME_MS;
++}
+diff --git a/studio/frontend/tests/hub-capability-pills.test.ts b/studio/frontend/tests/hub-capability-pills.test.ts
+index 73384ebf03a..cb9346f2bd2 100644
+--- a/studio/frontend/tests/hub-capability-pills.test.ts
++++ b/studio/frontend/tests/hub-capability-pills.test.ts
+@@ -57,7 +57,7 @@ test("task pills carry a task icon and sizes a hard drive", () => {
+   assert.match(inspector, /"image-text-to-text": ScanImageIcon/);
+   assert.match(
+     inspector,
+-    /icon=\{TASK_ICONS\[model\.pipelineTag \?\? ""\] \?\? CubeIcon\}/,
++    /icon=\{TASK_ICONS\[taskTag \?\? ""\] \?\? CubeIcon\}/,
+   );
+   for (const file of [
+     "catalog/models-catalog-rows.tsx",
+diff --git a/studio/frontend/tests/hub-media-run-gate.test.ts b/studio/frontend/tests/hub-media-run-gate.test.ts
+index d91f65caa19..81cac69568c 100644
+--- a/studio/frontend/tests/hub-media-run-gate.test.ts
++++ b/studio/frontend/tests/hub-media-run-gate.test.ts
+@@ -10,8 +10,12 @@ import { registerBundlerResolver } from "./helpers/kit.ts";
+ 
+ registerBundlerResolver();
+ 
+-const { hubAudioRunRefused, hubModelRunsOnAudioPage, isHubModelRunEligible } =
+-  await import("../src/features/hub/lib/model-run-selection.ts");
++const {
++  hubAudioRunRefused,
++  hubModelRunsOnAudioPage,
++  isHubModelRunEligible,
++  ownFileProblem,
++} = await import("../src/features/hub/lib/model-run-selection.ts");
+ const { taskForMediaPick } = await import(
+   "../src/features/model-picker/components/model-selector/audio-picker-policy.ts"
+ );
+@@ -55,27 +59,75 @@ function mediaRunEligible(model: SelectedModelView): boolean {
+   });
+ }
+ 
+-// The backend tags every local non-GGUF diffusers checkpoint text-to-image, whatever its source.
+-test("a filesystem diffusion row never counts as running on a media page", () => {
+-  assert.equal(
+-    mediaRunEligible(mediaModel("text-to-image", "local", "models_dir")),
+-    false,
+-  );
+-  assert.equal(
+-    mediaRunEligible(mediaModel("text-to-image", "local", "lmstudio")),
+-    false,
+-  );
++test("a person's own picture and video files run on their page, unless something is wrong with them", () => {
++  for (const source of ["custom", "models_dir", "lmstudio"] as const) {
++    const image = mediaModel("text-to-image", "local", source);
++    assert.equal(mediaRunEligible({ ...image, hubRepoId: null }), true);
++    assert.equal(
++      mediaRunEligible({ ...image, problem: "The file is not complete." }),
++      false,
++    );
++    assert.equal(mediaRunEligible({ ...image, loadId: null }), false);
++    assert.equal(
++      mediaRunEligible({
++        ...image,
++        hubRepoId: null,
++        pipelineTag: undefined,
++        task: "text-to-video",
++      }),
++      true,
++    );
++    assert.equal(
++      mediaRunEligible({
++        ...image,
++        pipelineTag: undefined,
++        task: "image-diffusion-unsupported",
++        isGguf: true,
++        modelFormat: "gguf",
++        runtimeCanChat: true,
++        problem: "Unsloth cannot run it.",
++      }),
++      false,
++    );
++  }
++  // Folders the Images page does not list.
+   assert.equal(
+     mediaRunEligible(mediaModel("text-to-image", "local", "ollama")),
+     false,
+   );
+-  assert.equal(
+-    mediaRunEligible(mediaModel("text-to-video", "local", "custom")),
+-    false,
+-  );
+   assert.equal(mediaRunEligible(mediaModel("text-to-image", "local")), false);
+ });
+ 
++test("an own sound model runs on the Audio page as its own model menu lists it", () => {
++  const own = (overrides: Partial<SelectedModelView>): SelectedModelView => ({
++    ...mediaModel(undefined, "local", "custom"),
++    hubRepoId: null,
++    loadId: "/files/voice.gguf",
++    isGguf: true,
++    modelFormat: "gguf",
++    ...overrides,
++  });
++  const opens = (model: SelectedModelView) =>
++    hubModelRunsOnAudioPage(model, taskForMediaPick(model.pipelineTag, model.task));
++  assert.equal(opens(own({ task: "text-to-speech", audioType: "snac" })), true);
++  assert.equal(opens(own({ task: "text-to-speech", audioType: "csm" })), false);
++  assert.equal(opens(own({ task: "text-to-audio" })), true);
++  assert.equal(opens(own({ task: "automatic-speech-recognition" })), false);
++  assert.equal(opens(own({ task: "text-generation" })), false);
++  // No page takes these, and they are no chat models.
++  for (const model of [
++    own({ task: "text-to-speech", audioType: "csm" }),
++    own({ task: "audio-to-audio" }),
++    own({ task: "speech-recognition-unsupported" }),
++  ]) {
++    assert.equal(mediaRunEligible({ ...model, runtimeCanChat: true }), false);
++    assert.match(ownFileProblem(model) ?? "", /cannot run this kind of sound model/);
++  }
++  const chat = own({ task: "text-generation", runtimeCanChat: true });
++  assert.equal(ownFileProblem(chat), null);
++  assert.equal(mediaRunEligible(chat), true);
++});
++
+ test("complete Hub-backed diffusion rows stay runnable on their page", () => {
+   assert.equal(
+     mediaRunEligible(mediaModel("text-to-image", "local", "hf_cache")),
+diff --git a/studio/frontend/tests/hub-model-run-selection.test.ts b/studio/frontend/tests/hub-model-run-selection.test.ts
+index d04b4ed6659..dfedeafad53 100644
+--- a/studio/frontend/tests/hub-model-run-selection.test.ts
++++ b/studio/frontend/tests/hub-model-run-selection.test.ts
+@@ -146,6 +146,13 @@ test("complete Hub-backed media models are eligible for their dedicated runtime"
+   );
+   assert.equal(
+     eligible(localModel("/models/image-model"), { mediaRuntime: true }),
++    true,
++  );
++  assert.equal(
++    eligible(
++      localModel("/models/image-model", { problem: "The file is not complete." }),
++      { mediaRuntime: true },
++    ),
+     false,
+   );
+   assert.equal(
+diff --git a/studio/frontend/tests/hub-own-media-files.test.ts b/studio/frontend/tests/hub-own-media-files.test.ts
+new file mode 100644
+index 00000000000..1766b2ce9b9
+--- /dev/null
++++ b/studio/frontend/tests/hub-own-media-files.test.ts
+@@ -0,0 +1,118 @@
++// SPDX-License-Identifier: AGPL-3.0-only
++// Copyright 2026-present the Unsloth AI Inc. team. All rights reserved. See /studio/LICENSE.AGPL-3.0
++
++import assert from "node:assert/strict";
++import { readFileSync } from "node:fs";
++import test from "node:test";
++import { registerBundlerResolver } from "./helpers/kit.ts";
++
++registerBundlerResolver();
++
++const { ownMediaPickMeta, shownTaskTag } = await import(
++  "../src/features/hub/lib/own-media-model.ts"
++);
++const { handMediaPick, takeMediaPick, useMediaPickStore } = await import(
++  "../src/lib/media-pick-handoff.ts"
++);
++const { buildLocalInventoryRows } = await import(
++  "../src/features/hub/inventory/view-models.ts"
++);
++
++const read = (file: string) =>
++  readFileSync(new URL(`../src/${file}`, import.meta.url), "utf8");
++
++test("the task of an own file is what the file says, a Hub card's tag still wins", () => {
++  assert.equal(shownTaskTag({ task: "text-to-image" }), "text-to-image");
++  assert.equal(shownTaskTag({ task: "text-to-video" }), "text-to-video");
++  assert.equal(shownTaskTag({ task: "text-to-speech" }), "text-to-speech");
++  assert.equal(shownTaskTag({ task: "image-diffusion-unsupported" }), "image-or-video");
++  assert.equal(shownTaskTag({ task: "text-generation" }), undefined);
++  assert.equal(shownTaskTag({ task: null }), undefined);
++  assert.equal(
++    shownTaskTag({ pipelineTag: "image-to-image", task: "text-to-image" }),
++    "image-to-image",
++  );
++});
++
++test("family, size and problem of a local row reach the page", () => {
++  const [row] = buildLocalInventoryRows([
++    {
++      id: "/files/my-mix.safetensors",
++      display_name: "my-mix",
++      path: "/files/my-mix.safetensors",
++      source: "custom",
++      size_bytes: 1234,
++      model_format: "unknown",
++      artifact_kind: "single_file_checkpoint",
++      task: "text-to-image",
++      media_family: "krea-2",
++      problem: "The file is not complete.",
++    },
++  ]);
++  assert.equal(row.mediaFamily, "krea-2");
++  assert.equal(row.problem, "The file is not complete.");
++  assert.equal(row.bytes, 1234);
++});
++
++test("the pick is the one of the page's own model menu", () => {
++  assert.deepEqual(ownMediaPickMeta({ isGguf: false }, "text-to-image", {}), {
++    source: "local",
++    isLora: false,
++    isDownloaded: true,
++    pipelineTag: "text-to-image",
++    audioType: null,
++    familyOverrideRequired: false,
++  });
++  const quant = ownMediaPickMeta({ isGguf: true }, "text-to-image", {
++    ggufVariant: "Q4_0",
++    ggufFilename: "mix-Q4_0.gguf",
++    expectedBytes: 5,
++  });
++  assert.equal(quant.isGguf, true);
++  assert.equal(quant.ggufVariant, "Q4_0");
++  assert.equal(quant.ggufFilename, "mix-Q4_0.gguf");
++});
++
++test("a pick is taken once, and not after its page failed to open", (t) => {
++  t.mock.timers.enable({ apis: ["Date"], now: 1_000 });
++  const pick = () => {
++    handMediaPick({
++      page: "images",
++      id: "/files/a.gguf",
++      meta: { source: "local", isLora: false },
++    });
++    return useMediaPickStore.getState().pick!;
++  };
++  const first = pick();
++  assert.equal(takeMediaPick(first), true);
++  assert.equal(takeMediaPick(first), false);
++  const old = pick();
++  const newer = pick();
++  assert.equal(takeMediaPick(old), false);
++  assert.equal(takeMediaPick(newer), true);
++  const late = pick();
++  t.mock.timers.tick(60_000);
++  assert.equal(takeMediaPick(late), false);
++  assert.equal(useMediaPickStore.getState().pick, null);
++});
++
++test("Run keeps the path of an own file out of the address", () => {
++  const hub = read("features/hub/hub-page.tsx");
++  const own = hub.slice(hub.indexOf("if (isOwnFileModel(selectedModel)"));
++  const branch = own.slice(0, own.indexOf("return;"));
++  assert.match(branch, /handMediaPick\(\{\s*page: mediaPage,\s*id: selectedModel\.loadId,/);
++  assert.match(branch, /navigate\(\{ to: `\/\$\{mediaPage\}`, search: \{\} \}\)/);
++  assert.ok(
++    hub.indexOf("if (isOwnFileModel(selectedModel)") <
++      hub.indexOf("diffusionRouteSearch(selectedModel.hubRepoId"),
++  );
++  for (const [file, page] of [
++    ["features/images/images-page.tsx", "images"],
++    ["features/video/video-page.tsx", "video"],
++    ["features/audio/hooks/use-audio-handoff.ts", "audio"],
++  ]) {
++    const source = read(file);
++    assert.match(source, new RegExp(`useHandedMediaPick\\("${page}"\\)`), file);
++    assert.match(source, /if \(!takeMediaPick\(handedPick\)\) return;/, file);
++  }
++});
