@@ -1,0 +1,25 @@
+name: Studio frontend tests
+on:
+  push:
+    branches: ['cpubench-w2l-fe']
+permissions:
+  contents: read
+jobs:
+  fe:
+    name: fe-${{ matrix.arm }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    strategy: {fail-fast: false, matrix: {arm: [base, r40u, r42c]}}
+    steps:
+      - uses: actions/checkout@v4
+        with: {path: h}
+      - uses: actions/setup-node@v4
+        with: {node-version: 24}
+      - run: |
+          set +e
+          mkdir u; cd u; git init -q; git fetch -q --depth 1 https://github.com/unslothai/unsloth 6b116d395d77d69552b4a2c652e4d36ab0a542f4 && git checkout -q FETCH_HEAD || exit 1
+          [ ${{ matrix.arm }} = base ] || { git apply --index ../h/${{ matrix.arm }}.patch || exit 1; }; git diff --cached --stat | tail -1
+          cd studio/frontend; npm ci --no-audit --no-fund > ../npm.log 2>&1 || { tail -30 ../npm.log; exit 1; }
+          npm run typecheck > ../tc.log 2>&1; echo "Z FE ${{ matrix.arm }} typecheck rc $?"; grep -E 'error TS' ../tc.log | head
+          npx eslint $(ls  src/features/images/api.ts src/features/images/images-page.tsx src/features/images/lib/image-metadata.ts src/features/images/lib/recipe-form.ts src/features/video/generation-failure.ts src/features/video/use-more-clips.ts src/features/video/video-page.tsx tests/image-metadata.test.ts tests/restored-recipe-keeps-steps.test.ts tests/video-generation-failure-toast.test.ts  src/features/images/images-page.tsx src/features/images/lib/submitted-form.ts tests/image-memory-refusal.test.ts tests/image-model-recall.test.ts tests/images-detailer.test.ts tests/images-submitted-form.test.ts  2>/dev/null) > ../l.log 2>&1; echo "Z FE eslint rc $? $(tail -3 ../l.log | tr '\n' ' ')"
+          npm test > ../t.log 2>&1; echo "Z FE ${{ matrix.arm }} tests rc $?"; grep -E '^ℹ (tests|pass|fail) ' ../t.log | sed 's/^/Z FE /'; grep -E '^✖ ' ../t.log | sed 's/ (.*ms)$//' | sort -u | sed 's/^/Z FE /' | cut -c1-200 | head -60; true

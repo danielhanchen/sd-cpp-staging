@@ -1,0 +1,397 @@
+diff --git a/studio/backend/core/inference/diffusion.py b/studio/backend/core/inference/diffusion.py
+index c1653d76635..17298fe4a10 100644
+--- a/studio/backend/core/inference/diffusion.py
++++ b/studio/backend/core/inference/diffusion.py
+@@ -23338,6 +23338,10 @@ class DiffusionBackend:
+                         "active_loras": _active_lora_pairs(state.pipe),
+                         "workflow": workflow,
+                         "reference_resolution": ref_resolution,
++                        # Match Image 1 can use a different grid than the same explicit size.
++                        "edit_match_source": True
++                        if ideogram46_source_size and workflow == "edit"
++                        else None,
+                         "localized_edit": localized_edit.mode
+                         if localized_edit is not None
+                         else None,
+diff --git a/studio/backend/core/inference/remote_unsloth_images.py b/studio/backend/core/inference/remote_unsloth_images.py
+index 941d0e6ff3e..efb1879380c 100644
+--- a/studio/backend/core/inference/remote_unsloth_images.py
++++ b/studio/backend/core/inference/remote_unsloth_images.py
+@@ -263,6 +263,7 @@ _RECIPE_FIELDS = (
+     "hires_base_height",
+     "reference_image_count",
+     "reference_resolution",
++    "edit_match_source",
+     "localized_edit",
+     "sampler",
+     "schedule_type",
+diff --git a/studio/backend/core/inference/sd_cpp_backend.py b/studio/backend/core/inference/sd_cpp_backend.py
+index e696e2848d8..0d0ea4173e5 100644
+--- a/studio/backend/core/inference/sd_cpp_backend.py
++++ b/studio/backend/core/inference/sd_cpp_backend.py
+@@ -2375,6 +2375,7 @@ _ACCELERATOR_CAPACITY_FAILURE_MARKERS: tuple[str, ...] = (
+     "outofmemory",
+     "out of device memory",
+     "out_of_device_memory",
++    "outofdevicememory",
+     "out_of_host_memory",
+     "hiperroroutofmemory",
+     "cudaerrormemoryallocation",
+diff --git a/studio/backend/models/inference.py b/studio/backend/models/inference.py
+index 45dec6bc062..9fd84aa1fe3 100644
+--- a/studio/backend/models/inference.py
++++ b/studio/backend/models/inference.py
+@@ -6568,6 +6568,9 @@ class GalleryImage(BaseModel):
+     reference_resolution: Optional[int] = Field(
+         None, description = "Condition-image preprocessing resolution, when the model has one"
+     )
++    edit_match_source: Optional[bool] = Field(
++        None, description = "The edit took its size from Image 1, not an explicit width and height"
++    )
+     localized_edit: Optional[str] = Field(
+         None, description = "Localized edit convention used: annotate, paint or mask"
+     )
+diff --git a/studio/backend/routes/inference.py b/studio/backend/routes/inference.py
+index 213807f8429..e9790d1b3ad 100644
+--- a/studio/backend/routes/inference.py
++++ b/studio/backend/routes/inference.py
+@@ -60237,6 +60237,9 @@ _GENERATE_OOM_DETAIL = (
+ _GENERATE_OOM_NEEDLES = (
+     "out of memory",
+     "outofmemory",
++    # How the Vulkan driver spells it.
++    "outofdevicememory",
++    "out_of_device_memory",
+     "oom",
+     "cannot make enough memory available",
+ )
+@@ -61410,6 +61413,7 @@ async def _generate_diffusion_image_run(
+                                 "base_shift",
+                                 "max_shift",
+                                 "embeddings",
++                                "edit_match_source",
+                                 "mask_blur",
+                                 "inpaint_only_masked",
+                                 "inpaint_padding",
+diff --git a/studio/backend/tests/test_diffusion_routes.py b/studio/backend/tests/test_diffusion_routes.py
+index 57582d54127..8fd5191fcbd 100644
+--- a/studio/backend/tests/test_diffusion_routes.py
++++ b/studio/backend/tests/test_diffusion_routes.py
+@@ -887,6 +887,17 @@ def test_generate_native_job_failure_names_an_oom_from_its_log_tail(client, monk
+         assert leak not in detail
+ 
+ 
++@pytest.mark.parametrize("code", ["ErrorOutOfDeviceMemory", "VK_ERROR_OUT_OF_DEVICE_MEMORY"])
++def test_vulkan_memory_failure_gets_the_size_advice(code):
++    tail = (
++        "sd-server generation failed: generation_failed: generate_image returned no results\n"
++        f"Last output:\nggml_vulkan: vk::Device::allocateMemory: {code}"
++    )
++    detail = inference_routes._generate_failure_detail(RuntimeError(tail))
++    assert "ran out of memory" in detail and "smaller size" in detail
++    assert code not in detail
++
++
+ def test_generate_native_render_short_of_device_memory_names_the_shortfall(client, monkeypatch):
+     backend = diffusion_module.get_diffusion_backend()
+     backend.loaded = True
+diff --git a/studio/backend/tests/test_edit_without_a_size.py b/studio/backend/tests/test_edit_without_a_size.py
+index 9d5301c1336..20f61c5ce7d 100644
+--- a/studio/backend/tests/test_edit_without_a_size.py
++++ b/studio/backend/tests/test_edit_without_a_size.py
+@@ -169,6 +169,29 @@ def test_ideogram_edit_without_a_size_returns_the_photos_own_size(studio, fake_r
+     assert _answer(app, init_image = _photo(PORTRAIT))[0] == PORTRAIT
+ 
+ 
++def test_ideogram_gallery_distinguishes_matching_from_custom(studio, fake_runtime, tmp_path):
++    # The final sizes agree but only the first request denoises at 768 x 416.
++    app = studio(_pytorch(tmp_path, IDEOGRAM))
++    client = TestClient(app)
++    root = "/api/inference/images"
++    for size, matched in (({}, True), ({"width": 768, "height": 432}, None)):
++        response = client.post(
++            f"{root}/generate",
++            json = {
++                "prompt": "make it snow",
++                "init_image": _photo((768, 432)),
++                "workflow": "edit",
++                **size,
++            },
++        )
++        assert response.status_code == 200
++        image = response.json()["images"][0]
++        assert (image["width"], image["height"]) == (768, 432)
++        records = client.get(f"{root}/gallery").json()["images"]
++        saved = next(row for row in records if row["id"] == image["id"])
++        assert saved.get("edit_match_source") is matched
++
++
+ def test_a_reference_never_grows_to_the_larger_edit_size(studio, fake_runtime, tmp_path):
+     h3, large = PYTORCH["minimax-h3-image"], (3000, 4000)
+     for backend in (_pytorch(tmp_path, h3), _native(tmp_path, NATIVE["minimax-h3-image"])):
+diff --git a/studio/backend/tests/test_h3_native_memory_fit.py b/studio/backend/tests/test_h3_native_memory_fit.py
+index d1b2bac5145..744e6430fa4 100644
+--- a/studio/backend/tests/test_h3_native_memory_fit.py
++++ b/studio/backend/tests/test_h3_native_memory_fit.py
+@@ -395,6 +395,19 @@ def test_the_radv_failure_reads_as_memory_with_the_settings_that_help():
+     assert "Low VRAM" in detail and "864x480" in detail and "quant" in detail
+ 
+ 
++def test_vulkan_submit_short_of_device_memory_is_not_an_unexplained_crash():
++    from core.inference.video_sd_cpp import _clip_error
++
++    tail = (
++        "sd-server connection lost during vid_gen poll (process exited, code 3221226505)\n"
++        "Last output:\n[E] wan_vae graph execution failed on Vulkan0: "
++        "vk::Queue::submit: ErrorOutOfDeviceMemory --- execution_engine.cpp:1194"
++    )
++    assert "ran out of graphics or system memory" in str(_clip_error(tail))
++    assert "ran out of GPU or system memory" in video_failure_detail(RuntimeError(tail))
++    assert not sd_cpp_backend.output_shows_accelerator_failure(tail)
++
++
+ def test_sd_cpps_segment_capacity_failure_reads_as_memory():
+     tail = (
+         "sd-cli exited 1. Last output:\n"
+diff --git a/studio/frontend/src/features/images/api.ts b/studio/frontend/src/features/images/api.ts
+index a2b3d78be78..9eef7d321a9 100644
+--- a/studio/frontend/src/features/images/api.ts
++++ b/studio/frontend/src/features/images/api.ts
+@@ -404,6 +404,7 @@ export interface GalleryImage {
+   hires_guidance?: number | null;
+   hires_base_width?: number | null;
+   hires_base_height?: number | null;
++  edit_match_source?: boolean | null;
+   snapback?: boolean | null;
+   sources?: {
+     init?: ImageSourceRef;
+diff --git a/studio/frontend/src/features/images/images-page.tsx b/studio/frontend/src/features/images/images-page.tsx
+index e697c69756a..57621f7af04 100644
+--- a/studio/frontend/src/features/images/images-page.tsx
++++ b/studio/frontend/src/features/images/images-page.tsx
+@@ -3251,7 +3251,7 @@ export function ImagesPage({
+     setControlImage(null);
+     const rescaled = overLimit
+       ? { description: `${base.width} × ${base.height} is over this model's limit, so the output matches Image 1.` }
+-      : restored.width !== base.width || restored.height !== base.height
++      : shown.editSizing !== "source" && (restored.width !== base.width || restored.height !== base.height)
+         ? { description: `Size scaled to ${restored.width} × ${restored.height} to fit the ${MIN_DIM}-${limits.maxSide} range.` }
+         : undefined;
+     const conditioned =
+diff --git a/studio/frontend/src/features/images/lib/image-metadata.ts b/studio/frontend/src/features/images/lib/image-metadata.ts
+index 0dc7bc58083..1faf45c22e4 100644
+--- a/studio/frontend/src/features/images/lib/image-metadata.ts
++++ b/studio/frontend/src/features/images/lib/image-metadata.ts
+@@ -906,6 +906,7 @@ export interface RestorableRecipe {
+   provider_id?: string;
+   provider_type?: string;
+   connection_options?: Record<string, string>;
++  edit_match_source?: boolean;
+   snapback?: boolean;
+   sampler?: string;
+   schedule_type?: string;
+@@ -955,6 +956,7 @@ export const APPLIED_RECIPE_KEYS = [
+   "localized_edit",
+   "connection_options",
+   "provider_id",
++  "edit_match_source",
+   "snapback",
+   "sampler",
+   "schedule_type",
+@@ -1262,6 +1264,7 @@ export function recipeSettings(
+     provider_id: str(r.provider_id),
+     provider_type: str(r.provider_type),
+     connection_options: optionsOf(r.connection_options),
++    edit_match_source: r.edit_match_source === true ? true : undefined,
+     snapback: typeof r.snapback === "boolean" ? r.snapback : undefined,
+     sampler: str(r.sampler),
+     schedule_type: str(r.schedule_type),
+diff --git a/studio/frontend/src/features/images/lib/recipe-form.ts b/studio/frontend/src/features/images/lib/recipe-form.ts
+index 29ebfaeeb89..2d71d8c46ae 100644
+--- a/studio/frontend/src/features/images/lib/recipe-form.ts
++++ b/studio/frontend/src/features/images/lib/recipe-form.ts
+@@ -36,7 +36,7 @@ export function recipeForm(
+     base,
+     size: restorableSize(base.width, base.height, image.workflow, limits),
+     overLimit,
+-    editSizing: edit ? (overLimit ? "source" : "custom") : null,
++    editSizing: edit ? (overLimit || image.edit_match_source === true ? "source" : "custom") : null,
+     hires: resolveRestoredHires(hiresFromRecipe(image), hires),
+   };
+ }
+diff --git a/studio/frontend/src/features/video/generation-failure.ts b/studio/frontend/src/features/video/generation-failure.ts
+index 292a8ff2d0e..baa9f9ec312 100644
+--- a/studio/frontend/src/features/video/generation-failure.ts
++++ b/studio/frontend/src/features/video/generation-failure.ts
+@@ -10,6 +10,26 @@ export interface VideoFailureToast {
+   detail: string | null;
+ }
+ 
++// The server repeats its last outcome to every page that opens, so a failure already told is remembered here.
++const TOLD_KEY = "unsloth_video_failure_told";
++
++export function rememberFailureTold(videoId: string): void {
++  try {
++    localStorage.setItem(TOLD_KEY, videoId);
++  } catch {
++    // Without storage the notice can come again.
++  }
++}
++
++export function failureTold(videoId: string | null | undefined): boolean {
++  if (!videoId) return false;
++  try {
++    return localStorage.getItem(TOLD_KEY) === videoId;
++  } catch {
++    return false;
++  }
++}
++
+ export function videoFailureToast(error: string | null | undefined): VideoFailureToast | null {
+   const msg = error?.trim() || VIDEO_GENERATION_FAILED;
+   if (!msg.startsWith(VIDEO_GENERATION_FAILED)) {
+diff --git a/studio/frontend/src/features/video/use-more-clips.ts b/studio/frontend/src/features/video/use-more-clips.ts
+index 4eb86acc846..51689d35bfc 100644
+--- a/studio/frontend/src/features/video/use-more-clips.ts
++++ b/studio/frontend/src/features/video/use-more-clips.ts
+@@ -21,7 +21,7 @@ export function useMoreClips({
+   onLate,
+ }: {
+   onCompleted: (clip: GalleryVideo) => void;
+-  onFailed: (error: string | null, tryAgain?: () => void) => void;
++  onFailed: (error: string | null, tryAgain?: () => void, videoId?: string) => void;
+   onLate: (count: number) => void;
+ }) {
+   const [clips, setClips] = useState<MoreClip[]>([]);
+@@ -113,7 +113,7 @@ export function useMoreClips({
+           drop(clip.videoId);
+           if (reading.kind === "completed" && reading.progress.video) handlers.current.onCompleted(reading.progress.video);
+           if (reading.kind === "failed") {
+-            handlers.current.onFailed(reading.error, reading.progress && tryAgain(reading.progress));
++            handlers.current.onFailed(reading.error, reading.progress && tryAgain(reading.progress), clip.videoId);
+           }
+         }
+       } catch {
+diff --git a/studio/frontend/src/features/video/video-page.tsx b/studio/frontend/src/features/video/video-page.tsx
+index ba044225bba..e85458e45eb 100644
+--- a/studio/frontend/src/features/video/video-page.tsx
++++ b/studio/frontend/src/features/video/video-page.tsx
+@@ -393,7 +393,7 @@ import { WAITING_FOR_PREVIOUS_LOAD, watchSavingPhase } from "@/lib/swap-save-pha
+ import { modelMemorySettingsAction } from "@/features/settings/lib/model-memory-action";
+ import { subscribeModelEjected } from "@/lib/model-lifecycle-events";
+ 
+-import { videoFailureToast } from "./generation-failure";
++import { failureTold, rememberFailureTold, videoFailureToast } from "./generation-failure";
+ import {
+   defaultVideoResolution,
+   familyFirstRenderResolution,
+@@ -497,9 +497,14 @@ function useVideoModels(
+ const FAILURE_WITH_REASON_TOAST_MS = 10_000;
+ const STATUS_RETRY_MS = 1000;
+ 
+-function showVideoFailureToast(error: string | null | undefined, tryAgain?: () => void): boolean {
++function showVideoFailureToast(
++  error: string | null | undefined,
++  tryAgain?: () => void,
++  videoId?: string | null,
++): boolean {
+   const failure = videoFailureToast(error);
+   if (!failure) return false;
++  if (videoId) rememberFailureTold(videoId);
+   const { title, errorType, detail } = failure;
+   const hasReason = Boolean(errorType || detail);
+   const reason = [errorType, detail].filter(Boolean).join(": ");
+@@ -2632,7 +2637,7 @@ function VideoGenerator({
+           if (p.phase === "completed" && p.video) {
+             showNewClip(p.video);
+           } else if (p.phase === "failed") {
+-            showVideoFailureToast(p.error, tryClipAgain(p));
++            showVideoFailureToast(p.error, tryClipAgain(p), p.video_id);
+           }
+           return;
+         }
+@@ -2818,7 +2823,9 @@ function VideoGenerator({
+           notifyGalleryChanged("videos");
+         } else if (g.phase === "failed") {
+           if (savedJob) storeVideoJob(null, savedJob);
+-          showVideoFailureToast(g.error, tryClipAgain(g));
++          const tryAgain = tryClipAgain(g);
++          // The notice with "Try again" is the only way to fetch that clip, so it stays.
++          if (tryAgain || !failureTold(g.video_id)) showVideoFailureToast(g.error, tryAgain, g.video_id);
+         }
+       } catch {
+         // Best-effort resume: a failed probe leaves the idle view.
+diff --git a/studio/frontend/tests/image-metadata.test.ts b/studio/frontend/tests/image-metadata.test.ts
+index 08afdc29b71..dd0b878c2ca 100644
+--- a/studio/frontend/tests/image-metadata.test.ts
++++ b/studio/frontend/tests/image-metadata.test.ts
+@@ -535,6 +535,7 @@ test("a connected model's settings survive a round through the file", () => {
+     model_kind: "connection",
+     provider_id: "p1",
+     connection_options: { quality: "high" },
++    edit_match_source: true,
+     snapback: true,
+     sources: { init: { key: "a" } },
+   };
+diff --git a/studio/frontend/tests/restored-recipe-keeps-steps.test.ts b/studio/frontend/tests/restored-recipe-keeps-steps.test.ts
+index 21a99dd976f..cce516a5e92 100644
+--- a/studio/frontend/tests/restored-recipe-keeps-steps.test.ts
++++ b/studio/frontend/tests/restored-recipe-keeps-steps.test.ts
+@@ -187,6 +187,18 @@ function images() {
+   };
+ }
+ 
++test("Images: Ideogram 4.6 restores Match Image 1, not a custom size with the same dimensions", () => {
++  const { form, restore } = images();
++  form.recipeWorkflowTab = () => "edit";
++  form.externalModelId = null;
++  form.sizeLimits = { maxSide: 6272, maxPixels: 4096 ** 2 };
++  const edit = { ...image, model: "ideogram-ai/Ideogram-4.6-dev", workflow: "edit", width: 768, height: 432 };
++  restore({ ...edit, edit_match_source: true });
++  assert.equal(form.editSizing, "source");
++  restore(edit);
++  assert.equal(form.editSizing, "custom");
++});
++
+ const RESTORED = { steps: 12, guidance: 5 };
+ 
+ test("Images: loading the restored picture's model keeps its steps and guidance", async () => {
+diff --git a/studio/frontend/tests/video-generation-failure-toast.test.ts b/studio/frontend/tests/video-generation-failure-toast.test.ts
+index 8e32fd58931..ed0627f3f10 100644
+--- a/studio/frontend/tests/video-generation-failure-toast.test.ts
++++ b/studio/frontend/tests/video-generation-failure-toast.test.ts
+@@ -6,7 +6,7 @@
+ import assert from "node:assert/strict";
+ import test from "node:test";
+ 
+-import { readSrc } from "./helpers/kit.ts";
++import { installLocalStorageFake, readSrc } from "./helpers/kit.ts";
+ 
+ const MISMATCH =
+   "Video generation failed. RuntimeError: Input type (CPUBFloat16Type) and weight type " +
+@@ -71,9 +71,24 @@ test("the user's own Cancel stays silent", async () => {
+   assert.equal(videoFailureToast(refused)?.title, refused);
+ });
+ 
++test("a failure is told once: a reopened page asks before it repeats the server's last outcome", async () => {
++  const { store } = installLocalStorageFake();
++  const { failureTold, rememberFailureTold } = await import("../src/features/video/generation-failure.ts");
++  assert.equal(failureTold("one"), false);
++  rememberFailureTold("one");
++  assert.equal(failureTold("one"), true);
++  assert.equal(failureTold("two"), false, "the next failed clip is told");
++  assert.equal(failureTold(null), false, "a failure without a name is always told");
++  store.clear();
++  assert.equal(failureTold("one"), false);
++  // Clips that rendered beside the followed one are told by the same helper.
++  assert.match(readSrc("features/video/use-more-clips.ts"), /tryAgain\(reading\.progress\), clip\.videoId\);/);
++});
++
+ test("every failure toast on the Video page goes through one helper", () => {
+   const page = readSrc("features/video/video-page.tsx");
+-  assert.equal(page.match(/showVideoFailureToast\(([pg])\.error, tryClipAgain\(\1\)\);/g)?.length, 2);
++  assert.match(page, /showVideoFailureToast\(p\.error, tryClipAgain\(p\), p\.video_id\);/);
++  assert.match(page, /if \(tryAgain \|\| !failureTold\(g\.video_id\)\) showVideoFailureToast\(g\.error, tryAgain, g\.video_id\);/);
+   assert.match(page, /if \(!showVideoFailureToast\(refusal\) && refusal\) toast\.error\(refusal\);/);
+   assert.match(page, /action: tryAgain \? \{ label: "Try again", onClick: tryAgain \} : generationFailureLogsAction\(title\)/);
+   assert.match(page, /onFailed: showVideoFailureToast,/);
