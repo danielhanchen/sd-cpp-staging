@@ -1,0 +1,1583 @@
+diff --git a/studio/backend/core/inference/model_ids.py b/studio/backend/core/inference/model_ids.py
+index 24987a7c5a9..6912d79e066 100644
+--- a/studio/backend/core/inference/model_ids.py
++++ b/studio/backend/core/inference/model_ids.py
+@@ -151,3 +151,10 @@ def trains_as_deepseek_ocr(model, model_name: Optional[str] = None) -> bool:
+         return not _DEEPSEEK_OCR_ARCHITECTURES.isdisjoint(architectures)
+     name = str(model_name or "").lower()
+     return "deepseek" in name and "ocr" in name
++
++
++def model_changed_msg(kind: str) -> str:
++    return (
++        f"The {kind} model changed in another window or on another device. "
++        "Check the model and its settings, then try again."
++    )
+diff --git a/studio/backend/models/inference.py b/studio/backend/models/inference.py
+index 45dec6bc062..9568f679580 100644
+--- a/studio/backend/models/inference.py
++++ b/studio/backend/models/inference.py
+@@ -7273,6 +7273,10 @@ class DiffusionStatusResponse(BaseModel):
+         description = "The load_token of the model resident in the slot, also while another load is "
+         "in flight over it (equal to load_id when none is); a failed replacement leaves this model loaded.",
+     )
++    model_ref: Optional[str] = Field(
++        None,
++        description = "Names the loaded model; POST generate or queue with expect_model set to it never runs on another.",
++    )
+     resident_mib: Optional[int] = Field(
+         None,
+         description = "Best-effort memory the resident model holds, in MiB; null when unknown.",
+@@ -9529,6 +9533,10 @@ class VideoStatusResponse(BaseModel):
+         description = "The load_token of the model resident in the slot, also while another load is "
+         "in flight over it (equal to load_id when none is); a failed replacement leaves this model loaded.",
+     )
++    model_ref: Optional[str] = Field(
++        None,
++        description = "Names the loaded model; POST generate with expect_model set to it never runs on another.",
++    )
+     resident_mib: Optional[int] = Field(
+         None,
+         description = "Best-effort memory the resident model holds, in MiB; null when unknown.",
+diff --git a/studio/backend/routes/inference.py b/studio/backend/routes/inference.py
+index 213807f8429..5e64c011fe1 100644
+--- a/studio/backend/routes/inference.py
++++ b/studio/backend/routes/inference.py
+@@ -4179,7 +4179,12 @@ from state.tool_approvals import (
+     tool_decision_is_pending,
+ )
+ 
+-from core.inference.model_ids import display_model_name, model_id_matches, public_model_id
++from core.inference.model_ids import (
++    display_model_name,
++    model_changed_msg,
++    model_id_matches,
++    public_model_id,
++)
+ from core.inference.api_monitor import api_monitor
+ from core.inference.image_orientation import exif_upright
+ from core.inference.photo_details import drop_photo_details, without_details
+@@ -60930,15 +60935,23 @@ async def generate_diffusion_image(
+     request: DiffusionGenerateRequest,
+     http_request: Request,
+     current_subject: str = Depends(get_current_subject),
++    expect_model: Annotated[Optional[str], Query(max_length = 1024)] = None,
+ ):
++    """``expect_model`` (``model_ref`` of GET /images/status) refuses the request when another model is loaded."""
+     from core.inference import temporary_media
+     with temporary_media.made_in(request.temporary_chat):
+         return await _padded_for_page(
+-            http_request, _generate_direct_image(request, http_request), label = "Image generation"
++            http_request,
++            _generate_direct_image(request, http_request, expect_model),
++            label = "Image generation",
+         )
+ 
+ 
+-async def _generate_direct_image(request: DiffusionGenerateRequest, http_request: Request):
++async def _generate_direct_image(
++    request: DiffusionGenerateRequest,
++    http_request: Request,
++    expect_model: Optional[str] = None,
++):
+     if request.provider_id:
+         return await _external_image_generation(request, http_request)
+     headers = http_request.headers if http_request is not None else {}
+@@ -60961,6 +60974,17 @@ async def _generate_direct_image(request: DiffusionGenerateRequest, http_request
+                 detail = IMAGE_LOAD_IN_FLIGHT_MSG,
+                 headers = problem_headers("loading", kind = "image"),
+             )
++    expected = None
++    if expect_model is not None:
++        from core.inference.diffusion_engine_router import get_active_diffusion_engine
++
++        status = await asyncio.to_thread(get_active_diffusion_engine().status)
++        try:
++            _require_expected_image_model(status, expect_model)
++        except HTTPException:
++            _direct_sequences.pop(sequence, None)
++            raise
++        expected = _resident_load(status)
+     global _direct_image_runs, _direct_image_last_end, _direct_image_last_account
+     _direct_image_runs += 1
+     if _image_queue is not None:
+@@ -60972,8 +60996,14 @@ async def _generate_direct_image(request: DiffusionGenerateRequest, http_request
+     try:
+         if request.xy is not None:
+             response = await _generate_xy_grid(request)
+-        else:
++        elif expected is None:
+             response = await _generate_diffusion_image_core(request, coalesce = True)
++        else:
++            from core.inference.diffusion_families import pin_checkpoint
++
++            # A model swapped in while the prompt is enhanced is refused as well.
++            with pin_checkpoint(expected[1]):
++                response = await _generate_diffusion_image_core(request, expected[0], coalesce = True)
+         finished = True
+         return response
+     finally:
+@@ -63169,6 +63199,9 @@ async def diffusion_status(
+         **status_dict,
+         "load_id": load_id,
+         "resident_load_id": resident_load_id,
++        "model_ref": (
++            remote_unsloth_images.model_id(status_dict) if status_dict.get("loaded") else None
++        ),
+         "chat_swap_available": can_swap,
+         "chat_swap_model": swap_model,
+     }
+@@ -63479,6 +63512,14 @@ def _resident_load(status: dict):
+     )
+ 
+ 
++def _require_expected_image_model(status: dict, expect_model: str) -> None:
++    from core.inference.diffusion_engine_router import annotate_status
++    if status.get("loaded") and (
++        remote_unsloth_images.model_id(annotate_status(status)) != expect_model
++    ):
++        raise HTTPException(status_code = 409, detail = model_changed_msg("image"))
++
++
+ def _engine_rendering() -> bool:
+     from core.inference.gpu_arbiter import DIFFUSION
+     from core.inference.media_keepwarm import engine_if_imported
+@@ -63776,7 +63817,8 @@ async def enqueue_diffusion_image(
+     """Add a generate request to the queue. Jobs run in queue order, one at a time (two at once where the model gives
+     each of two cards a whole picture); accounts take turns. A job runs only on the model loaded when it was
+     queued: nothing loaded is a 409 here, and a model swapped in meanwhile fails the job instead of reloading.
+-    ``expect_model`` (an id from this Unsloth's capabilities) refuses the job when another model is loaded."""
++    ``expect_model`` (an id from this Unsloth's capabilities, or ``model_ref`` of GET /images/status) refuses the job
++    when another model is loaded."""
+     from core.inference.diffusion_engine_router import get_active_diffusion_engine
+     from core.inference.diffusion_families import DIFFUSION_NOT_LOADED_MSG
+     from core.inference.image_queue import QueueFull
+@@ -63798,12 +63840,7 @@ async def enqueue_diffusion_image(
+     if load is None:
+         raise HTTPException(status_code = 409, detail = DIFFUSION_NOT_LOADED_MSG)
+     if expect_model is not None:
+-        from core.inference.diffusion_engine_router import annotate_status
+-        if remote_unsloth_images.model_id(annotate_status(status)) != expect_model:
+-            raise HTTPException(
+-                status_code = 409,
+-                detail = "The image model changed before this image was queued. Pick the model again, then try again.",
+-            )
++        _require_expected_image_model(status, expect_model)
+     _note_image_account()
+     queue = _get_image_queue()
+     try:
+diff --git a/studio/backend/routes/video.py b/studio/backend/routes/video.py
+index fc7fea76d61..ffee0c8d277 100644
+--- a/studio/backend/routes/video.py
++++ b/studio/backend/routes/video.py
+@@ -46,7 +46,7 @@ from auth.authentication import (
+     request_admitted_without_credential,
+ )
+ from core.inference import hub_replay
+-from core.inference.model_ids import public_model_id
++from core.inference.model_ids import model_changed_msg, public_model_id
+ from hub.dependencies import get_hf_token
+ from hub.services.models import account_access
+ from hub.services.models.account_access import media_link_account, media_link_target
+@@ -1201,6 +1201,7 @@ async def generate_video(
+     hf_token: Optional[str] = Depends(get_hf_token),
+     *,
+     http_request: Request = None,
++    expect_model: Annotated[Optional[str], Query(max_length = 1024)] = None,
+ ):
+     """Start a generation job and return at once (the begin_load pattern): a clip
+     takes minutes, and secure mode's tunnel caps the origin response window near
+@@ -1216,7 +1217,9 @@ async def generate_video(
+     when it is not the resident one.
+ 
+     ``generator`` names a saved connection's model instead: its provider makes the clip beside any
+-    local render, and the same routes follow and stop it by its ``video_id``."""
++    local render, and the same routes follow and stop it by its ``video_id``.
++
++    ``expect_model`` (``model_ref`` of GET /video/status) refuses the clip when another model is loaded."""
+     from core.inference import hosted_video_jobs
+ 
+     if request.generator:
+@@ -1243,6 +1246,10 @@ async def generate_video(
+                 else uuid.uuid4().hex
+             )
+             return await _generate_with_connection(request, video_id)
++        if expect_model is not None:
++            status = await asyncio.to_thread(_video_backend().status)
++            if status.get("loaded") and _model_ref(status) != expect_model:
++                raise HTTPException(status_code = 409, detail = model_changed_msg("video"))
+         return await _generate_here(request, current_subject, hf_token, uuid.uuid4().hex)
+ 
+     if request.request_id:
+@@ -1250,6 +1257,12 @@ async def generate_video(
+     return await start()
+ 
+ 
++def _model_ref(status: dict) -> str:
++    """One MiniMax-H3 repo holds a model for start and end pictures and one for references."""
++    from core.inference.remote_unsloth_images import model_id
++    return ":".join(filter(None, (model_id(status), status.get("h3_task"))))
++
++
+ async def _generate_here(
+     request: VideoGenerateRequest, current_subject: str, hf_token: Optional[str], video_id: str
+ ) -> VideoGenerateResponse:
+@@ -1718,7 +1731,12 @@ async def video_status(
+     if status_dict.get("loaded") and status_dict.get("resident_mib") is None:
+         from core.inference.gpu_residency import media_owner_held_mib
+         status_dict = {**status_dict, "resident_mib": media_owner_held_mib("video")}
+-    status_dict = {**status_dict, "load_id": load_id, "resident_load_id": resident_load_id}
++    status_dict = {
++        **status_dict,
++        "load_id": load_id,
++        "resident_load_id": resident_load_id,
++        "model_ref": _model_ref(status_dict) if status_dict.get("loaded") else None,
++    }
+     # This route answers after the resolving request ended, so there is no handle to restore.
+     return redact_host_paths(VideoStatusResponse(**status_dict), via_api_key = via_api_key)
+ 
+diff --git a/studio/backend/tests/test_image_queue_routes.py b/studio/backend/tests/test_image_queue_routes.py
+index 7f01b254043..4f5ac46477c 100644
+--- a/studio/backend/tests/test_image_queue_routes.py
++++ b/studio/backend/tests/test_image_queue_routes.py
+@@ -23,6 +23,7 @@ if _TESTS_DIR not in sys.path:
+ from test_diffusion_routes import client  # noqa: E402,F401  (fixture)
+ 
+ QUEUE = "/api/inference/images/queue"
++GENERATE = "/api/inference/images/generate"
+ 
+ 
+ @pytest.fixture
+@@ -1022,3 +1023,68 @@ def test_a_job_that_no_worker_will_finish_does_not_hold_a_run(gated, monkeypatch
+     queue._jobs.clear()
+     sending.join(5)
+     assert not stuck and two.replies == {"run": 200}
++
++
++def _names(backend, **model):
++    real = type(backend).status
++    named = {
++        "repo_id": "unsloth/Z-Image-Turbo-GGUF",
++        "gguf_filename": "z-image-turbo-Q4_K_S.gguf",
++        **model,
++    }
++    backend.status = lambda: {**real(backend), **named}
++
++
++def test_a_page_that_shows_another_model_gets_no_picture_of_it(gated):
++    client, gates, order, backend = gated
++    _names(backend)
++    shown = client.get("/api/inference/images/status").json()["model_ref"]
++    assert shown == "unsloth/Z-Image-Turbo-GGUF:z-image-turbo-Q4_K_S.gguf"
++    for prompt in ("direct", "queued", "after", "without"):
++        _gate(gates, prompt).set()
++    _names(backend, gguf_filename = "z-image-turbo-Q8_0.gguf")
++    ask = {"params": {"expect_model": shown}}
++    for path, prompt in ((GENERATE, "direct"), (QUEUE, "queued")):
++        refused = client.post(path, json = {"prompt": prompt}, **ask)
++        assert refused.status_code == 409 and "The image model changed" in refused.json()["detail"]
++    assert order == [] and _jobs(client) == []
++    # Without the parameter nothing changes, and the page may ask again once it shows the new model.
++    assert client.post(GENERATE, json = {"prompt": "without"}).status_code == 200
++    now = client.get("/api/inference/images/status").json()["model_ref"]
++    assert now != shown
++    _names(backend)
++    assert client.post(GENERATE, json = {"prompt": "after"}, **ask).status_code == 200
++    assert client.post(QUEUE, json = {"prompt": "queued"}, **ask).status_code == 200
++    _wait(client, lambda jobs: jobs and jobs[0]["status"] == "done")
++    assert order == ["without", "after", "queued"]
++
++
++def test_a_model_swapped_in_while_the_prompt_is_enhanced_is_refused(gated, monkeypatch):
++    client, gates, order, backend = gated
++    _names(backend)
++    shown = client.get("/api/inference/images/status").json()["model_ref"]
++    enhance = inference_routes._enhance_generate_prompts
++
++    async def swapped(*args, **kwargs):
++        _names(backend, repo_id = "unsloth/another-model")
++        return await enhance(*args, **kwargs)
++
++    seen = {}
++    monkeypatch.setattr(inference_routes, "_enhance_generate_prompts", swapped)
++
++    def generate(**kwargs):
++        seen.update(kwargs)
++        raise ValueError("seen")
++
++    monkeypatch.setattr(backend, "generate", generate)
++    client.post(GENERATE, json = {"prompt": "x"}, params = {"expect_model": shown})
++    # The engine compares this with what it holds under its own lock.
++    assert seen["expected_load"].repo_id == "unsloth/Z-Image-Turbo-GGUF"
++
++
++def test_with_nothing_loaded_the_page_reads_that_and_not_a_changed_model(client, monkeypatch):
++    monkeypatch.setattr(inference_routes, "_image_queue", None)
++    assert client.get("/api/inference/images/status").json()["model_ref"] is None
++    for path in (GENERATE, QUEUE):
++        refused = client.post(path, json = {"prompt": "x"}, params = {"expect_model": "a:b"})
++        assert refused.status_code == 409 and "changed" not in refused.json()["detail"]
+diff --git a/studio/backend/tests/test_video_routes.py b/studio/backend/tests/test_video_routes.py
+index 0173dbfa5c7..fc3b6e49b9c 100644
+--- a/studio/backend/tests/test_video_routes.py
++++ b/studio/backend/tests/test_video_routes.py
+@@ -561,6 +561,22 @@ def test_generate_happy_path_persists_and_reports_record(client, monkeypatch):
+     assert fetched.content == b"MP4-FAKE-BYTES"
+ 
+ 
++def test_a_page_that_shows_another_model_gets_no_clip_of_it(client, monkeypatch):
++    _shared_setup_1(client)
++    url = "/api/inference/video/generate"
++    status = lambda: client.get("/api/inference/video/status").json()  # noqa: E731
++    shown = status()["model_ref"]
++    assert shown == "unsloth/LTX-2.3-GGUF"
++    assert client.post(url, json = {"prompt": "a"}, params = {"expect_model": shown}).status_code == 200
++    real = _FakeBackend.status
++    for other in ({"gguf_filename": "other.gguf"}, {"h3_task": "ref2va"}):
++        monkeypatch.setattr(_FakeBackend, "status", lambda self: {**real(self), **other})
++        refused = client.post(url, json = {"prompt": "b"}, params = {"expect_model": shown})
++        assert refused.status_code == 409 and "The video model changed" in refused.json()["detail"]
++        assert status()["model_ref"] != shown
++    assert client.post(url, json = {"prompt": "c"}).status_code == 200
++
++
+ def test_generate_accepts_a_half_specified_size_without_a_keyframe(client):
+     """A half-given size is only ambiguous with a keyframe; the route must accept it without one."""
+     backend = video_module.get_video_backend()
+diff --git a/studio/frontend/src/features/images/api.ts b/studio/frontend/src/features/images/api.ts
+index a2b3d78be78..55ccb2bdb90 100644
+--- a/studio/frontend/src/features/images/api.ts
++++ b/studio/frontend/src/features/images/api.ts
+@@ -39,6 +39,7 @@ import type { MultiGpuStatus } from "@/lib/multi-gpu-placement";
+ export interface DiffusionStatus {
+   load_id?: string | null;
+   resident_load_id?: string | null;
++  model_ref?: string | null;
+   chat_swap_available?: boolean;
+   chat_swap_model?: string | null;
+   loaded: boolean;
+@@ -604,16 +605,21 @@ export function endSequenceWithPage(id: string): (complete: boolean) => void {
+   };
+ }
+ 
++/** The server then refuses the request when another window or device has loaded another model. */
++const expectModelQuery = (model?: string | null): string =>
++  model ? `?expect_model=${encodeURIComponent(model)}` : "";
++
+ /** On GenerateResponseLostError settle the run, don't retry. `more`: server holds next job for next run. */
+ export async function generateDiffusionImage(
+   body: DiffusionGenerateRequest,
+   sequence?: { id: string; more: boolean },
++  expectModel?: string | null,
+ ): Promise<DiffusionGenerateResponse> {
+   let response: Response;
+   try {
+     // No retry: a re-sent POST re-runs the generation.
+     const reply = await authFetch(
+-      "/api/inference/images/generate",
++      `/api/inference/images/generate${expectModelQuery(expectModel)}`,
+       {
+         method: "POST",
+         headers: {
+@@ -694,11 +700,14 @@ function queueJobs(body: unknown): ImageQueueJob[] {
+   return Array.isArray(jobs) ? (jobs as ImageQueueJob[]) : [];
+ }
+ 
+-export async function enqueueDiffusionImage(body: DiffusionGenerateRequest): Promise<ImageQueueJob> {
++export async function enqueueDiffusionImage(
++  body: DiffusionGenerateRequest,
++  expectModel?: string | null,
++): Promise<ImageQueueJob> {
+   // No retry: a re-sent POST queues the run twice.
+   return parseJson(
+     await authFetch(
+-      "/api/inference/images/queue",
++      `/api/inference/images/queue${expectModelQuery(expectModel)}`,
+       {
+         method: "POST",
+         headers: { "Content-Type": "application/json" },
+diff --git a/studio/frontend/src/features/images/image-model-recall.ts b/studio/frontend/src/features/images/image-model-recall.ts
+index bc12116cfe8..4c346d35008 100644
+--- a/studio/frontend/src/features/images/image-model-recall.ts
++++ b/studio/frontend/src/features/images/image-model-recall.ts
+@@ -404,6 +404,11 @@ function readPendingImageLoad(): PendingImageLoad | null {
+   }
+ }
+ 
++/** Another window or device loaded the model the status names now; `own`: this page did. */
++export function loadedElsewhere(seen: string | null, now: string | null | undefined, own: boolean): boolean {
++  return Boolean(seen && now && seen !== now && !own);
++}
++
+ export function finishedLoadTarget<T extends ImageModelKey & { fieldFiles?: ImageComponentFiles }>(
+   current: T | null,
+   status: Parameters<typeof matchesRememberedModel>[1] & Parameters<typeof forgetStaleImageComponents>[1],
+diff --git a/studio/frontend/src/features/images/images-page.tsx b/studio/frontend/src/features/images/images-page.tsx
+index e697c69756a..f5d4d901970 100644
+--- a/studio/frontend/src/features/images/images-page.tsx
++++ b/studio/frontend/src/features/images/images-page.tsx
+@@ -10,7 +10,7 @@ import {
+ import { cardForRow } from "@/lib/media-load-cards";
+ import { modelErrorToast } from "@/lib/model-error-toast";
+ import { generationFailureLogsAction } from "@/features/settings/lib/view-logs-action";
+-import { isRetiredCopySnapshot, readImageModel, retiredSnapshotAsLoaded, rememberImageModel, matchesRememberedModel, componentFilesMatch, componentFieldsOwnerAfterLoad, componentFilesForModel, forgetStaleImageComponents, forgetStaleResidentComponents, recalledComponentFiles, reconcileRememberedComponents, rememberLoadedImageComponents, recoveredComponentFields, seedImageComponents, rememberPendingImageLoad, clearPendingImageLoad, finishedLoadTarget, type ImageComponentFiles, type ImageModelKey, type RememberedImageModel } from "./image-model-recall";
++import { isRetiredCopySnapshot, loadedElsewhere, readImageModel, retiredSnapshotAsLoaded, rememberImageModel, matchesRememberedModel, componentFilesMatch, componentFieldsOwnerAfterLoad, componentFilesForModel, forgetStaleImageComponents, forgetStaleResidentComponents, recalledComponentFiles, reconcileRememberedComponents, rememberLoadedImageComponents, recoveredComponentFields, seedImageComponents, rememberPendingImageLoad, clearPendingImageLoad, finishedLoadTarget, type ImageComponentFiles, type ImageModelKey, type RememberedImageModel } from "./image-model-recall";
+ import { componentFileFields, splitComponentFileList } from "./component-files";
+ import { LoraAddMenu } from "./lora-add-menu";
+ import type { CompareContext } from "./compare/compare-axes";
+@@ -65,6 +65,7 @@ import {
+   useNativeDropTarget,
+ } from "@/features/native-intents";
+ import { useImageCrop } from "@/hooks/use-image-crop";
++import { useOnReturn } from "@/hooks/use-on-return";
+ import { usePendingReload } from "@/hooks/use-pending-reload";
+ import { useRestoredPrecision } from "@/hooks/use-restored-precision";
+ import { GuidedTour, useGuidedTourController } from "@/features/tour";
+@@ -567,6 +568,7 @@ import {
+   shouldOfferGenerateAnyway,
+   shouldRunQueuedOversizedRetry,
+ } from "./lib/memory-refusal";
++import { type WaitingForm, submittedForm, withModelDefaults } from "./lib/submitted-form";
+ import { LORA_MAY_FIT_NOTE, LORA_RELOAD_ACTION, LORA_RELOAD_TITLE, LoraReloadRefusalError, isLoraEngineRefusal, loraReloadReason, lorasMayFit, waitingLorasNote } from "./lib/lora-reload";
+ import { loraPresetRecipe, pickRecipe, type StepRecipe } from "./lib/lora-preset";
+ import { generateGate, pickReleasedWhileNewest } from "./lib/generate-gate";
+@@ -1747,6 +1749,48 @@ function reportLoadFailure(failure: unknown, fallback: string): void {
+ }
+ 
+ type Busy = "loading" | "unloading" | "generating" | null;
++/** What Generate reads from the form. The choices kept for each model (sampler, shift, enhancer) are read when it has loaded. */
++type GenerateForm = {
++  workflow: WorkflowId;
++  prompt: string;
++  negativePrompt: string;
++  width: number;
++  height: number;
++  steps: number;
++  guidance: number;
++  seed: string;
++  pickedBatchSize: number;
++  count: number;
++  loras: LoraSpecInput[];
++  initImage: string | null;
++  initSourceId: string | null;
++  maskImage: string | null;
++  referenceImages: string[];
++  strength: number;
++  inpaintStrength: number;
++  extendPct: number;
++  extendSides: ExtendSides;
++  upscaleFactor: number;
++  upscaleStrength: number;
++  upscaleModel: string | null;
++  editSizing: EditSizing;
++  matchResolution: number;
++  referenceResolution: number | null;
++  pickedLocalizedMode: LocalizedEditMode | null;
++  localizedLayer: string | null;
++  maskBlur: number;
++  inpaintOnlyMasked: boolean;
++  inpaintPadding: number;
++  hires: HiresChoice;
++  detailerOn: boolean;
++  detailerOptions: DetailerOptions;
++  sdChoice: SdControlsChoice;
++  controlnetId: string;
++  controlImage: string | null;
++  controlType: string;
++  controlStrength: number;
++  draftFirst: boolean;
++};
+ type ImageLoadOptions = { kind: "gguf" | "single_file" | "pipeline"; filename?: string; displayRepoId?: string; baseRepo?: string };
+ type LastLoad = { repoId: string } & ImageLoadOptions & Pick<RememberedImageModel, "textEncoderFiles" | "vaeFile"> & {
+   fieldFiles?: ImageComponentFiles;
+@@ -1804,7 +1848,7 @@ export function ImagesPage({
+   const imageInfoStamp = useLibrarySettingsStore((state) => state.imageInfoStamp);
+   const [rememberedModel, setRememberedModel] = useState(readImageModel);
+   // `load: "next"` waits for a staged load to start (planning / companion downloads bump no sequence) and binds to it then.
+-  const pendingRecalledGeneration = useRef<{ model: RememberedImageModel; load: number | "next"; workflow: WorkflowId; allowOversized?: boolean } | null>(null);
++  const pendingRecalledGeneration = useRef<{ model: RememberedImageModel; load: number | "next"; form: WaitingForm<GenerateForm>; allowOversized?: boolean } | null>(null);
+   const nvfp4Diffusion = useNvfp4Diffusion();
+   const nvfp4DiffusionKnown = useNvfp4DiffusionKnown();
+   const connections = useExternalProvidersStore((s) => s.providers);
+@@ -2081,8 +2125,8 @@ export function ImagesPage({
+   const replanReloadRef = useRef<((repoId: string, opts: ImageLoadOptions, snapshot: LoadAdvanced) => Promise<boolean>) | null>(null);
+   const { offer: offerLoadAnyway, dismiss: dismissLoadAnyway, dialog: loadAnywayDialog } = useLoadAnywayPrompt();
+   // Queued: "Generate anyway" is clickable before the refused run releases busy.
+-  const [oversizedRetryQueued, setOversizedRetryQueued] = useState(false);
+-  const [loraRefusal, setLoraRefusal] = useState<string | null>(null);
++  const [oversizedRetryQueued, setOversizedRetryQueued] = useState<GenerateForm | null>(null);
++  const [loraRefusal, setLoraRefusal] = useState<{ message: string; form: GenerateForm } | null>(null);
+   const [modelSelectionAction, setModelSelectionAction] = useState<"load" | "download">("load");
+   const [speedMode, setSpeedMode] = useState<"auto" | "off" | "eager" | "default" | "max">("auto");
+   const [engineChoice, setEngineChoice] = useState<EngineChoice>("auto");
+@@ -2156,6 +2200,7 @@ export function ImagesPage({
+   const lastLoad = useRef<LastLoad | null>(null);
+   const [canReapply, setCanReapply] = useState(false);
+   const seededResident = useRef<string | null>(null);
++  const seededModel = useRef<{ ref: string | null; loadingHere?: boolean; restored?: string | null }>({ ref: null });
+ 
+   const [busy, setBusy] = useState<Busy>(null);
+   // A reload stops the backend upsampler; this re-warms it.
+@@ -2236,8 +2281,11 @@ export function ImagesPage({
+   const sizeLimits = useMemo(() => sizeLimitsFrom(conditioning), [conditioning]);
+   const unifiedEdit = Boolean(conditioning?.unified_edit);
+   const localizedEdit = Boolean(conditioning?.localized_edit_modes?.length);
+-  const localizedMode =
+-    pickedLocalizedMode && conditioning?.localized_edit_modes?.includes(pickedLocalizedMode) ? pickedLocalizedMode : null;
++  const localizedModeFor = useCallback(
++    (picked: LocalizedEditMode | null) => (picked && conditioning?.localized_edit_modes?.includes(picked) ? picked : null),
++    [conditioning],
++  );
++  const localizedMode = localizedModeFor(pickedLocalizedMode);
+   const multiImageEdit = !unifiedEdit && Boolean(conditioning?.multi_image_edit);
+   const referenceResolutions = conditioning?.reference_resolutions ?? [];
+   const maxExtras = maxAdditionalImages(conditioning, workflow === "edit" && unifiedEdit ? localizedMode : null);
+@@ -2724,8 +2772,12 @@ export function ImagesPage({
+   const controlnetCapable = !external && controlnetSupported;
+   const controlnetNote = controlnetFitNote(controlnetId, status);
+   // What Create sends as a ControlNet run (strength 0 runs plain text-to-image): its SDXL pipeline has no CFG rescale.
+-  const controlnetEngaged =
+-    controlnetCapable && Boolean(controlnetId && controlImage) && workflow === "create" && controlStrength > 0;
++  const controlnetRuns = useCallback(
++    (form: Pick<GenerateForm, "workflow" | "controlnetId" | "controlImage" | "controlStrength">) =>
++      controlnetCapable && Boolean(form.controlnetId && form.controlImage) && form.workflow === "create" && form.controlStrength > 0,
++    [controlnetCapable],
++  );
++  const controlnetEngaged = controlnetRuns({ workflow, controlnetId, controlImage, controlStrength });
+   const onlyMaskedSupported = (remote ?? (external ? null : status))?.supports_inpaint_only_masked === true;
+   const negativeCapable = remote
+     ? remote.supports_negative_prompt
+@@ -2812,12 +2864,16 @@ export function ImagesPage({
+   const detailerCapable = detailerModelCapable(status, Boolean(external));
+   const detailerSegmenter = useDetailerSegmenter(detailerCapable, loadedModelKey(status) ?? "");
+   const detailerReady = detailerAvailable(status, Boolean(external), detailerSegmenter);
+-  const negativeEngaged =
+-    negativeCapable &&
+-    (negativeMinGuidance === null ||
+-      effectiveGuidance > negativeMinGuidance ||
+-      hiresEngagesNegative(hires, hiresCapability, workflow, negativeMinGuidance) ||
+-      detailerEngagesNegative(detailerOn, detailerReady, detailerOptions, negativeMinGuidance));
++  const negativeEngagedFor = useCallback(
++    (cfg: number, form: Pick<GenerateForm, "workflow" | "hires" | "detailerOn" | "detailerOptions">) =>
++      negativeCapable &&
++      (negativeMinGuidance === null ||
++        cfg > negativeMinGuidance ||
++        hiresEngagesNegative(form.hires, hiresCapability, form.workflow, negativeMinGuidance) ||
++        detailerEngagesNegative(form.detailerOn, detailerReady, form.detailerOptions, negativeMinGuidance)),
++    [negativeCapable, negativeMinGuidance, hiresCapability, detailerReady],
++  );
++  const negativeEngaged = negativeEngagedFor(effectiveGuidance, { workflow, hires, detailerOn, detailerOptions });
+   const insertEmbedding = useCallback((trigger: string, target: "prompt" | "negative") => {
+     if (target === "negative") setNegativePrompt((p) => withEmbeddingTrigger(p, trigger));
+     else setPrompt((p) => withEmbeddingTrigger(p, trigger));
+@@ -3580,6 +3636,8 @@ export function ImagesPage({
+     const restored = restoredRecipe.current;
+     if (!restored || !restoredModelLanded(restored, loaded, ggufQuantLabel)) return;
+     restoredRecipe.current = null;
++    // Also when another window or device loaded it.
++    seededModel.current.restored = loaded.model_ref;
+     const { recipe, shown, cutTo } = restored;
+     setSteps((cur) => (cur === cutTo ? recipe.steps : cur));
+     // Its LoRAs are this family's, so the family change must not drop them.
+@@ -3626,6 +3684,8 @@ export function ImagesPage({
+     }
+   }, [setStatusIfNewest]);
+ 
++  useOnReturn(active && pageMode !== "train" && busy === null, refreshStatus);
++
+   const leftForTrain = useRef(false);
+   useEffect(() => {
+     if (pageMode === "train") {
+@@ -3771,6 +3831,8 @@ export function ImagesPage({
+         if (loadedRecipe && !pickRecipeSuperseded.current?.()) {
+           setSteps((cur) => (cur === DEFAULT_GEN.steps ? loadedRecipe.steps : cur));
+           setGuidance((cur) => (cur === DEFAULT_GEN.guidance ? loadedRecipe.guidance : cur));
++          const waiting = pendingRecalledGeneration.current?.form;
++          if (waiting) waiting.atPress = withModelDefaults(waiting.atPress, DEFAULT_GEN, loadedRecipe);
+         }
+         const awaitsSize = pickAwaitsSize.current;
+         pickAwaitsSize.current = false;
+@@ -4045,8 +4107,18 @@ export function ImagesPage({
+   // Without the resident model's recipe, flux.1-dev generates garbage at 9 steps.
+   const residentSeeded = useRef(false);
+   useEffect(() => {
++    if (busy === "loading") seededModel.current.loadingHere = true;
+     const repoId = status?.loaded ? status.repo_id : null;
+-    if (!repoId) return;
++    const { ref, loadingHere, restored } = seededModel.current;
++    if (!status || !repoId || external || (ref && busy !== null)) return;
++    seededModel.current = { ref: status.model_ref ?? null };
++    const own = lastLoad.current;
++    if (loadedElsewhere(ref, status.model_ref, Boolean(loadingHere) || (own !== null && matchesRememberedModel(own, status)))) {
++      // Its own steps and guidance, as after a reload of the page.
++      lastLoad.current = null;
++      seededResident.current = null;
++      residentSeeded.current = true;
++    }
+     if (lastLoad.current) return;
+     const seedKey = `${repoId}\0${residentDefaults}\0${residentSteps}\0${residentGuidance}`;
+     if (seededResident.current === seedKey) return;
+@@ -4061,6 +4133,10 @@ export function ImagesPage({
+       component_files: status?.component_files,
+     });
+     if (resident) lastLoad.current = resident;
++    if (restored && restored === status.model_ref) {
++      residentSeeded.current = true;
++      return;
++    }
+     // A stored recipe is the user's choice, so it outranks resident defaults on the first seed.
+     if (!residentSeeded.current) {
+       residentSeeded.current = true;
+@@ -4089,6 +4165,9 @@ export function ImagesPage({
+     residentDefaults,
+     residentSteps,
+     residentGuidance,
++    busy,
++    external,
++    status?.model_ref,
+     status?.display_repo_id,
+     status?.loaded,
+     status?.repo_id,
+@@ -5188,9 +5267,28 @@ export function ImagesPage({
+     },
+   });
+ 
++  const generateForm = useMemo<GenerateForm>(
++    () => ({
++      workflow, prompt, negativePrompt, width, height, steps, guidance, seed, pickedBatchSize, count, loras,
++      initImage, initSourceId, maskImage, referenceImages, strength, inpaintStrength,
++      extendPct, extendSides, upscaleFactor, upscaleStrength, editSizing,
++      upscaleModel, matchResolution, referenceResolution, pickedLocalizedMode, localizedLayer,
++      maskBlur, inpaintOnlyMasked, inpaintPadding, hires, detailerOn, detailerOptions, sdChoice,
++      controlnetId, controlImage, controlType, controlStrength, draftFirst,
++    }),
++    [
++      workflow, prompt, negativePrompt, width, height, steps, guidance, seed, pickedBatchSize, count, loras,
++      initImage, initSourceId, maskImage, referenceImages, strength, inpaintStrength,
++      extendPct, extendSides, upscaleFactor, upscaleStrength, editSizing,
++      upscaleModel, matchResolution, referenceResolution, pickedLocalizedMode, localizedLayer,
++      maskBlur, inpaintOnlyMasked, inpaintPadding, hires, detailerOn, detailerOptions, sdChoice,
++      controlnetId, controlImage, controlType, controlStrength, draftFirst,
++    ],
++  );
++
+   // INT8 / FP8 builds take LoRAs only at load.
+   const reloadWithLoras = useCallback(
+-    (thenGenerate: boolean) => {
++    (thenGenerate: boolean, submitted?: GenerateForm) => {
+       if (busy !== null || !status?.loaded || !status.repo_id) return;
+       const kind = status.model_kind;
+       const resumable =
+@@ -5205,7 +5303,7 @@ export function ImagesPage({
+         pendingRecalledGeneration.current = {
+           model,
+           load: "next",
+-          workflow,
++          form: { atPress: submitted ?? generateForm, meanwhile: generateForm },
+           allowOversized: oversizedOnce.current,
+         };
+       }
+@@ -5222,7 +5320,7 @@ export function ImagesPage({
+             : "Quantized builds take LoRAs only when they load.",
+       });
+     },
+-    [busy, status, workflow, reapplyLoad],
++    [busy, status, generateForm, reapplyLoad],
+   );
+ 
+   const offerLoraReload = useCallback(
+@@ -5893,7 +5991,8 @@ export function ImagesPage({
+     );
+     applyRecipe(next);
+   };
+-  const canDraft = !external && workflow === "create" && Boolean(status?.loaded) && isWorkflowEnabled("upscale", supported);
++  const draftCapable = !external && Boolean(status?.loaded) && isWorkflowEnabled("upscale", supported);
++  const canDraft = draftCapable && workflow === "create";
+   const drafting = draftFirst && canDraft;
+   const shownTiers = tiers.filter((tier) => tier.id !== "draft");
+   const applyTier = (id: string) => {
+@@ -5915,7 +6014,28 @@ export function ImagesPage({
+       ? "Checking the connected model…"
+       : null;
+   const runsHere = externalModelId === null;
+-  const handleGenerate = useCallback(async (toQueue = false) => {
++  const modelShown = status?.loaded ? status.model_ref : null;
++  const handleGenerate = useCallback(async (toQueue = false, submitted?: GenerateForm) => {
++    // A Generate that had to load its model first draws what was submitted, not the next picture in the form.
++    const form = submitted ?? generateForm;
++    const {
++      workflow, prompt, negativePrompt, width, height, guidance, seed, pickedBatchSize, count, loras,
++      initImage, initSourceId, maskImage, referenceImages, strength, inpaintStrength,
++      extendPct, extendSides, upscaleFactor, upscaleStrength, editSizing,
++      upscaleModel, matchResolution, referenceResolution, pickedLocalizedMode, localizedLayer,
++      maskBlur, inpaintOnlyMasked, inpaintPadding, hires, detailerOn, detailerOptions, sdChoice,
++      controlnetId, controlImage, controlType, controlStrength, draftFirst,
++    } = form;
++    const steps = maxSteps === null ? form.steps : Math.min(form.steps, maxSteps);
++    const batchSize = Math.min(pickedBatchSize, maxBatch);
++    const localizedMode = localizedModeFor(pickedLocalizedMode);
++    const cfg = guidanceFixed ? effectiveGuidance : guidance;
++    const negativeEngaged = negativeEngagedFor(cfg, form);
++    const controlnetEngaged = controlnetRuns(form);
++    const maxExtras = maxAdditionalImages(conditioning, workflow === "edit" && unifiedEdit ? localizedMode : null);
++    const drafting = draftFirst && draftCapable && workflow === "create";
++    const fastCfgShown = fastCfgAvailable(status, cfg, Boolean(external));
++    const loraReload = loraCapable && (queueWaiting || !lorasMayFit(status, loras)) ? loraReloadReason(status, loras) : null;
+     // Vary, Compare and Queue land here too: none may run here for a computer that went away.
+     if (computerProblem) {
+       varyOnce.current = null;
+@@ -6006,7 +6126,19 @@ export function ImagesPage({
+     let condUpscale: number | undefined;
+     let condFields: ReturnType<typeof conditionedRequestFields> | undefined;
+     let condInpaint: InpaintMaskRequestFields = {};
++    let editFit = editSize;
+     try {
++      if (submitted && unifiedEditRun) {
++        const source = await loadImage(initImage!);
++        editFit = resolveEditSize(
++          editSizing,
++          { width: source.naturalWidth, height: source.naturalHeight },
++          matchResolution,
++          { width, height },
++          sizeLimits,
++          loadedFamily,
++        );
++      }
+       if (isTransform) {
+         condInit = initImage ?? undefined;
+         condStrength = strength;
+@@ -6075,17 +6207,17 @@ export function ImagesPage({
+       ? (parseVariationSeed(runChoice.variationSeed) ?? randomVariationSeed())
+       : null;
+ 
+-    const sent = unifiedEditRun ? editSize : fitSize(width, height, sizeLimits);
++    const sent = unifiedEditRun ? editFit : fitSize(width, height, sizeLimits);
+     const w = sent.width;
+     const h = sent.height;
+     const omitSize = unifiedEditRun && editSizing === "source" && matchSizeOmitted(loadedFamily);
+-    if (!unifiedEditRun || editSizing === "custom") {
++    if (!submitted && (!unifiedEditRun || editSizing === "custom")) {
+       if (w !== width) setWidth(w);
+       if (h !== height) setHeight(h);
+     }
+ 
+     const runs = Number.isFinite(count) && count >= 1 ? Math.floor(count) : 1;
+-    if (runs !== count) setCount(runs);
++    if (!submitted && runs !== count) setCount(runs);
+     const compare = compareOnce.current;
+     const runTotal = compare ? compare.cellCount : runs;
+ 
+@@ -6097,7 +6229,7 @@ export function ImagesPage({
+ 
+     const draft =
+       drafting && !compare && !vary
+-        ? draftSettings({ width: w, height: h, steps, guidance: effectiveGuidance }, sizeLimits)
++        ? draftSettings({ width: w, height: h, steps, guidance: cfg }, sizeLimits)
+         : null;
+ 
+     const requestFor = (i: number): DiffusionGenerateRequest => {
+@@ -6109,7 +6241,7 @@ export function ImagesPage({
+         height: omitSize ? undefined : (draft?.height ?? h),
+         steps: draft?.steps ?? steps,
+         draft: draft ? { width: w, height: h, steps } : undefined,
+-        guidance: effectiveGuidance,
++        guidance: cfg,
+         seed: runBaseSeed,
+         seed_is_random: seedPicked || compare ? undefined : true,
+         batch_size: batchSize,
+@@ -6169,9 +6301,10 @@ export function ImagesPage({
+     usedPrompts.current = { ...usedPrompts.current, [workflow]: prompt };
+     if (toQueue && !compare && !external) {
+       try {
+-        for (let i = 0; i < runs; i++) queuedHere.current.add((await enqueueDiffusionImage(requestFor(i))).id);
++        for (let i = 0; i < runs; i++) queuedHere.current.add((await enqueueDiffusionImage(requestFor(i), modelShown)).id);
+       } catch (err) {
+         toast.error(err instanceof Error ? err.message : "Could not queue the generation");
++        void refreshStatus();
+       }
+       return;
+     }
+@@ -6254,7 +6387,7 @@ export function ImagesPage({
+         const pending = createGalleryIdleRefresh<GalleryImage>(refreshLoadedGallery);
+         pendingGallery.current = pending;
+         try {
+-          const sent = generateDiffusionImage(requestFor(i), { id: sequenceId, more: i < runTotal - 1 });
++          const sent = generateDiffusionImage(requestFor(i), { id: sequenceId, more: i < runTotal - 1 }, external ? null : modelShown);
+           const order = external
+             ? followOrder(sent, (reason) =>
+                 // Same id: it replaces the notice that promised the image.
+@@ -6348,7 +6481,7 @@ export function ImagesPage({
+           duration: 20_000,
+         });
+       } else if (report && err instanceof LoraReloadRefusalError && !compare && !vary) {
+-        setLoraRefusal(msg);
++        setLoraRefusal({ message: msg, form });
+       } else if (report && err instanceof LoraReloadRefusalError) {
+         toast.error(LORA_RELOAD_TITLE, {
+           description: msg,
+@@ -6363,7 +6496,7 @@ export function ImagesPage({
+             label: GENERATE_ANYWAY_LABEL,
+             onClick: () => {
+               varyOnce.current = vary;
+-              setOversizedRetryQueued(true);
++              setOversizedRetryQueued(form);
+             },
+           },
+         });
+@@ -6386,7 +6519,7 @@ export function ImagesPage({
+       setGenStep(null);
+       setStopping(false);
+     }
+-  }, [setGenStep, computerProblem, external, cloud, hosted, connectionChoices, initSourceId, snapback, loraReload, reloadWithLoras, allowOversized, livePreview, enhanceOn, upsamplerCapability, prompt, negativePrompt, negativeEngaged, restoredSampler, samplerModelKey, samplerOptions, samplerChoice, sdCaps, sdChoice, shiftControl, shiftValue, fastCfgShown, fastCfgOn, fastCfgEnd, width, height, steps, effectiveGuidance, seed, batchSize, count, workflow, initImage, maskImage, strength, inpaintStrength, maskBlur, inpaintOnlyMasked, inpaintPadding, onlyMaskedSupported, extendPct, extendSides, upscaleFactor, upscaleStrength, upscaleModel, upscaleModels, hires, hiresCapability, referenceImages, loras, loraCapable, controlnetCapable, controlnetEngaged, controlnetId, controlImage, controlType, controlStrength, ensureSrc, loadGallery, refreshLoadedGallery, refreshStatus, unifiedEdit, multiImageEdit, localizedMode, localizedLayer, maxExtras, referenceResolution, conditioning, editSize, editSizing, sizeLimits, detailerOn, detailerReady, detailerOptions, loadedFamily, drafting]);
++  }, [setGenStep, computerProblem, modelShown, external, cloud, hosted, connectionChoices, snapback, queueWaiting, reloadWithLoras, allowOversized, livePreview, enhanceOn, upsamplerCapability, restoredSampler, samplerModelKey, samplerOptions, samplerChoice, sdCaps, shiftControl, shiftValue, fastCfgOn, fastCfgEnd, effectiveGuidance, onlyMaskedSupported, upscaleModels, hiresCapability, loraCapable, controlnetCapable, ensureSrc, loadGallery, refreshLoadedGallery, refreshStatus, unifiedEdit, multiImageEdit, conditioning, editSize, sizeLimits, detailerReady, loadedFamily, generateForm, guidanceFixed, negativeEngagedFor, draftCapable, status, controlnetRuns, localizedModeFor, maxBatch, maxSteps]);
+ 
+   // Latch before the POST, so a multi-run stops even if it loses the race.
+   const handleCancelGenerate = useCallback(async () => {
+@@ -6565,14 +6698,14 @@ export function ImagesPage({
+     [prompt, negativePrompt, negativeCapable, negativeMinGuidance, guidanceFixed, effectiveGuidance, samplerOptions, samplerChoice.sampler, samplerChoice.scheduleType, shiftControl, cfgIntervalSupported, loraCapable, loras, availableLoras, compareSdControls, controlnetEngaged, hires, hiresCapability, workflow, detailerOn, detailerReady, detailerOptions],
+   );
+ 
+-  const handleGenerateWithRecall = useCallback(async () => {
++  const handleGenerateWithRecall = useCallback(async (submitted?: GenerateForm) => {
+     if (busy !== null || !imagePresets.hydrated) return;
+     if (external) {
+-      await handleGenerate();
++      await handleGenerate(false, submitted);
+       return;
+     }
+     if (status?.loaded && loraReload) {
+-      reloadWithLoras(true);
++      reloadWithLoras(true, submitted);
+       return;
+     }
+     if (status?.loaded) {
+@@ -6598,10 +6731,10 @@ export function ImagesPage({
+         rememberImageModel(model);
+         setRememberedModel(model);
+       }
+-      await handleGenerate();
++      await handleGenerate(false, submitted);
+       return;
+     }
+-    if (!rememberedModel || !prompt.trim()) {
++    if (!rememberedModel || !(submitted ?? generateForm).prompt.trim()) {
+       toast.info(
+         rememberedModel
+           ? "Enter a prompt first."
+@@ -6612,7 +6745,7 @@ export function ImagesPage({
+     pendingRecalledGeneration.current = {
+       model: rememberedModel,
+       load: loadSeq.current + 1,
+-      workflow,
++      form: { atPress: submitted ?? generateForm, meanwhile: generateForm },
+       allowOversized: oversizedOnce.current,
+     };
+     const recalled = recalledComponentFiles(rememberedModel);
+@@ -6633,30 +6766,30 @@ export function ImagesPage({
+     busy,
+     currentLoadAdvanced,
+     external,
++    generateForm,
+     handleGenerate,
+     handleLoad,
+     imagePresets.hydrated,
+     loraReload,
+-    prompt,
+     reloadWithLoras,
+     rememberedModel,
+     status,
+-    workflow,
+   ]);
+   useEffect(() => {
+-    if (!shouldRunQueuedOversizedRetry({ queued: oversizedRetryQueued, busy })) return;
+-    setOversizedRetryQueued(false);
++    if (!shouldRunQueuedOversizedRetry({ queued: oversizedRetryQueued !== null, busy })) return;
++    setOversizedRetryQueued(null);
+     oversizedOnce.current = true;
+-    void handleGenerateWithRecall().finally(() => {
++    void handleGenerateWithRecall(oversizedRetryQueued ?? undefined).finally(() => {
+       oversizedOnce.current = false;
+     });
+   }, [oversizedRetryQueued, busy, handleGenerateWithRecall]);
+   useEffect(() => {
+     if (loraRefusal === null || busy !== null) return;
+     setLoraRefusal(null);
+-    if (tryLoras) reloadWithLoras(true);
+-    else offerLoraReload(loraRefusal);
+-  }, [loraRefusal, busy, tryLoras, reloadWithLoras, offerLoraReload]);
++    // The reload takes the LoRAs of the form, so another choice since then is a new picture.
++    if (tryLoras) reloadWithLoras(true, loraRefusal.form.loras === loras ? loraRefusal.form : undefined);
++    else offerLoraReload(loraRefusal.message);
++  }, [loraRefusal, busy, tryLoras, loras, reloadWithLoras, offerLoraReload]);
+ 
+   const offersVary = runsHere && Boolean(status?.loaded && sdCaps?.variation_seed);
+   // Vary runs the image's own recipe, not the form: restore it, then generate once the form has rendered.
+@@ -6692,18 +6825,20 @@ export function ImagesPage({
+   useEffect(() => {
+     const pending = pendingRecalledGeneration.current;
+     if (!pending) return;
+-    if (!active || (pending.load !== "next" && pending.load !== loadSeq.current)) {
++    if (pending.load !== "next" && pending.load !== loadSeq.current) {
+       pendingRecalledGeneration.current = null;
+       return;
+     }
+-    if (pending.load === "next") return;
+-    if (busy !== null || !status?.loaded) return;
++    if (pending.load === "next" || busy !== null || !status?.loaded) {
++      pending.form.meanwhile = generateForm;
++      return;
++    }
+     pendingRecalledGeneration.current = null;
++    const submitted = submittedForm(pending.form, generateForm);
+     const tab = WORKFLOW_TABS.find(
+-      (candidate) => candidate.id === pending.workflow,
++      (candidate) => candidate.id === submitted.workflow,
+     );
+     if (
+-      pending.workflow !== workflow ||
+       !tab ||
+       !(status.workflows ?? []).includes(tab.requires ?? "txt2img")
+     ) {
+@@ -6714,10 +6849,10 @@ export function ImagesPage({
+     }
+     if (!matchesRememberedModel(pending.model, status)) return;
+     oversizedOnce.current = pending.allowOversized === true;
+-    void handleGenerate().finally(() => {
++    void handleGenerate(false, submitted).finally(() => {
+       oversizedOnce.current = false;
+     });
+-  }, [active, busy, handleGenerate, status, workflow]);
++  }, [busy, generateForm, handleGenerate, status]);
+ 
+   useEffect(() => {
+     setSupported(
+diff --git a/studio/frontend/src/features/images/lib/submitted-form.ts b/studio/frontend/src/features/images/lib/submitted-form.ts
+new file mode 100644
+index 00000000000..eb175e7a34c
+--- /dev/null
++++ b/studio/frontend/src/features/images/lib/submitted-form.ts
+@@ -0,0 +1,35 @@
++// SPDX-License-Identifier: AGPL-3.0-only
++// Copyright 2026-present the Unsloth AI Inc. team. All rights reserved. See /studio/LICENSE.AGPL-3.0
++
++/** The form of a Generate that waits until its model has loaded. */
++export interface WaitingForm<T> {
++  atPress: T;
++  /** The form as it last was while the model loaded. */
++  meanwhile: T;
++}
++
++/**
++ * What the waiting Generate draws: what was in the form at the press, also where the person went on to the
++ * next picture meanwhile. A field that only the page changed, when the model was ready (its steps, a size
++ * cut to its limits), keeps the page's value.
++ */
++export function submittedForm<T extends object>(waiting: WaitingForm<T>, now: T): T {
++  const form = { ...now };
++  for (const key of Object.keys(waiting.atPress) as (keyof T)[]) {
++    if (!Object.is(waiting.meanwhile[key], waiting.atPress[key])) form[key] = waiting.atPress[key];
++  }
++  return form;
++}
++
++/** Steps and guidance nobody had touched at the press become those of the loaded model, as they do in the form. */
++export function withModelDefaults<T extends { steps: number; guidance: number }>(
++  form: T,
++  untouched: { steps: number; guidance: number },
++  model: { steps: number; guidance: number },
++): T {
++  return {
++    ...form,
++    steps: form.steps === untouched.steps ? model.steps : form.steps,
++    guidance: form.guidance === untouched.guidance ? model.guidance : form.guidance,
++  };
++}
+diff --git a/studio/frontend/src/features/video/api.ts b/studio/frontend/src/features/video/api.ts
+index 43e64c1a3e5..c80c6a1142d 100644
+--- a/studio/frontend/src/features/video/api.ts
++++ b/studio/frontend/src/features/video/api.ts
+@@ -56,6 +56,7 @@ import type { MultiGpuStatus } from "@/lib/multi-gpu-placement";
+ 
+ export interface VideoStatus {
+   resident_load_id?: string | null;
++  model_ref?: string | null;
+   loaded: boolean;
+   precision_options?: Record<string, string | null> | null;
+   precision_options_card?: number | null;
+@@ -391,8 +392,11 @@ export async function getVideoDownloadPlan(
+ 
+ export async function generateVideo(
+   body: VideoGenerateRequest,
++  expectModel?: string | null,
+ ): Promise<VideoGenerateResponse> {
+-  const response = await authFetch("/api/inference/video/generate", {
++  // Refused then when another window or device has loaded another model.
++  const query = expectModel ? `?expect_model=${encodeURIComponent(expectModel)}` : "";
++  const response = await authFetch(`/api/inference/video/generate${query}`, {
+     method: "POST",
+     headers: { "Content-Type": "application/json" },
+     body: JSON.stringify(body),
+diff --git a/studio/frontend/src/features/video/video-page.tsx b/studio/frontend/src/features/video/video-page.tsx
+index ba044225bba..2a1406f6fd1 100644
+--- a/studio/frontend/src/features/video/video-page.tsx
++++ b/studio/frontend/src/features/video/video-page.tsx
+@@ -120,6 +120,7 @@ import { MediaRailResizeHandle } from "@/components/media-rail-resize-handle";
+ import { ViewerPill } from "@/components/media-viewer";
+ import { useExampleElsewhere } from "@/features/create/library-examples";
+ import { IMAGE_EXAMPLES } from "@/features/images/examples";
++import { useOnReturn } from "@/hooks/use-on-return";
+ import { MEDIA_RAIL_ROOT_ATTR, useMediaRailWidth } from "@/hooks/use-media-rail-width";
+ import { ImageDropzone } from "@/components/image-dropzone";
+ import {
+@@ -2384,6 +2385,8 @@ function VideoGenerator({
+     setQuant(null);
+   }, [refreshStatus, dropResidentState]);
+ 
++  useOnReturn(active && pageMode === "create" && busy === null, refreshStatus);
++
+   // Status only: dropResidentState would cancel a running load's poll.
+   const leftCreate = useRef(false);
+   useEffect(() => {
+@@ -3977,7 +3980,7 @@ function VideoGenerator({
+       const sent = requestToSend(named, unanswered.current);
+       unanswered.current = null;
+       try {
+-        return await sendClip(sent, generateVideo);
++        return await sendClip(sent, (clip) => generateVideo(clip, hosted ? null : status?.model_ref));
+       } catch (err) {
+         if (isUnanswered(err)) unanswered.current = sent;
+         throw err;
+@@ -4096,6 +4099,7 @@ function VideoGenerator({
+     fps,
+     steps,
+     status?.supports_cfg,
++    status?.model_ref,
+     supportsFirstFrame,
+     supportsLastFrame,
+     firstFrame,
+diff --git a/studio/frontend/src/hooks/use-on-return.ts b/studio/frontend/src/hooks/use-on-return.ts
+new file mode 100644
+index 00000000000..83ae80a9eed
+--- /dev/null
++++ b/studio/frontend/src/hooks/use-on-return.ts
+@@ -0,0 +1,20 @@
++// SPDX-License-Identifier: AGPL-3.0-only
++// Copyright 2026-present the Unsloth AI Inc. team. All rights reserved. See /studio/LICENSE.AGPL-3.0
++
++import { useEffect } from "react";
++
++/** Runs when the user comes back to this window: another window or device may have changed the server since. */
++export function useOnReturn(active: boolean, run: () => void): void {
++  useEffect(() => {
++    if (!active) return;
++    const back = () => {
++      if (document.visibilityState === "visible") run();
++    };
++    window.addEventListener("focus", back);
++    document.addEventListener("visibilitychange", back);
++    return () => {
++      window.removeEventListener("focus", back);
++      document.removeEventListener("visibilitychange", back);
++    };
++  }, [active, run]);
++}
+diff --git a/studio/frontend/tests/image-generate-upstream-error.test.ts b/studio/frontend/tests/image-generate-upstream-error.test.ts
+index 8fb10948161..6c8097a2b8e 100644
+--- a/studio/frontend/tests/image-generate-upstream-error.test.ts
++++ b/studio/frontend/tests/image-generate-upstream-error.test.ts
+@@ -117,3 +117,25 @@ test("a connected pick hides ControlNet without clearing the local setup", async
+   assert.match(effect.slice(0, 160), /if \(!controlnetSupported\) \{/);
+   assert.match(page, /\}, \[controlnetSupported, status\?\.family\]\);/);
+ });
++
++test("a local run names the model the page shows, so another window's model never draws it", async () => {
++  const urls: string[] = [];
++  globalThis.fetch = (async (input: RequestInfo | URL) => {
++    urls.push(String(input));
++    return new Response("{}", { status: 200, headers: { "content-type": "application/json" } });
++  }) as typeof fetch;
++  const { enqueueDiffusionImage } = await import("../src/features/images/api.ts");
++  const { generateVideo } = await import("../src/features/video/api.ts");
++  const model = "unsloth/FLUX.2-klein-4B:a&b.gguf";
++  await generateDiffusionImage({ prompt: "a sloth" }, undefined, model);
++  await enqueueDiffusionImage({ prompt: "a sloth" }, model);
++  await generateVideo({ prompt: "a sloth" }, model);
++  await generateDiffusionImage({ prompt: "a sloth" }, undefined, null);
++  const named = "?expect_model=unsloth%2FFLUX.2-klein-4B%3Aa%26b.gguf";
++  assert.deepEqual(urls, [
++    `/api/inference/images/generate${named}`,
++    `/api/inference/images/queue${named}`,
++    `/api/inference/video/generate${named}`,
++    "/api/inference/images/generate",
++  ]);
++});
+diff --git a/studio/frontend/tests/image-generation-queue.test.ts b/studio/frontend/tests/image-generation-queue.test.ts
+index a28a08fddb7..8ad05593f7f 100644
+--- a/studio/frontend/tests/image-generation-queue.test.ts
++++ b/studio/frontend/tests/image-generation-queue.test.ts
+@@ -93,8 +93,8 @@ test("while a render runs the page offers Queue beside Stop, and Generate queues
+   assert.match(page, /if \(generateButton\.action === "queue"\) return void handleQueue\(\);/);
+   assert.match(page, /if \(busy === "generating"\) \{\s*if \(canQueue && compareRun === null\) queueAnother\(\);\s*else if /);
+   assert.match(page, /queueWaiting,\s*canQueue,\s*computerProblem,/);
+-  assert.match(page, /if \(toQueue && !compare && !external\) \{[\s\S]*?enqueueDiffusionImage\(requestFor\(i\)\)/);
+-  assert.match(page, /const sent = generateDiffusionImage\(requestFor\(i\),\s*\{\s*id: sequenceId,\s*more: i < runTotal - 1,?\s*\}\);/);
++  assert.match(page, /if \(toQueue && !compare && !external\) \{[\s\S]*?enqueueDiffusionImage\(requestFor\(i\), modelShown\)/);
++  assert.match(page, /const sent = generateDiffusionImage\(requestFor\(i\),\s*\{\s*id: sequenceId,\s*more: i < runTotal - 1,?\s*\},\s*external \? null : modelShown,?\s*\);/);
+ });
+ 
+ test("an image picked during a run keeps the stage until the page knows nothing runs or waits", () => {
+diff --git a/studio/frontend/tests/image-memory-refusal.test.ts b/studio/frontend/tests/image-memory-refusal.test.ts
+index 8328042d94c..5b8b6eae5e7 100644
+--- a/studio/frontend/tests/image-memory-refusal.test.ts
++++ b/studio/frontend/tests/image-memory-refusal.test.ts
+@@ -70,10 +70,10 @@ test("Generate anyway clicked during the refused run's cleanup waits for busy to
+   assert.equal(shouldRunQueuedOversizedRetry({ queued: false, busy: null }), false);
+   const page = readSrc("features/images/images-page.tsx");
+   // The refused run already consumed Vary's one-shot: the retry gets it back, or it renders an unrelated image.
+-  assert.match(page, /onClick: \(\) => \{\s*varyOnce\.current = vary;\s*setOversizedRetryQueued\(true\);/);
++  assert.match(page, /onClick: \(\) => \{\s*varyOnce\.current = vary;\s*setOversizedRetryQueued\(form\);/);
+   assert.match(
+     page,
+-    /shouldRunQueuedOversizedRetry\(\{ queued: oversizedRetryQueued, busy \}\)[\s\S]*?\}, \[oversizedRetryQueued, busy, handleGenerateWithRecall\]\);/,
++    /shouldRunQueuedOversizedRetry\(\{ queued: oversizedRetryQueued !== null, busy \}\)[\s\S]*?\}, \[oversizedRetryQueued, busy, handleGenerateWithRecall\]\);/,
+   );
+ });
+ 
+@@ -82,6 +82,6 @@ test("Generate anyway on an unloaded model keeps the override for the recalled g
+   assert.match(page, /load: loadSeq\.current \+ 1,[\s\S]*?allowOversized: oversizedOnce\.current,/);
+   assert.match(
+     page,
+-    /oversizedOnce\.current = pending\.allowOversized === true;\s*void handleGenerate\(\)/,
++    /oversizedOnce\.current = pending\.allowOversized === true;\s*void handleGenerate\(false, submitted\)/,
+   );
+ });
+diff --git a/studio/frontend/tests/image-model-loaded-elsewhere.test.ts b/studio/frontend/tests/image-model-loaded-elsewhere.test.ts
+new file mode 100644
+index 00000000000..26d6cbc0d3c
+--- /dev/null
++++ b/studio/frontend/tests/image-model-loaded-elsewhere.test.ts
+@@ -0,0 +1,145 @@
++// SPDX-License-Identifier: AGPL-3.0-only
++// Copyright 2026-present the Unsloth AI Inc. team. All rights reserved. See /studio/LICENSE.AGPL-3.0
++
++// One Studio serves several windows and devices: the Images page follows a model that another one loaded.
++
++import assert from "node:assert/strict";
++import test from "node:test";
++import { loadedElsewhere, matchesRememberedModel } from "../src/features/images/image-model-recall.ts";
++import type { GalleryImage } from "../src/features/images/api.ts";
++import { DEFAULT_SIZE_LIMITS, fitSize, sizeLimitsFrom } from "../src/features/images/image-size.ts";
++import { promptUpsamplerCapability } from "../src/features/images/lib/prompt-enhance.ts";
++import { recipeForm } from "../src/features/images/lib/recipe-form.ts";
++import { residentReloadTarget } from "../src/features/images/lib/engine-choice.ts";
++import { restoredModelLanded } from "../src/lib/recipe-precision.ts";
++import { readSrc } from "./helpers/kit.ts";
++import ts from "./helpers/typescript.mjs";
++
++const PAGE = "features/images/images-page.tsx";
++const KLEIN = { repo_id: "black-forest-labs/FLUX.2-klein-4B", steps: 4, guidance: 1 };
++const BASE = { repo_id: "black-forest-labs/FLUX.2-klein-base-4B", steps: 20, guidance: 5 };
++type Model = typeof KLEIN;
++
++/** The page's own status write and seeding effect over a small form. */
++function openPage() {
++  const tree = ts.createSourceFile(PAGE, readSrc(PAGE), ts.ScriptTarget.Latest, true, ts.ScriptKind.TSX);
++  let write = "";
++  let keep = "";
++  let seed = "";
++  const visit = (node: ts.Node) => {
++    if (ts.isVariableDeclaration(node) && node.name.getText(tree) === "setStatusIfNewest") {
++      write = (node.initializer as ts.CallExpression).arguments[0]!.getText(tree);
++    } else if (ts.isVariableDeclaration(node) && node.name.getText(tree) === "keepRestoredOn") {
++      keep = (node.initializer as ts.CallExpression).arguments[0]!.getText(tree);
++    } else if (ts.isCallExpression(node) && node.expression.getText(tree) === "useEffect" && node.getText(tree).includes("loadedElsewhere(")) {
++      seed = node.arguments[0]!.getText(tree);
++    }
++    ts.forEachChild(node, visit);
++  };
++  visit(tree);
++  // eslint-disable-next-line @typescript-eslint/no-explicit-any -- the page's own closure, untyped here
++  const page: Record<string, any> = {
++    steps: 9,
++    guidance: 0,
++    status: null,
++    busy: null,
++    external: null,
++    statusTicket: { current: 0 },
++    seededModel: { current: { ref: null } },
++    seededResident: { current: null },
++    residentSeeded: { current: false },
++    lastLoad: { current: null },
++    restoredRecipe: { current: null },
++    imagePresets: { storedRecipe: false },
++    loadStartSize: null,
++    ownStartSize: false,
++    setStatus: (next: unknown) => (page.status = next),
++    applyRecipe: (recipe: { steps: number; guidance: number }) => Object.assign(page, { steps: recipe.steps, guidance: recipe.guidance }),
++    loadedElsewhere,
++    matchesRememberedModel,
++    residentReloadTarget,
++    restoredModelLanded,
++    recipeForm,
++    fitSize,
++    sizeLimitsFrom,
++    promptUpsamplerCapability,
++    sameSize: () => false,
++    formSize: { current: { width: 1024, height: 1024 } },
++    prevLoraFamilyRef: { current: null },
++  };
++  const scope = new Proxy(page, {
++    has: (target, key) => typeof key === "string" && (key in target || !(key in globalThis)),
++    get: (target, key) => (typeof key === "symbol" || key in target ? target[key as string] : () => undefined),
++  });
++  const { outputText } = ts.transpileModule(`const keepRestoredOn = ${keep};\nreturn { write: ${write}, seed: ${seed} };`, {
++    compilerOptions: { target: ts.ScriptTarget.ES2022 },
++  });
++  const { write: accept, seed: effect } = new Function("scope", `with (scope) { ${outputText} }`)(scope);
++  const read = ({ repo_id, steps, guidance }: Model) => {
++    page.localDefaultRecipe = { steps, guidance, width: 1024, height: 1024 };
++    Object.assign(page, { residentDefaults: repo_id, residentSteps: steps, residentGuidance: guidance });
++    accept(page.statusTicket.current, { loaded: true, repo_id, model_ref: repo_id, model_kind: "pipeline" });
++    effect();
++    return { steps: page.steps, guidance: page.guidance };
++  };
++  return { page, read, rerun: () => effect() };
++}
++
++function restored() {
++  const recipe = { model: BASE.repo_id, model_kind: "pipeline", steps: 33, guidance: 3, width: 1024, height: 1024, workflow: "txt2img" };
++  return { recipe, step: "waiting", shown: recipeForm(recipe as unknown as GalleryImage, DEFAULT_SIZE_LIMITS, null) };
++}
++
++const own = ({ steps, guidance }: Model) => ({ steps, guidance });
++
++test("a model that another window or device loaded brings its own steps and guidance, each time", () => {
++  const { read } = openPage();
++  assert.deepEqual(read(KLEIN), own(KLEIN));
++  assert.deepEqual(read(BASE), own(BASE));
++  assert.deepEqual(read(KLEIN), own(KLEIN));
++});
++
++test("the same model read again, or loaded again elsewhere, keeps what the user set", () => {
++  const { page, read } = openPage();
++  read(KLEIN);
++  Object.assign(page, { steps: 7, guidance: 2 });
++  assert.deepEqual(read(KLEIN), { steps: 7, guidance: 2 });
++  page.status = { loaded: false };
++  assert.deepEqual(read(KLEIN), { steps: 7, guidance: 2 });
++});
++
++test("restored settings stay when their model is loaded elsewhere, and the next other model is followed again", () => {
++  const { page, read } = openPage();
++  read(KLEIN);
++  page.restoredRecipe.current = restored();
++  Object.assign(page, { steps: 33, guidance: 3 });
++  assert.deepEqual(read(BASE), { steps: 33, guidance: 3 });
++  assert.deepEqual(read(BASE), { steps: 33, guidance: 3 });
++  assert.deepEqual(read(KLEIN), own(KLEIN));
++
++  const first = openPage();
++  first.page.restoredRecipe.current = restored();
++  Object.assign(first.page, { steps: 33, guidance: 3 });
++  assert.deepEqual(first.read(BASE), { steps: 33, guidance: 3 });
++});
++
++test("a model that this page loads keeps the settings of its pick", () => {
++  const { page, read, rerun } = openPage();
++  read(KLEIN);
++  page.busy = "loading";
++  rerun();
++  Object.assign(page, { busy: null, steps: 28, guidance: 4, lastLoad: { current: { repoId: BASE.repo_id, kind: "pipeline" } } });
++  assert.deepEqual(read(BASE), { steps: 28, guidance: 4 });
++});
++
++test("a running picture ends before the page follows, and a connected computer's form is left alone", () => {
++  const { page, read, rerun } = openPage();
++  read(KLEIN);
++  page.busy = "generating";
++  assert.deepEqual(read(BASE), own(KLEIN));
++  page.busy = null;
++  rerun();
++  assert.deepEqual([page.steps, page.guidance], [20, 5]);
++  page.external = { id: "other" };
++  assert.deepEqual(read(KLEIN), own(BASE));
++});
+diff --git a/studio/frontend/tests/image-model-recall.test.ts b/studio/frontend/tests/image-model-recall.test.ts
+index 4d4abca0f4b..fc20cdfc554 100644
+--- a/studio/frontend/tests/image-model-recall.test.ts
++++ b/studio/frontend/tests/image-model-recall.test.ts
+@@ -12,7 +12,9 @@ import {
+   readImageModel,
+   recalledComponentFiles,
+   rememberImageModel,
++  loadedElsewhere,
+ } from "../src/features/images/image-model-recall.ts";
++import { submittedForm } from "../src/features/images/lib/submitted-form.ts";
+ import { splitComponentFileList } from "../src/features/images/component-files.ts";
+ import { restoredPrecisionOver } from "./helpers/restored-precision.ts";
+ import { installLocalStorageFake, readSrc } from "./helpers/kit.ts";
+@@ -34,7 +36,11 @@ test("recalling a quantized model carries the selected adapters into its load",
+     "handleGenerateWithRecall",
+   ]);
+   const declarations: string[] = [];
++  let resume = "";
+   function visit(node: ts.Node) {
++    if (ts.isCallExpression(node) && node.expression.getText(tree) === "useEffect" &&
++        node.getText(tree).includes("const pending = pendingRecalledGeneration.current;"))
++      resume = node.getText(tree);
+     if (ts.isVariableDeclaration(node) && names.has(node.name.getText(tree)))
+       declarations.push(`const ${node.getText(tree)};`);
+     ts.forEachChild(node, visit);
+@@ -75,6 +81,7 @@ test("recalling a quantized model carries the selected adapters into its load",
+       external: null,
+       imagePresets: { hydrated: true },
+       prompt: "a teapot",
++      generateForm: { workflow: "create", prompt: "a teapot", negativePrompt: "letters", steps: 9, seed: "47", loras: [] },
+       pendingRecalledGeneration: { current: null },
+       oversizedOnce: { current: false },
+       loadSeq: { current: 3 },
+@@ -121,6 +128,33 @@ test("recalling a quantized model carries the selected adapters into its load",
+     await callbacks.handleGenerateWithRecall();
+     const pending = scope.pendingRecalledGeneration.current as { allowOversized?: boolean } | null;
+     assert.equal(pending?.allowOversized, false);
++
++    // While the model loads, the form goes on to the next picture; the loaded model then sets its own steps.
++    const sent: unknown[] = [];
++    const next = { ...scope.generateForm, workflow: "edit", prompt: "a lighthouse", negativePrompt: "", seed: "" };
++    const render = (over: Record<string, unknown>) => {
++      const page: Record<string, unknown> = {
++        ...scope,
++        loadSeq: { current: scope.loadSeq.current + 1 },
++        WORKFLOW_TABS: [{ id: "create" }, { id: "edit", requires: "edit" }],
++        matchesRememberedModel,
++        submittedForm,
++        useEffect: (run: () => void) => run(),
++        handleGenerate: async (...args: unknown[]) => { sent.push(args); },
++        ...over,
++      };
++      const code = ts.transpileModule(resume, { compilerOptions: { target: ts.ScriptTarget.ES2022 } });
++      new Function(...Object.keys(page), code.outputText)(...Object.values(page));
++    };
++    render({ busy: "loading", generateForm: next });
++    assert.deepEqual(sent, []);
++    render({
++      generateForm: { ...next, steps: 4 },
++      status: { loaded: true, repo_id: model.repoId, model_kind: model.kind, gguf_filename: model.filename, workflows: ["txt2img"] },
++    });
++    assert.deepEqual(sent, [
++      [false, { workflow: "create", prompt: "a teapot", negativePrompt: "letters", steps: 4, seed: "47", loras: [] }],
++    ]);
+     assert.equal(loads.length, 1);
+     assert.equal(loads[0][0], model.repoId);
+     assert.deepEqual(loads[0][1], {
+@@ -360,3 +394,13 @@ test("a new model pick cancels recalled generation and retires the staged load",
+   assert.equal(scope.stagedLoadDeferred.current, false);
+   assert.equal(scope.stagedQuantRevert.current, null);
+ });
++
++test("only a model that this page did not load counts as loaded elsewhere", () => {
++  const klein = "black-forest-labs/FLUX.2-klein-4B";
++  const base = "black-forest-labs/FLUX.2-klein-base-4B";
++  assert.equal(loadedElsewhere(klein, base, false), true);
++  assert.equal(loadedElsewhere(klein, base, true), false);
++  assert.equal(loadedElsewhere(klein, klein, false), false);
++  assert.equal(loadedElsewhere(null, base, false), false);
++  assert.equal(loadedElsewhere(klein, null, false), false);
++});
+diff --git a/studio/frontend/tests/images-compare-grid.test.ts b/studio/frontend/tests/images-compare-grid.test.ts
+index 4957d35c230..a5a25418421 100644
+--- a/studio/frontend/tests/images-compare-grid.test.ts
++++ b/studio/frontend/tests/images-compare-grid.test.ts
+@@ -434,7 +434,7 @@ test("the Images page (its own lazy chunk) renders the panel and loops cells thr
+   assert.match(loaders, /once\(\(\) => import\("@\/features\/images"\)\)/);
+   assert.match(page, /for \(let i = 0; i < runTotal; i\+\+\)/);
+   assert.match(page, /return compareRequest\(compare, i, baseSeed, \{/);
+-  assert.match(page, /generateDiffusionImage\(requestFor\(i\),\s*\{\s*id: sequenceId,\s*more: i < runTotal - 1,?\s*\}\)/);
++  assert.match(page, /generateDiffusionImage\(requestFor\(i\),\s*\{\s*id: sequenceId,\s*more: i < runTotal - 1,?\s*\},\s*external \? null : modelShown,?\s*\)/);
+   assert.match(page, /compare\?\.onImages\(i, pending\.available\(res\.images\)\)/);
+   // An archive can finish during settlement, before the recovered cell is delivered.
+   const attached = page.indexOf("pendingGallery.current = pending");
+diff --git a/studio/frontend/tests/images-detailer.test.ts b/studio/frontend/tests/images-detailer.test.ts
+index 594390ace1b..46eb25615bc 100644
+--- a/studio/frontend/tests/images-detailer.test.ts
++++ b/studio/frontend/tests/images-detailer.test.ts
+@@ -313,11 +313,11 @@ test("the Detailer's own CFG sends the main negative prompt it inherits", () =>
+   assert.equal(detailerEngagesNegative(true, true, { ...cfg, negativePrompt: " [SEP] bad teeth" }, 1), true);
+   assert.equal(detailerEngagesNegative(true, true, { ...cfg, negativePrompt: "bad teeth [SEP] [SKIP]" }, 1), false);
+   const page = readFileSync(new URL("../src/features/images/images-page.tsx", import.meta.url), "utf8");
+-  const gate = page.indexOf("const negativeEngaged =");
++  const gate = page.indexOf("const negativeEngagedFor =");
+   assert.ok(gate > page.indexOf("const detailerReady ="));
+   assert.match(
+     page.slice(gate, gate + 600),
+-    /detailerEngagesNegative\(detailerOn, detailerReady, detailerOptions, negativeMinGuidance\)/,
++    /detailerEngagesNegative\(form\.detailerOn, detailerReady, form\.detailerOptions, negativeMinGuidance\)/,
+   );
+   assert.match(page, /negative_prompt: negativeEngaged \? negativePrompt\.trim\(\) \|\| undefined : undefined/);
+ });
+diff --git a/studio/frontend/tests/images-lora-reload.test.ts b/studio/frontend/tests/images-lora-reload.test.ts
+index 11f4ed0307c..6ea5003f178 100644
+--- a/studio/frontend/tests/images-lora-reload.test.ts
++++ b/studio/frontend/tests/images-lora-reload.test.ts
+@@ -127,8 +127,8 @@ test("another LoRA is tried in the place of the loaded one, and more of them tha
+ test("a tried LoRA that does not fit reloads and generates by itself", () => {
+   const page = readSrc("features/images/images-page.tsx");
+   assert.match(page, /const tryLoras = loraCapable && !queueWaiting && lorasMayFit\(status, loras\);/);
+-  assert.match(page, /err instanceof LoraReloadRefusalError && !compare && !vary\) \{\s*setLoraRefusal\(msg\);/);
+-  assert.match(page, /setLoraRefusal\(null\);\s*if \(tryLoras\) reloadWithLoras\(true\);\s*else offerLoraReload\(loraRefusal\);/);
++  assert.match(page, /err instanceof LoraReloadRefusalError && !compare && !vary\) \{\s*setLoraRefusal\(\{ message: msg, form \}\);/);
++  assert.match(page, /if \(tryLoras\) reloadWithLoras\(true, [^;]*\);\s*else offerLoraReload\(loraRefusal\.message\);/);
+   // A queued run cannot reload the model.
+   const queue = page.slice(page.indexOf("const handleQueue = useCallback("));
+   assert.match(queue.slice(0, queue.indexOf("handleGenerate(true)")), /if \(tryLoras\) \{\s*offerLoraReload\(/);
+@@ -139,7 +139,7 @@ test("a tried LoRA that does not fit reloads and generates by itself", () => {
+ 
+ test("the Images page routes Generate, Queue, Compare and refusals through the reload", () => {
+   const page = readSrc("features/images/images-page.tsx");
+-  assert.match(page, /if \(status\?\.loaded && loraReload\) \{\s*reloadWithLoras\(true\);/);
++  assert.match(page, /if \(status\?\.loaded && loraReload\) \{\s*reloadWithLoras\(true, submitted\);/);
+   // The Reapply load keeps the selection even for a resident model another client loaded.
+   assert.match(page, /currentLoadAdvanced\(l\.repoId, true, keepLoras, l\)/);
+   assert.match(page, /if \(!reapplyLoad\(true\)\)/);
+diff --git a/studio/frontend/tests/images-submitted-form.test.ts b/studio/frontend/tests/images-submitted-form.test.ts
+new file mode 100644
+index 00000000000..0879655e783
+--- /dev/null
++++ b/studio/frontend/tests/images-submitted-form.test.ts
+@@ -0,0 +1,101 @@
++// SPDX-License-Identifier: AGPL-3.0-only
++// Copyright 2026-present the Unsloth AI Inc. team. All rights reserved. See /studio/LICENSE.AGPL-3.0
++
++import assert from "node:assert/strict";
++import test from "node:test";
++import ts from "./helpers/typescript.mjs";
++
++import { submittedForm, withModelDefaults } from "../src/features/images/lib/submitted-form.ts";
++import { readSrc } from "./helpers/kit.ts";
++
++const atPress = { prompt: "a red kite", steps: 9, width: 1024, referenceImages: ["kite.png"] };
++
++test("a picture that waits for its model is drawn from the form at the press, not from the next one", () => {
++  const next = { prompt: "a blue ship", steps: 3, width: 640, referenceImages: ["ship.png"] };
++  assert.deepEqual(submittedForm({ atPress, meanwhile: next }, next), atPress);
++  assert.equal(submittedForm({ atPress, meanwhile: { ...atPress, prompt: "" } }, { ...atPress, prompt: "" }).prompt, "a red kite");
++});
++
++test("what the page sets when the model is ready stays, unless the person had changed that field", () => {
++  assert.deepEqual(submittedForm({ atPress, meanwhile: atPress }, { ...atPress, steps: 4, width: 512 }), { ...atPress, steps: 4, width: 512 });
++  const meanwhile = { ...atPress, prompt: "a blue ship", steps: 3 };
++  assert.deepEqual(submittedForm({ atPress, meanwhile }, { ...meanwhile, width: 512 }), { ...atPress, width: 512 });
++});
++
++test("steps nobody chose are the loaded model's, also when the next picture already has its own", () => {
++  const general = { steps: 9, guidance: 0 };
++  const klein = { steps: 4, guidance: 1 };
++  const press = { prompt: "a red kite", steps: 9, guidance: 3 };
++  const waiting = { atPress: withModelDefaults(press, general, klein), meanwhile: { ...press, steps: 12 } };
++  assert.deepEqual(submittedForm(waiting, waiting.meanwhile), { prompt: "a red kite", steps: 4, guidance: 3 });
++});
++
++const page = readSrc("features/images/images-page.tsx");
++
++/** The effect of the page that contains `part`, run once with `scope`. */
++function runEffect(part: string, scope: Record<string, unknown>) {
++  const tree = ts.createSourceFile("page.tsx", page, ts.ScriptTarget.Latest, true, ts.ScriptKind.TSX);
++  let code = "";
++  const visit = (node: ts.Node) => {
++    if (ts.isCallExpression(node) && node.expression.getText(tree) === "useEffect" && node.getText(tree).includes(part))
++      code = node.getText(tree);
++    ts.forEachChild(node, visit);
++  };
++  visit(tree);
++  assert.ok(code, part);
++  const js = ts.transpileModule(code, { compilerOptions: { target: ts.ScriptTarget.ES2022 } }).outputText;
++  const all = { ...scope, useEffect: (run: () => void) => run() };
++  new Function(...Object.keys(all), js)(...Object.values(all));
++}
++
++test("Generate anyway draws the refused picture, not the one typed since", () => {
++  const refused = { prompt: "a red kite", steps: 7 };
++  const drawn: unknown[] = [];
++  runEffect("shouldRunQueuedOversizedRetry(", {
++    shouldRunQueuedOversizedRetry: ({ queued, busy }: { queued: boolean; busy: unknown }) => queued && busy === null,
++    oversizedRetryQueued: refused,
++    setOversizedRetryQueued: (next: unknown) => assert.equal(next, null),
++    busy: null,
++    oversizedOnce: { current: false },
++    handleGenerateWithRecall: async (form: unknown) => void drawn.push(form),
++  });
++  assert.deepEqual(drawn, [refused]);
++  assert.match(page, /setOversizedRetryQueued\(form\);/);
++});
++
++test("a picture refused for its LoRAs is drawn after the reload, unless other LoRAs were picked since", () => {
++  const loras = [{ id: "org/style", weight: 1 }];
++  const form = { prompt: "a red kite", loras };
++  const reloads: unknown[] = [];
++  const run = (now: unknown[]) =>
++    runEffect("setLoraRefusal(null)", {
++      loraRefusal: { message: "Load it again", form },
++      setLoraRefusal: () => undefined,
++      busy: null,
++      tryLoras: true,
++      loras: now,
++      reloadWithLoras: (...args: unknown[]) => void reloads.push(args),
++      offerLoraReload: () => assert.fail("the reload can run"),
++    });
++  run(loras);
++  run([{ id: "org/other", weight: 1 }]);
++  assert.deepEqual(reloads, [
++    [true, form],
++    [true, undefined],
++  ]);
++});
++
++test("Generate reads the whole form from what was submitted", () => {
++  const names = (text: string) => [...text.matchAll(/^ {2}(\w+):/gm)].map(([, name]) => name).sort();
++  const type = names(page.slice(page.indexOf("type GenerateForm = {"), page.indexOf("type ImageLoadOptions =")));
++  const start = page.indexOf("const generateForm = useMemo<GenerateForm>(");
++  const memo = page.slice(start, page.indexOf("  );\n", start));
++  const [values, deps] = [memo.slice(0, memo.indexOf("    [\n")), memo.slice(memo.indexOf("    [\n"))];
++  const run = page.slice(page.indexOf("const form = submitted ?? generateForm;"), page.indexOf("    } = form;"));
++  assert.ok(type.length > 30);
++  for (const name of type) {
++    assert.match(values, new RegExp(`\\b${name}\\b`), name);
++    assert.match(deps, new RegExp(`\\b${name}\\b`), name);
++    if (name !== "steps") assert.match(run, new RegExp(`\\b${name}\\b`), name);
++  }
++});
+diff --git a/studio/frontend/tests/restored-recipe-keeps-steps.test.ts b/studio/frontend/tests/restored-recipe-keeps-steps.test.ts
+index 21a99dd976f..75b63f53264 100644
+--- a/studio/frontend/tests/restored-recipe-keeps-steps.test.ts
++++ b/studio/frontend/tests/restored-recipe-keeps-steps.test.ts
+@@ -137,6 +137,7 @@ function images() {
+     cancelSeq: { current: 0 },
+     statusTicket: { current: 0 },
+     lastLoad: { current: null },
++    seededModel: { current: { ref: null, restored: null } },
+     pendingEvicted: { current: [] },
+     lastLoadRevert: { current: null },
+     pendingDeploy: { current: null },
+@@ -157,6 +158,7 @@ function images() {
+   return {
+     form,
+     values,
++    seededModel: form.seededModel,
+     preset: page.applyImagePresetParams,
+     loadOptions: page.currentLoadAdvanced,
+     restore: page.restoreSettings,
+@@ -219,6 +221,14 @@ test("Images: a loaded model that runs fewer steps does not shorten the restored
+   }
+ });
+ 
++test("Images: the seeding of a model loaded elsewhere is told that the restored picture's model landed", async () => {
++  const { restore, loaded, seededModel, values } = images();
++  restore(image);
++  await loaded({ repo_id: SDXL, model_ref: SDXL });
++  assert.equal(seededModel.current.restored, SDXL);
++  assert.deepEqual(values(), RESTORED);
++});
++
+ test("Images: any other model, and a second pick, still get their own defaults", async () => {
+   const other = images();
+   other.restore(image);
