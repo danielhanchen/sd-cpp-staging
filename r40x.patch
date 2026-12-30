@@ -1,0 +1,1295 @@
+diff --git a/studio/frontend/src/components/image-dropzone.tsx b/studio/frontend/src/components/image-dropzone.tsx
+index ac5cae92f74..1680c4c1565 100644
+--- a/studio/frontend/src/components/image-dropzone.tsx
++++ b/studio/frontend/src/components/image-dropzone.tsx
+@@ -27,7 +27,7 @@ import {
+   startImageSlotDrag,
+ } from "@/components/image-slot-drag";
+ import { GALLERY_ITEM_DRAG_TYPE } from "@/hooks/use-strip-reorder";
+-import { MAX_UPLOAD_IMAGE_SIDE, fitImageDataUrl } from "@/lib/image-fit";
++import { type ImageSideLimit, MAX_UPLOAD_IMAGE_SIDE, fitImageDataUrl } from "@/lib/image-fit";
+ import { cn } from "@/lib/utils";
+ import { toast } from "@/lib/toast";
+ 
+@@ -68,8 +68,7 @@ export function ImageDropzone({
+   label?: string;
+   removeLabel?: string;
+   className?: string;
+-  /** Larger uploads are downscaled to this per side; null keeps them as chosen. */
+-  maxSide?: number | null;
++  maxSide?: ImageSideLimit;
+   cropSubject?: string;
+   compact?: boolean;
+ }) {
+@@ -107,9 +106,15 @@ export function ImageDropzone({
+           onChange(null);
+           return;
+         }
+-        const dataUrl = maxSide ? await fitImageDataUrl(reader.result, maxSide) : reader.result;
+-        if (!mounted.current || claimed !== selection.current) return;
+-        onChange(dataUrl, galleryId);
++        try {
++          const dataUrl = await fitImageDataUrl(reader.result, maxSide);
++          if (!mounted.current || claimed !== selection.current) return;
++          onChange(dataUrl, galleryId);
++        } catch (error) {
++          toast.error("Could not read the image", {
++            description: error instanceof Error ? error.message : String(error),
++          });
++        }
+       };
+       reader.onerror = () => toast.error("Could not read the image");
+       reader.readAsDataURL(file);
+@@ -166,7 +171,7 @@ export function ImageDropzone({
+         const file = await readNativeAttachmentFile(intent.path.token);
+         if (!mounted.current || claimed !== selection.current) return;
+         const raw = `data:${file.mimeType};base64,${file.base64}`;
+-        const dataUrl = maxSide ? await fitImageDataUrl(raw, maxSide) : raw;
++        const dataUrl = await fitImageDataUrl(raw, maxSide);
+         if (!mounted.current || claimed !== selection.current) return;
+         onChange(dataUrl);
+       } catch (error) {
+diff --git a/studio/frontend/src/features/create/arriving-pictures.tsx b/studio/frontend/src/features/create/arriving-pictures.tsx
+new file mode 100644
+index 00000000000..d1205499dfa
+--- /dev/null
++++ b/studio/frontend/src/features/create/arriving-pictures.tsx
+@@ -0,0 +1,99 @@
++// SPDX-License-Identifier: AGPL-3.0-only
++// Copyright 2026-present the Unsloth AI Inc. team. All rights reserved. See /studio/LICENSE.AGPL-3.0
++
++import { useCallback, useEffect, useRef, useState } from "react";
++
++import type { LibraryItem } from "@/features/library";
++import { openLibraryImage } from "@/features/library/actions";
++import { MAX_UPLOAD_IMAGE_SIDE } from "@/lib/image-fit";
++
++import { COMPOSER_NOTE } from "./composer";
++import { readPicture } from "./composer-pictures";
++
++export type PictureSource = File | LibraryItem;
++
++/** Most files are read in an instant: only a picture that takes longer is named. */
++export const ARRIVING_NOTE_MS = 400;
++
++export async function openPicture(
++  source: PictureSource,
++  take: (dataUrl: string) => void,
++  current?: () => boolean,
++): Promise<void> {
++  if (!(source instanceof File)) return openLibraryImage(source, take, current);
++  const dataUrl = await readPicture(source, MAX_UPLOAD_IMAGE_SIDE);
++  if (dataUrl && (!current || current())) take(dataUrl);
++}
++
++export function arrivingNote(slots: readonly string[]): string | null {
++  if (slots.length === 0) return null;
++  const frames = ["start", "end"].filter((slot) => slots.includes(slot));
++  if (frames.length === 2) return "Reading the start and end pictures…";
++  if (frames.length === 1) return `Reading the ${frames[0]} picture…`;
++  return slots.length === 1 ? "Reading the picture…" : `Reading ${slots.length} pictures…`;
++}
++
++/** Pictures still being read, by slot: another Start replaces the first one, an End leaves it alone. Without a slot, none is replaced. `after` holds a picture back until an earlier one has landed. */
++export function useArrivingPictures() {
++  const [slots, setSlots] = useState<readonly string[]>([]);
++  const [noted, setNoted] = useState(false);
++  const claims = useRef(new Map<string, symbol>());
++  const count = useRef(0);
++  const show = useCallback(() => {
++    const now = [...claims.current.keys()];
++    setSlots((before) => (before.length === 0 && now.length === 0 ? before : now));
++  }, []);
++  const drop = useCallback(
++    (slot?: string) => {
++      if (slot === undefined) claims.current.clear();
++      else claims.current.delete(slot);
++      show();
++    },
++    [show],
++  );
++  const pick = useCallback(
++    async (into: string | null, source: PictureSource, take: (dataUrl: string) => void, after?: Promise<unknown>) => {
++      const slot = into ?? `picture ${++count.current}`;
++      const claim = Symbol(slot);
++      claims.current.set(slot, claim);
++      show();
++      const current = () => claims.current.get(slot) === claim;
++      try {
++        let read: string | null = null;
++        await openPicture(source, (dataUrl) => (read = dataUrl), current);
++        if (read === null) return;
++        await after;
++        if (current()) take(read);
++      } finally {
++        if (current()) drop(slot);
++      }
++    },
++    [drop, show],
++  );
++  const busy = slots.length > 0;
++  useEffect(() => {
++    if (!busy) return;
++    const timer = setTimeout(() => setNoted(true), ARRIVING_NOTE_MS);
++    return () => {
++      clearTimeout(timer);
++      setNoted(false);
++    };
++  }, [busy]);
++  useEffect(() => {
++    const held = claims.current;
++    return () => held.clear();
++  }, []);
++  return { busy, slots, note: noted ? arrivingNote(slots) : null, pick, drop };
++}
++
++export function ArrivingNote({ note, onCancel }: { note: string | null; onCancel: () => void }) {
++  if (note === null) return null;
++  return (
++    <p className={COMPOSER_NOTE} role="status">
++      {note}{" "}
++      <button type="button" className="underline" onClick={onCancel}>
++        Cancel
++      </button>
++    </p>
++  );
++}
+diff --git a/studio/frontend/src/features/create/composer-pictures.tsx b/studio/frontend/src/features/create/composer-pictures.tsx
+index 57678c36eb1..8e8b389de31 100644
+--- a/studio/frontend/src/features/create/composer-pictures.tsx
++++ b/studio/frontend/src/features/create/composer-pictures.tsx
+@@ -17,8 +17,10 @@ export async function readPicture(
+   if (!file.type.startsWith("image/")) return null;
+   try {
+     return await fitImageDataUrl(await blobToDataUrl(file), maxSide);
+-  } catch {
+-    toast.error("Could not read the image");
++  } catch (error) {
++    toast.error("Could not read the image", {
++      description: error instanceof Error ? error.message : undefined,
++    });
+     return null;
+   }
+ }
+diff --git a/studio/frontend/src/features/images/images-page.tsx b/studio/frontend/src/features/images/images-page.tsx
+index 0bc4a671e67..e9a0fc6b557 100644
+--- a/studio/frontend/src/features/images/images-page.tsx
++++ b/studio/frontend/src/features/images/images-page.tsx
+@@ -208,7 +208,6 @@ import {
+   PanelSwitch,
+   SizeBoxes,
+   type WallPending,
+-  readPicture,
+   showComposer,
+   panelShown,
+   useCreateView,
+@@ -397,7 +396,7 @@ import { evictedSlotsFrom, evictedToastOptions, resyncEvicted, type EvictedSlot
+ import { failureMessage, isMultiModelRefusal, MULTI_MODEL_REFUSAL_TITLE, refusalHeadersOf } from "@/lib/multi-model-refusal";
+ import { isLoadInFlightPhase, watchSavingPhase } from "@/lib/swap-save-phase";
+ import { modelMemorySettingsAction } from "@/features/settings/lib/model-memory-action";
+-import { MAX_UPLOAD_IMAGE_SIDE, blobToDataUrl, fitImageDataUrl } from "@/lib/image-fit";
++import { MAX_UPLOAD_IMAGE_SIDE, blobToDataUrl, fitImageDataUrl, uploadDataUrl } from "@/lib/image-fit";
+ import { subscribeModelEjected } from "@/lib/model-lifecycle-events";
+ import {
+   DEFAULT_GEN,
+@@ -555,7 +554,8 @@ import {
+   withWebpExif,
+ } from "./lib/image-metadata";
+ import { useLibrarySettingsStore } from "@/features/library/settings-store";
+-import { galleryIdOf, openLibraryImage } from "@/features/library/actions";
++import { ArrivingNote, openPicture, useArrivingPictures, type PictureSource } from "@/features/create/arriving-pictures";
++import { galleryIdOf } from "@/features/library/actions";
+ import { useLibraryStore } from "@/features/library/store";
+ import { useVideoStartHandoffStore } from "@/stores/video-start-handoff";
+ import {
+@@ -1412,12 +1412,12 @@ async function buildOutpaint(
+     const sw = Math.max(1, Math.round(nw * scale));
+     const sh = Math.max(1, Math.round(nh * scale));
+     return {
+-      image: scaleToCanvas(ic, sw, sh).toDataURL("image/png"),
++      image: uploadDataUrl(scaleToCanvas(ic, sw, sh)),
+       mask: scaleToCanvas(mc, sw, sh).toDataURL("image/png"),
+     };
+   }
+ 
+-  return { image: ic.toDataURL("image/png"), mask: mc.toDataURL("image/png") };
++  return { image: uploadDataUrl(ic), mask: mc.toDataURL("image/png") };
+ }
+ 
+ function RecipeRow({
+@@ -2918,6 +2918,11 @@ export function ImagesPage({
+     [selected, selectedThumb],
+   );
+   const [openingPicture, setOpeningPicture] = useState(false);
++  const arriving = useArrivingPictures();
++  const { drop: dropArriving } = arriving;
++  const pictureComing = arriving.busy || openingPicture;
++  // Settles when the newest picked picture has landed: one added after it waits for that.
++  const landing = useRef<Promise<unknown>>(Promise.resolve());
+   const livePreviewShown = busy === "generating" && livePreview && hasPreview;
+   const stagePreviewShown = livePreviewShown && !pickedDuringRun;
+   const setViewing = useCreateView((s) => s.setViewing);
+@@ -3230,6 +3235,7 @@ export function ImagesPage({
+     setPromptFor(reopened, enhanceRestore.prompt);
+     usedPrompts.current = { ...usedPrompts.current, [reopened]: enhanceRestore.prompt };
+     if (enhanceRestore.enhance !== null) setEnhanceOverride(enhanceRestore.enhance);
++    dropArriving();
+     handleInitChange(null);
+     setReferenceImages(
+       reopened === "create" ? [] : Array.from({ length: image.reference_image_count ?? 0 }, () => ""),
+@@ -3260,7 +3266,7 @@ export function ImagesPage({
+     // An imported file names images kept on the computer that made it, so only the gallery's own can be read back.
+     const slots = via === "restore" ? restorableSlots(image) : null;
+     if (slots) {
+-      void restoreInputs(image, slots, rescaled);
++      landing.current = restoreInputs(image, slots, rescaled);
+     } else if (conditioned) {
+       toast.success(`Settings restored. Add ${conditioned} again to reproduce this image.`, rescaled);
+     } else {
+@@ -3288,7 +3294,7 @@ export function ImagesPage({
+       toast.info(`This image was made with ${reloadModel}`, { description: recipeModelReloadNote(image, "image") });
+     }
+     return true;
+-  }, [connectedImageModels, externalModelId, handleInitChange, restoreInputs, showSnapback, setSupported, setExternalModelId, loadedConditioning, changeSamplerChoice, chooseSize, samplerOptions.length, sdCaps, setEnhanceOverride, setPromptFor, setShiftValue, showFastCfg, setWorkflow, sizeLimits, status, supported, detailerReady, cfgIntervalSupported, showPrecisionOf]);
++  }, [connectedImageModels, dropArriving, externalModelId, handleInitChange, restoreInputs, showSnapback, setSupported, setExternalModelId, loadedConditioning, changeSamplerChoice, chooseSize, samplerOptions.length, sdCaps, setEnhanceOverride, setPromptFor, setShiftValue, showFastCfg, setWorkflow, sizeLimits, status, supported, detailerReady, cfgIntervalSupported, showPrecisionOf]);
+ 
+   // Like dropping an image on ComfyUI: Unsloth's recipe first, else AUTOMATIC1111 / ComfyUI metadata.
+   const importFileRef = useRef<HTMLInputElement>(null);
+@@ -7136,7 +7142,7 @@ export function ImagesPage({
+   const takePicture = (picture: StagePicture) => {
+     const claimed = ++editRequest.current;
+     setOpeningPicture(true);
+-    picture
++    landing.current = picture
+       .read()
+       .then((dataUrl) => claimed === editRequest.current && handleInitChange(dataUrl, picture.id))
+       .catch(() => toast.error("Could not read the image"))
+@@ -7212,7 +7218,7 @@ export function ImagesPage({
+   };
+   const usesExtras = workflow === "reference" || (workflow === "edit" && (unifiedEdit || multiImageEdit));
+   const onExample = Boolean(initImage) && stageExample?.dataUrl === initImage;
+-  const takesMoreImages = usesExtras && !onExample && referenceImages.length < maxExtras;
++  const takesMoreImages = usesExtras && !onExample && referenceImages.filter(Boolean).length < maxExtras;
+   const withTypedWords = (openTool: () => void) => {
+     const { workflow: from } = useImageWorkflowStore.getState();
+     openTool();
+@@ -7238,15 +7244,48 @@ export function ImagesPage({
+       },
+     });
+   };
+-  const addSource = (dataUrl: string, galleryId?: string) => {
+-    if (workflow === "create") withTypedWords(() => applyEditSource(dataUrl, galleryId));
+-    else if (initImage && takesMoreImages) setReferenceImages((prev) => [...prev.filter(Boolean), dataUrl]);
++  const addedLast = useRef(0);
++  /** `from` is the tool that was open when the picture was picked, `tool` the one it was dropped on. */
++  const addSource = (
++    dataUrl: string,
++    galleryId: string | undefined,
++    { claimed, from, tool }: { claimed: number; from: WorkflowId; tool?: WorkflowId },
++  ) => {
++    const leftTool = workflow === "create" && from !== "create";
++    if (initImage && (takesMoreImages || leftTool) && (!tool || tool === workflow))
++      return setReferenceImages((prev) => [...prev.filter(Boolean), dataUrl]);
++    // A picture to work on that was picked later stays.
++    if (![claimed, addedLast.current].includes(editRequest.current)) return;
++    addedLast.current = ++editRequest.current;
++    if (tool)
++      withTypedWords(() => {
++        setWorkflow(tool);
++        workOn(dataUrl, galleryId);
++      });
++    else if (workflow === "create" && !leftTool) withTypedWords(() => applyEditSource(dataUrl, galleryId));
+     else workOn(dataUrl, galleryId);
+   };
+-  const readFile = async (file: File, onRead: (dataUrl: string) => void) => {
++  const latestAddSource = useRef(addSource);
++  latestAddSource.current = addSource;
++  const pictureIdOf = (source: PictureSource) => (source instanceof File ? undefined : galleryIdOf(source));
++  /** Pictures added one after the other all land, in the order they were picked. */
++  const addPicture = (source: PictureSource, tool?: WorkflowId) => {
++    const claimed = editRequest.current;
++    landing.current = arriving.pick(
++      null,
++      source,
++      // Drawn at once, so the next one sees this one in place.
++      (dataUrl) => flushSync(() => latestAddSource.current(dataUrl, pictureIdOf(source), { claimed, from: workflow, tool })),
++      landing.current,
++    );
++  };
++  const readSource = (source: PictureSource, onRead: (dataUrl: string, galleryId?: string) => void) => {
+     const claimed = ++editRequest.current;
+-    const dataUrl = await readPicture(file, MAX_UPLOAD_IMAGE_SIDE);
+-    if (dataUrl && claimed === editRequest.current) onRead(dataUrl);
++    const read = arriving.pick("source", source, (dataUrl) => {
++      if (claimed === editRequest.current) onRead(dataUrl, pictureIdOf(source));
++    });
++    landing.current = read;
++    return read;
+   };
+   const readExample = async ({ src, name }: WallExample, onRead: (dataUrl: string) => void) => {
+     const claimed = ++editRequest.current;
+@@ -7254,7 +7293,7 @@ export function ImagesPage({
+       const answer = await fetch(src);
+       if (!answer.ok) throw new Error(answer.statusText);
+       const file = new File([await answer.blob()], name, { type: "image/webp" });
+-      if (claimed === editRequest.current) await readFile(file, onRead);
++      if (claimed === editRequest.current) await readSource(file, onRead);
+     } catch {
+       toast.error("Could not open the example");
+     }
+@@ -7267,14 +7306,10 @@ export function ImagesPage({
+         onRead(dataUrl);
+       })
+     );
+-  const readItem = (item: LibraryItem, onRead: (dataUrl: string, galleryId?: string) => void) => {
+-    const claimed = ++editRequest.current;
+-    void openLibraryImage(item, (dataUrl) => claimed === editRequest.current && onRead(dataUrl, galleryIdOf(item)));
+-  };
+   const previewRequest = useRef(0);
+   const showItem = (item: LibraryItem) => {
+     const galleryId = galleryIdOf(item);
+-    if (!galleryId) return readItem(item, workOn);
++    if (!galleryId) return void readSource(item, workOn);
+     const edit = editRequest.current;
+     const claimed = ++previewRequest.current;
+     pictureAwaited.current = false;
+@@ -7287,12 +7322,11 @@ export function ImagesPage({
+       () => toast.error("Could not open the image"),
+     );
+   };
+-  const pickStripItem = (item: LibraryItem) => (stripPickShowsOnly(workflow) ? showItem(item) : readItem(item, workOn));
+-  const addPicture = (file: File) => readFile(file, addSource);
++  const pickStripItem = (item: LibraryItem) => (stripPickShowsOnly(workflow) ? showItem(item) : void readSource(item, workOn));
+   useEffect(() => {
+     takeDrop.current = (file, onComposer) => {
+-      if (onComposer) void addPicture(file);
+-      else if (stageShown) void readFile(file, workOn);
++      if (onComposer) addPicture(file);
++      else if (stageShown) void readSource(file, workOn);
+       return onComposer || stageShown;
+     };
+   });
+@@ -7321,13 +7355,13 @@ export function ImagesPage({
+   latestIdeas.current = ideas;
+   const describe = (picture: string) => void ideas.write({ picture });
+   const [adding, setAdding] = useState<string | null>(null);
+-  const missingPicture = workflow !== "create" && !initImage && !openingPicture;
++  const missingPicture = workflow !== "create" && !initImage && !pictureComing;
+   const addChoices: AddChoice[] = [
+     {
+       id: "upload",
+       label: composerImages.length > 0 && !takesMoreImages ? "Upload another picture" : "Upload a picture",
+       icon: ImageAdd01Icon,
+-      file: { accept: "image/*", onFile: (file) => void addPicture(file) },
++      file: { accept: "image/*", onFile: (file) => addPicture(file) },
+     },
+     {
+       id: "picture",
+@@ -7336,8 +7370,8 @@ export function ImagesPage({
+       blocked: noPictures || undefined,
+       grid: {
+         title: workflow === "create" ? "Start from a picture" : "Add a picture",
+-        onFile: (file) => void addPicture(file),
+-        onItem: (item) => readItem(item, addSource),
++        onFile: (file) => addPicture(file),
++        onItem: (item) => addPicture(item),
+       },
+     },
+     {
+@@ -7388,23 +7422,17 @@ export function ImagesPage({
+           { id: "describe", label: "Write its prompt", icon: ScanImageIcon },
+         ];
+   const dropPicture = (target: string, { galleryId, file }: DroppedPicture) => {
+-    const use = (dataUrl: string, id?: string) => {
+-      if (target === "add") addSource(dataUrl, id);
+-      else if (target === "video") {
++    const item = galleryId && useLibraryStore.getState().items.find(({ id }) => id === `image:${galleryId}`);
++    const source = item || file;
++    if (!source) return;
++    if (target === "add") addPicture(source);
++    else if (target === "video")
++      void openPicture(source, (dataUrl) => {
+         useVideoStartHandoffStore.getState().offer({ dataUrl });
+         void navigateSelf({ to: "/video" });
+-      } else if (target === "describe") {
+-        void ideas.offer(dataUrl);
+-      } else {
+-        withTypedWords(() => {
+-          setWorkflow(target as WorkflowId);
+-          workOn(dataUrl, id);
+-        });
+-      }
+-    };
+-    const item = galleryId && useLibraryStore.getState().items.find(({ id }) => id === `image:${galleryId}`);
+-    if (item) readItem(item, use);
+-    else if (file) void readFile(file, use);
++      });
++    else if (target === "describe") void openPicture(source, (dataUrl) => void ideas.offer(dataUrl));
++    else addPicture(source, target as WorkflowId);
+   };
+   const extending =
+     workflow === "extend" && initImage && sourceDims && sourceOnStage && busy !== "generating" ? sourceDims : null;
+@@ -7416,7 +7444,7 @@ export function ImagesPage({
+   const starting = useRef(false);
+   const queueAnother = () => {
+     const doubled = isSecondClick(startedAt.current, performance.now());
+-    if (!doubled && imagePresets.hydrated && prompt.trim()) void handleQueue();
++    if (!doubled && !pictureComing && imagePresets.hydrated && prompt.trim()) void handleQueue();
+   };
+   const generateNow = () => {
+     if (ideas.writing) return;
+@@ -7431,7 +7459,7 @@ export function ImagesPage({
+         toast.info("One run at a time with this model. Start the next when this one is ready.", { id: "one-run" });
+       return;
+     }
+-    if (generateButton.disabled) return;
++    if (generateButton.disabled || pictureComing) return;
+     if (generateButton.action === "queue") return void handleQueue();
+     if (starting.current) return;
+     starting.current = true;
+@@ -7771,7 +7799,7 @@ export function ImagesPage({
+                 }
+                 examples={IMAGE_EXAMPLES}
+                 onExample={(example) => workOnExample(example)}
+-                onFile={(file) => void readFile(file, workOn)}
++                onFile={(file) => void readSource(file, workOn)}
+                 onPick={pickStripItem}
+                 onReorder={() => {
+                   // The stage shows the first picture until one is picked: keep it there, not the moved one.
+@@ -8081,7 +8109,7 @@ export function ImagesPage({
+                       const picture = e.clipboardData.files[0];
+                       if (picture?.type.startsWith("image/")) {
+                         e.preventDefault();
+-                        void addPicture(picture);
++                        addPicture(picture);
+                         return;
+                       }
+                       const text = e.clipboardData.getData("text/plain");
+@@ -8136,8 +8164,8 @@ export function ImagesPage({
+                     </ComposerChip>
+                     <IdeasButton
+                       ideas={ideas}
+-                      onFile={workflow === "edit" ? undefined : (file) => void readFile(file, describe)}
+-                      onItem={(item) => readItem(item, describe)}
++                      onFile={workflow === "edit" ? undefined : (file) => void openPicture(file, describe)}
++                      onItem={(item) => void openPicture(item, describe)}
+                       onChange={
+                         workflow === "create" && canUse("edit")
+                           ? (words) => {
+@@ -8148,6 +8176,13 @@ export function ImagesPage({
+                       }
+                     />
+                   </div>
++                  <ArrivingNote
++                    note={arriving.note}
++                    onCancel={() => {
++                      arriving.drop();
++                      landing.current = Promise.resolve();
++                    }}
++                  />
+                   {generateButton.notice ? (
+                     <p role="status" data-testid="images-generate-notice" title={generateButton.notice} className={COMPOSER_NOTE}>
+                       {generateButton.notice}
+@@ -8184,7 +8219,7 @@ export function ImagesPage({
+                           {stopButtonLabel({ stopping, done: genDone, count })}
+                         </Button>
+                         {canQueue && compareRun === null && (
+-                          <RunArrow label="Queue" onClick={queueAnother} disabled={!imagePresets.hydrated || !prompt.trim()} />
++                          <RunArrow label="Queue" onClick={queueAnother} disabled={!imagePresets.hydrated || !prompt.trim() || pictureComing} />
+                         )}
+                       </>
+                     ) : choosing ? null : (
+@@ -8210,7 +8245,7 @@ export function ImagesPage({
+                         )}
+                         <RunArrow
+                           type="submit"
+-                          disabled={generateButton.disabled || ideas.writing}
++                          disabled={generateButton.disabled || ideas.writing || pictureComing}
+                           label={runLabel}
+                           hint={needsPaint ? "Paint an area first" : undefined}
+                         />
+diff --git a/studio/frontend/src/features/library/actions.ts b/studio/frontend/src/features/library/actions.ts
+index 9a08338bb10..b402eec7765 100644
+--- a/studio/frontend/src/features/library/actions.ts
++++ b/studio/frontend/src/features/library/actions.ts
+@@ -230,21 +230,33 @@ export const MAX_EDIT_SOURCE_BYTES = 64 * 1024 * 1024;
+ 
+ let editRequest = 0;
+ 
+-async function openImage(read: () => Promise<Blob>, use: (dataUrl: string) => void): Promise<void> {
+-  const epoch = getAuthSessionEpoch();
++function newestEdit(): () => boolean {
+   const claimed = ++editRequest;
++  return () => claimed === editRequest;
++}
++
++async function openImage(
++  read: () => Promise<Blob>,
++  use: (dataUrl: string) => void,
++  current = newestEdit(),
++): Promise<void> {
++  const epoch = getAuthSessionEpoch();
+   try {
+     const dataUrl = await fitImageDataUrl(await blobToDataUrl(await read()), MAX_UPLOAD_IMAGE_SIDE);
+-    if (getAuthSessionEpoch() !== epoch || claimed !== editRequest) return;
++    if (getAuthSessionEpoch() !== epoch || !current()) return;
+     use(dataUrl);
+   } catch (error) {
+-    if (claimed !== editRequest) return;
++    if (!current()) return;
+     toast.error(translate("library.toast.editImageFailed"), { description: errorMessage(error) });
+   }
+ }
+ 
+-export const openLibraryImage = (item: LibraryItem, use: (dataUrl: string) => void) =>
+-  openImage(() => libraryItemFile(item, MAX_EDIT_SOURCE_BYTES), use);
++/** Without `current`, a newer call replaces this one. */
++export const openLibraryImage = (
++  item: LibraryItem,
++  use: (dataUrl: string) => void,
++  current?: () => boolean,
++) => openImage(() => libraryItemFile(item, MAX_EDIT_SOURCE_BYTES), use, current);
+ 
+ export function editImage(navigate: Navigate, read: () => Promise<Blob>, prompt?: string): Promise<void> {
+   return openImage(read, (dataUrl) => {
+diff --git a/studio/frontend/src/features/video/video-page.tsx b/studio/frontend/src/features/video/video-page.tsx
+index 337d3518891..0a16ddc0ae0 100644
+--- a/studio/frontend/src/features/video/video-page.tsx
++++ b/studio/frontend/src/features/video/video-page.tsx
+@@ -88,7 +88,6 @@ import {
+   SizeBoxes,
+   StopRing,
+   type WallPending,
+-  readPicture,
+   wallMedia,
+   ModelSettingsBar,
+   announceModelSettings,
+@@ -110,8 +109,8 @@ import {
+ } from "@/features/create";
+ import type { LibraryItem } from "@/features/library";
+ import { useLibraryStore } from "@/features/library/store";
+-import { openLibraryImage } from "@/features/library/actions";
+-import { MAX_UPLOAD_IMAGE_SIDE } from "@/lib/image-fit";
++import { ArrivingNote, openPicture, useArrivingPictures, type PictureSource } from "@/features/create/arriving-pictures";
++import { referenceUploadSide } from "@/lib/image-fit";
+ import { flushSync } from "react-dom";
+ import {
+   ReloadPendingNote,
+@@ -1367,8 +1366,18 @@ function VideoGenerator({
+     resolutionIntentRef.current = resolutionIntent;
+   }, [resolutionIntent]);
+   const [portrait, setPortrait] = useState(false);
+-  const [firstFrame, setFirstFrame] = useState<string | null>(null);
+-  const [lastFrame, setLastFrame] = useState<string | null>(null);
++  const arriving = useArrivingPictures();
++  const { drop: dropArriving } = arriving;
++  const [firstFrame, storeFirstFrame] = useState<string | null>(null);
++  const [lastFrame, storeLastFrame] = useState<string | null>(null);
++  const setFirstFrame = useCallback((next: string | null) => {
++    dropArriving("start");
++    storeFirstFrame(next);
++  }, [dropArriving]);
++  const setLastFrame = useCallback((next: string | null) => {
++    dropArriving("end");
++    storeLastFrame(next);
++  }, [dropArriving]);
+   const [continuationClip, setContinuationClip] = useState<ReferenceMedia | null>(null);
+   const [continuationKeep, setContinuationKeep] = useState<VideoContinuationKeep>("last");
+   const [keyframeAspect, setKeyframeAspect] = useState<[number, number] | null>(null);
+@@ -1622,7 +1631,7 @@ function VideoGenerator({
+   useEffect(() => {
+     if (modelKnown && !supportsFirstFrame) setFirstFrame(null);
+     if (modelKnown && !supportsLastFrame) setLastFrame(null);
+-  }, [modelKnown, supportsFirstFrame, supportsLastFrame]);
++  }, [modelKnown, setFirstFrame, setLastFrame, supportsFirstFrame, supportsLastFrame]);
+   const supportsContinuation = !hosted && supportsVideoContinuation(status);
+   const supportsNegative = hosted ? hosted.supports_negative_prompt : status?.supports_cfg !== false;
+   const liveInputs = useRef({ firstFrame, lastFrame, continuationClip });
+@@ -1669,7 +1678,7 @@ function VideoGenerator({
+     dropContinuationClip("a start frame replaces it");
+     setRestoreGeneration((n) => n + 1);
+     setHeldStart(null);
+-  }, [dropContinuationClip, heldStart, supportsFirstFrame]);
++  }, [dropContinuationClip, heldStart, setFirstFrame, supportsFirstFrame]);
+   const continueRequest = useRef(0);
+   const continueClip = useCallback(
+     async (video: GalleryVideo) => {
+@@ -4156,7 +4165,8 @@ function VideoGenerator({
+     ) : (
+       emptyNote
+     );
+-  const readyToGenerate = hosted !== null || (status?.loaded === true && statusKnown && pendingPresetFps == null);
++  const readyToGenerate =
++    !arriving.busy && (hosted !== null || (status?.loaded === true && statusKnown && pendingPresetFps == null));
+ 
+   const loadControls = (
+     <>
+@@ -4440,25 +4450,28 @@ function VideoGenerator({
+       .catch((error) =>
+         toast.error("Could not open the video", { description: error instanceof Error ? error.message : undefined }),
+       );
+-  const addPicture = async (file: File) => {
+-    const dataUrl = await readPicture(file, MAX_UPLOAD_IMAGE_SIDE);
+-    if (dataUrl) addStart(dataUrl);
+-  };
+-  const startOn = (dataUrl: string) => {
+-    if (!supportsFirstFrame) return holdStart({ dataUrl });
+-    setStartFrom("animate");
+-    setFirstFrame(dataUrl);
+-    dropContinuationClip("a start frame replaces it");
+-  };
+-  const endOn = (dataUrl: string) => {
+-    setLastFrame(dataUrl);
+-    dropContinuationClip("an end frame replaces it");
+-  };
+-  const addReference = (dataUrl: string) =>
+-    setReferenceImages((prev) => (prev.length < 9 && hasReferenceRoom ? [...prev, stageReferenceImage(dataUrl)] : prev));
++  const startOn = (source: PictureSource) =>
++    void arriving.pick("start", source, (dataUrl) => {
++      if (!supportsFirstFrame) return holdStart({ dataUrl });
++      setStartFrom("animate");
++      setFirstFrame(dataUrl);
++      dropContinuationClip("a start frame replaces it");
++    });
++  const endOn = (source: PictureSource) =>
++    void arriving.pick("end", source, (dataUrl) => {
++      setLastFrame(dataUrl);
++      dropContinuationClip("an end frame replaces it");
++    });
++  const addReference = (source: PictureSource) =>
++    void arriving.pick(null, source, (dataUrl) =>
++      setReferenceImages((prev) =>
++        prev.length < 9 && hasReferenceRoom ? [...prev, stageReferenceImage(dataUrl)] : prev,
++      ),
++    );
++  const hasOrAwaits = (slot: "start" | "end", frame: string | null) => frame !== null || arriving.slots.includes(slot);
+   const addStart = supportsReferences
+     ? addReference
+-    : supportsLastFrame && firstFrame && !lastFrame
++    : supportsLastFrame && hasOrAwaits("start", firstFrame) && !hasOrAwaits("end", lastFrame)
+       ? endOn
+       : startOn;
+   const addSound = async (picked: File) => {
+@@ -4469,15 +4482,14 @@ function VideoGenerator({
+       onError: (message) => toast.error(message),
+     });
+   };
+-  const pictureChoice = (id: string, label: string, icon: IconSvgElement, title: string, use: (dataUrl: string) => void) => ({
++  const pictureChoice = (id: string, label: string, icon: IconSvgElement, title: string, use: (source: PictureSource) => void) => ({
+     id,
+     label,
+     icon,
+     grid: {
+       title,
+-      onFile: (file: File) =>
+-        void readPicture(file, MAX_UPLOAD_IMAGE_SIDE).then((dataUrl) => dataUrl && use(dataUrl)),
+-      onItem: (item: LibraryItem) => void openLibraryImage(item, use),
++      onFile: use,
++      onItem: use,
+     },
+   });
+   const missingReference = supportsReferences && referenceImages.length + referenceVideos.length === 0;
+@@ -4573,15 +4585,13 @@ function VideoGenerator({
+       ];
+   const dropPicture = (target: string, { galleryId, file }: DroppedPicture) => {
+     showComposer();
+-    const use = (dataUrl: string) => {
+-      if (target === "describe") void ideas.offer(dataUrl);
+-      else if (target === "add") addStart(dataUrl);
+-      else if (target === "end") endOn(dataUrl);
+-      else startOn(dataUrl);
+-    };
+     const item = galleryId && useLibraryStore.getState().items.find(({ id }) => id === `image:${galleryId}`);
+-    if (item) void openLibraryImage(item, use);
+-    else if (file) void readPicture(file, MAX_UPLOAD_IMAGE_SIDE).then((dataUrl) => dataUrl && use(dataUrl));
++    const source = item || file;
++    if (!source) return;
++    if (target === "describe") void openPicture(source, (dataUrl) => void ideas.offer(dataUrl));
++    else if (target === "add") addStart(source);
++    else if (target === "end") endOn(source);
++    else startOn(source);
+   };
+   useEffect(() => {
+     takePicture.current = (file) => dropPicture(supportsReferences ? "add" : "start", { file });
+@@ -4974,7 +4984,7 @@ function VideoGenerator({
+                       const picture = e.clipboardData.files[0];
+                       if (!picture?.type.startsWith("image/")) return;
+                       e.preventDefault();
+-                      void addPicture(picture);
++                      addStart(picture);
+                     }}
+                   />
+                   {missingReference && (
+@@ -5023,10 +5033,11 @@ function VideoGenerator({
+                     )}
+                     <IdeasButton
+                       ideas={ideas}
+-                      onFile={(file) => void readPicture(file, MAX_UPLOAD_IMAGE_SIDE).then((dataUrl) => dataUrl && describe(dataUrl))}
+-                      onItem={(item) => void openLibraryImage(item, describe)}
++                      onFile={(file) => void openPicture(file, describe)}
++                      onItem={(item) => void openPicture(item, describe)}
+                     />
+                   </div>
++                  <ArrivingNote note={arriving.note} onCancel={() => arriving.drop()} />
+                   {heldStart && !supportsFirstFrame && modelKnown && (
+                     <p className={COMPOSER_NOTE}>This model cannot start from a picture.</p>
+                   )}
+@@ -5256,7 +5267,7 @@ function VideoGenerator({
+                           }
+                           label="Add"
+                           className="h-24"
+-                          maxSide={null}
++                          maxSide={referenceUploadSide}
+                         />
+                       </div>
+                     )}
+diff --git a/studio/frontend/src/lib/image-fit.ts b/studio/frontend/src/lib/image-fit.ts
+index a5b97e2ba68..28037a52e25 100644
+--- a/studio/frontend/src/lib/image-fit.ts
++++ b/studio/frontend/src/lib/image-fit.ts
+@@ -3,8 +3,14 @@
+ 
+ // Matches decode_b64_image in diffusion.py.
+ export const MAX_UPLOAD_IMAGE_SIDE = 4096;
+-// Matches init_image max_length.
+-const MAX_UPLOAD_DATA_URL_LENGTH = 32 * 1024 * 1024;
++// Matches init_image and first_frame max_length.
++export const MAX_UPLOAD_DATA_URL_LENGTH = 32 * 1024 * 1024;
++
++export type ImageSideLimit = number | ((width: number, height: number) => number);
++
++/** A reference picture of a video may be larger than a start picture: only one that the server refuses is shrunk. */
++export const referenceUploadSide = (width: number, height: number): number =>
++  Math.max(width, height) > 8192 || width * height > 32_000_000 ? MAX_UPLOAD_IMAGE_SIDE : Infinity;
+ 
+ export function fitWithinMaxSide(
+   width: number,
+@@ -25,6 +31,30 @@ export function fitOutputType(dataUrl: string): "image/jpeg" | "image/png" {
+   return /^data:image\/(jpeg|jpg|pjpeg)[;,]/i.test(dataUrl) ? "image/jpeg" : "image/png";
+ }
+ 
++// The server's Pillow opens neither; a browser that shows the picture can draw it.
++const needsDrawing = (dataUrl: string) => /^data:image\/(svg\+xml|hei[cf])[;,]/i.test(dataUrl);
++
++// The server refuses these too when the browser cannot decode them: the file is damaged.
++const mustDecode = (dataUrl: string) =>
++  needsDrawing(dataUrl) || /^data:image\/(jpe?g|pjpeg|png|webp|gif)[;,]/i.test(dataUrl);
++
++/** A picture too long for the request goes lossy, as JPEG on white where the browser writes no WebP (Safari). */
++export function uploadDataUrl(
++  canvas: HTMLCanvasElement,
++  type: "image/jpeg" | "image/png" = "image/png",
++): string {
++  const url = canvas.toDataURL(type, 0.92);
++  if (type === "image/jpeg" || url.length <= MAX_UPLOAD_DATA_URL_LENGTH) return url;
++  const webp = canvas.toDataURL("image/webp", 0.92);
++  if (webp.startsWith("data:image/webp")) return webp;
++  const context = canvas.getContext("2d");
++  if (!context) return url;
++  context.globalCompositeOperation = "destination-over";
++  context.fillStyle = "#fff";
++  context.fillRect(0, 0, canvas.width, canvas.height);
++  return canvas.toDataURL("image/jpeg", 0.92);
++}
++
+ export function blobToDataUrl(blob: Blob): Promise<string> {
+   return new Promise((resolve, reject) => {
+     const reader = new FileReader();
+@@ -38,7 +68,7 @@ export function blobToDataUrl(blob: Blob): Promise<string> {
+ /** `redraw` leaves out what a file says besides the picture: its prompt, or where a photo was taken. */
+ export async function fitImageDataUrl(
+   dataUrl: string,
+-  maxSide: number,
++  maxSide: ImageSideLimit,
+   redraw: boolean | { width: number; height: number } = false,
+ ): Promise<string> {
+   let image: HTMLImageElement;
+@@ -50,11 +80,14 @@ export async function fitImageDataUrl(
+       img.src = dataUrl;
+     });
+   } catch {
++    if (mustDecode(dataUrl)) throw new Error("This picture cannot be opened here. Try a JPEG or PNG.");
+     return dataUrl;
+   }
+   const { naturalWidth: width, naturalHeight: height } = image;
+   const target = typeof redraw === "object" ? redraw : { width, height };
+-  const size = fitWithinMaxSide(target.width, target.height, maxSide) ?? (redraw ? target : null);
++  const limit = typeof maxSide === "number" ? maxSide : maxSide(width, height);
++  const refused = needsDrawing(dataUrl) || dataUrl.length > MAX_UPLOAD_DATA_URL_LENGTH;
++  const size = fitWithinMaxSide(target.width, target.height, limit) ?? (redraw || refused ? target : null);
+   if (!size) return dataUrl;
+   const canvas = document.createElement("canvas");
+   canvas.width = size.width;
+@@ -63,10 +96,6 @@ export async function fitImageDataUrl(
+   if (!context) return dataUrl;
+   context.imageSmoothingQuality = "high";
+   context.drawImage(image, 0, 0, size.width, size.height);
+-  const type = fitOutputType(dataUrl);
+-  let fitted = canvas.toDataURL(type, 0.92);
+-  if (type === "image/png" && fitted.length > MAX_UPLOAD_DATA_URL_LENGTH) {
+-    fitted = canvas.toDataURL("image/webp", 0.92);
+-  }
++  const fitted = uploadDataUrl(canvas, fitOutputType(dataUrl));
+   return fitted.startsWith("data:image/") ? fitted : dataUrl;
+ }
+diff --git a/studio/frontend/tests/arriving-pictures.test.ts b/studio/frontend/tests/arriving-pictures.test.ts
+new file mode 100644
+index 00000000000..547aceba2e2
+--- /dev/null
++++ b/studio/frontend/tests/arriving-pictures.test.ts
+@@ -0,0 +1,200 @@
++// SPDX-License-Identifier: AGPL-3.0-only
++// Copyright 2026-present the Unsloth AI Inc. team. All rights reserved. See /studio/LICENSE.AGPL-3.0
++
++import assert from "node:assert/strict";
++import test from "node:test";
++
++import { loadWithStubs } from "./helpers/module-stubs.ts";
++import { handler } from "./helpers/page-code.ts";
++
++type Pick = (
++  slot: string | null,
++  source: unknown,
++  take: (url: string) => void,
++  after?: Promise<unknown>,
++) => Promise<void>;
++type Hook = { busy: boolean; slots: string[]; note: string | null; pick: Pick; drop: (slot?: string) => void };
++
++function arriving() {
++  const cells: unknown[] = [];
++  let at = 0;
++  const reads = new Map<string, (url: string | null) => void>();
++  const read = (name: string) => new Promise<string | null>((resolve) => reads.set(name, resolve));
++  const { useArrivingPictures, arrivingNote } = loadWithStubs<{
++    useArrivingPictures: () => Hook;
++    arrivingNote: (slots: string[]) => string | null;
++  }>(new URL("../src/features/create/arriving-pictures.tsx", import.meta.url), {
++    react: {
++      useState: (initial: unknown) => {
++        const i = at++;
++        if (!(i in cells)) cells[i] = initial;
++        return [cells[i], (v: unknown) => (cells[i] = typeof v === "function" ? v(cells[i]) : v)];
++      },
++      useRef: (initial: unknown) => {
++        const i = at++;
++        return (cells[i] ??= { current: initial });
++      },
++      useCallback: (fn: unknown) => fn,
++      useEffect: () => {},
++    },
++    "react/jsx-runtime": {},
++    "./composer": {},
++    "./composer-pictures": { readPicture: (file: File) => read(file.name) },
++    "@/features/library/actions": {
++      openLibraryImage: async (
++        item: { name: string },
++        take: (url: string) => void,
++        current: () => boolean,
++      ) => {
++        const url = await read(item.name);
++        if (url && current()) take(url);
++      },
++    },
++    "@/lib/image-fit": { MAX_UPLOAD_IMAGE_SIDE: 4096 },
++  });
++  const view = () => {
++    at = 0;
++    return useArrivingPictures();
++  };
++  const got: string[] = [];
++  const pick = (slot: string | null, source: unknown) =>
++    view().pick(slot, source, (url) => got.push(`${slot}:${url}`));
++  const answer = async (name: string, url: string | null = name) => {
++    reads.get(name)?.(url);
++    await new Promise((resolve) => setTimeout(resolve, 0));
++  };
++  return { view, got, pick, answer, arrivingNote };
++}
++
++const file = (name: string) => new File([], name);
++
++test("an End picked while the Start still arrives keeps the Start", async () => {
++  for (const picture of [file, (name: string) => ({ name })]) {
++    const { view, got, pick, answer } = arriving();
++    void pick("start", picture("a"));
++    void pick("end", picture("b"));
++    assert.deepEqual(view().slots, ["start", "end"]);
++    await answer("b");
++    assert.deepEqual([view().busy, view().slots], [true, ["start"]]);
++    await answer("a");
++    assert.deepEqual(got, ["end:b", "start:a"]);
++    assert.equal(view().busy, false);
++  }
++});
++
++test("the newest Start wins, and a cancelled one never lands", async () => {
++  const { view, got, pick, answer } = arriving();
++  void pick("start", file("old"));
++  void pick("start", { name: "new" });
++  await answer("new");
++  await answer("old");
++  assert.deepEqual(got, ["start:new"]);
++  void pick("end", file("late"));
++  view().drop();
++  assert.equal(view().busy, false);
++  await answer("late");
++  assert.deepEqual(got, ["start:new"]);
++});
++
++test("pictures without a slot all arrive, and one that cannot be read ends its wait", async () => {
++  const { view, got, pick, answer } = arriving();
++  void pick(null, file("a"));
++  void pick(null, file("b"));
++  void pick(null, file("broken"));
++  assert.equal(view().slots.length, 3);
++  await answer("broken", null);
++  await answer("b");
++  await answer("a");
++  assert.deepEqual(got, ["null:b", "null:a"]);
++  assert.equal(view().busy, false);
++});
++
++test("the note names what is still arriving", () => {
++  const { arrivingNote } = arriving();
++  assert.equal(arrivingNote([]), null);
++  assert.equal(arrivingNote(["end"]), "Reading the end picture…");
++  assert.equal(arrivingNote(["end", "start"]), "Reading the start and end pictures…");
++  assert.equal(arrivingNote(["picture 1"]), "Reading the picture…");
++  assert.equal(arrivingNote(["picture 1", "picture 2"]), "Reading 2 pictures…");
++});
++
++// The Images page: what the pickers call, with the page's own code.
++function imagesPage(opens: "reference" | "create", extras = 9) {
++  const { view, answer } = arriving();
++  const page = {
++    workflow: opens as string,
++    initImage: null as string | null,
++    refs: [] as string[],
++  };
++  const PATH = "features/images/images-page.tsx";
++  const scope: Record<string, unknown> = {
++    get workflow() {
++      return page.workflow;
++    },
++    get initImage() {
++      return page.initImage;
++    },
++    get takesMoreImages() {
++      return page.workflow === "reference" && page.refs.length < extras;
++    },
++    get arriving() {
++      return view();
++    },
++    editRequest: { current: 0 },
++    addedLast: { current: 0 },
++    landing: { current: Promise.resolve() },
++    flushSync: (draw: () => void) => draw(),
++    pictureIdOf: () => undefined,
++    setReferenceImages: (next: (prev: string[]) => string[]) => (page.refs = next(page.refs)),
++    withTypedWords: (open: () => void) => open(),
++    setWorkflow: (tool: string) => (page.workflow = tool),
++    workOn: (url: string) => (page.initImage = url),
++    applyEditSource: (url: string) => Object.assign(page, { initImage: url, workflow: "reference" }),
++  };
++  scope.latestAddSource = { current: handler(PATH, "addSource", scope) };
++  type Add = (source: unknown, tool?: string) => void;
++  const add = handler<Add>(PATH, "addPicture", scope);
++  const workOnPicked = handler<(source: unknown, onRead: unknown) => void>(PATH, "readSource", scope);
++  return { page, answer, add, work: (source: unknown) => workOnPicked(source, scope.workOn), view };
++}
++
++test("Images: a second reference picked while the first still loads keeps both, in the order picked", async () => {
++  for (const [opens, tool] of [["reference"], ["create"], ["create", "reference"]] as const)
++    for (const picture of [file, (name: string) => ({ name })]) {
++      const { page, answer, add, view } = imagesPage(opens);
++      for (const name of ["a", "b", "c"]) add(picture(name), tool);
++      for (const name of ["c", "b"]) await answer(name);
++      assert.deepEqual([page.initImage, view().busy], [null, true]);
++      await answer("a");
++      assert.deepEqual([page.initImage, page.refs], ["a", ["b", "c"]], `${opens} ${tool}`);
++      assert.equal(view().busy, false);
++    }
++});
++
++test("Images: a picture added while the picture to work on still loads comes after it", async () => {
++  const { page, answer, add, work } = imagesPage("reference");
++  work({ name: "source" });
++  add({ name: "added" });
++  await answer("added");
++  await answer("source");
++  assert.deepEqual([page.initImage, page.refs], ["source", ["added"]]);
++  add(file("late"));
++  work({ name: "newer" });
++  await answer("newer");
++  await answer("late");
++  assert.deepEqual([page.initImage, page.refs], ["newer", ["added", "late"]]);
++});
++
++test("Images: a model that takes one picture works on the newest one", async () => {
++  const one = imagesPage("reference", 0);
++  one.add({ name: "a" });
++  one.add({ name: "b" });
++  await one.answer("b");
++  await one.answer("a");
++  assert.equal(one.page.initImage, "b");
++  one.add({ name: "slow" });
++  one.work({ name: "newer" });
++  await one.answer("newer");
++  await one.answer("slow");
++  assert.equal(one.page.initImage, "newer", "an older pick does not replace a newer one");
++});
+diff --git a/studio/frontend/tests/image-fit.test.ts b/studio/frontend/tests/image-fit.test.ts
+index 5ea93ef41a9..6655846dd26 100644
+--- a/studio/frontend/tests/image-fit.test.ts
++++ b/studio/frontend/tests/image-fit.test.ts
+@@ -6,10 +6,12 @@ import { readFileSync } from "node:fs";
+ import test from "node:test";
+ 
+ import {
++  MAX_UPLOAD_DATA_URL_LENGTH,
+   MAX_UPLOAD_IMAGE_SIDE,
+   fitImageDataUrl,
+   fitOutputType,
+   fitWithinMaxSide,
++  referenceUploadSide,
+ } from "../src/lib/image-fit.ts";
+ 
+ test("the upload cap matches the backend decode limit", () => {
+@@ -78,3 +80,115 @@ test("a picture for someone else is drawn again even when it fits, so its file d
+     Object.assign(page, before);
+   }
+ });
++
++type Encoded = Partial<Record<"image/png" | "image/jpeg" | "image/webp", string>>;
++
++async function onPage(size: [number, number], encoded: Encoded, run: (filled: string[]) => Promise<void>) {
++  const page = globalThis as unknown as Record<string, unknown>;
++  const before = { Image: page.Image, document: page.document };
++  const filled: string[] = [];
++  page.Image = class {
++    naturalWidth = size[0];
++    naturalHeight = size[1];
++    onload = () => undefined;
++    set src(_: string) {
++      queueMicrotask(() => this.onload());
++    }
++  };
++  page.document = {
++    createElement: () => ({
++      width: 0,
++      height: 0,
++      getContext: () => ({
++        drawImage: () => undefined,
++        fillStyle: "",
++        fillRect() {
++          filled.push(this.fillStyle);
++        },
++      }),
++      toDataURL(type: keyof Encoded) {
++        return `${encoded[type] ?? encoded["image/png"]}${this.width}x${this.height}`;
++      },
++    }),
++  };
++  try {
++    await run(filled);
++  } finally {
++    Object.assign(page, before);
++  }
++}
++
++const PNG = "data:image/png;base64,";
++const pngOf = (length: number) => PNG + "A".repeat(length - PNG.length);
++
++test("a photo that fits 4096 px but not the request is sent as WebP at its own size", async () => {
++  const over = pngOf(MAX_UPLOAD_DATA_URL_LENGTH + 1);
++  await onPage([4032, 3024], { "image/png": over, "image/webp": "data:image/webp;base64," }, async (filled) => {
++    const fits = pngOf(MAX_UPLOAD_DATA_URL_LENGTH);
++    assert.ok((await fitImageDataUrl(fits, MAX_UPLOAD_IMAGE_SIDE)) === fits, "a photo at the limit goes as it is");
++    for (const side of [MAX_UPLOAD_IMAGE_SIDE, Infinity])
++      assert.equal(await fitImageDataUrl(over, side), "data:image/webp;base64,4032x3024");
++    assert.deepEqual(filled, []);
++  });
++});
++
++test("Safari writes no WebP, so such a photo is sent as JPEG on white", async () => {
++  const over = pngOf(MAX_UPLOAD_DATA_URL_LENGTH + 1);
++  await onPage([4032, 3024], { "image/png": over, "image/jpeg": "data:image/jpeg;base64," }, async (filled) => {
++    assert.equal(await fitImageDataUrl(over, MAX_UPLOAD_IMAGE_SIDE), "data:image/jpeg;base64,4032x3024");
++    assert.deepEqual(filled, ["#fff"]);
++  });
++});
++
++test("a format the server cannot open is sent as PNG, every other file as it is", async () => {
++  await onPage([640, 480], { "image/png": PNG }, async () => {
++    for (const type of ["svg+xml", "heic", "heif"])
++      assert.equal(await fitImageDataUrl(`data:image/${type};base64,AAAA`, 1024), `${PNG}640x480`, type);
++    for (const type of ["png", "jpeg", "webp", "gif", "avif", "bmp"]) {
++      const file = `data:image/${type};base64,AAAA`;
++      assert.equal(await fitImageDataUrl(file, 1024), file);
++    }
++  });
++});
++
++test("the length cap matches the backend's picture fields", () => {
++  const models = readFileSync(new URL("../../backend/models/inference.py", import.meta.url), "utf8");
++  const match = /first_frame: Optional\[str\] = Field\([\s\S]*?max_length = ([\d* ]+),/.exec(models);
++  assert.ok(match, "first_frame max_length not found");
++  const cap = match[1].split("*").reduce((product, factor) => product * Number(factor), 1);
++  assert.equal(MAX_UPLOAD_DATA_URL_LENGTH, cap);
++});
++
++test("a picture that neither the browser nor the server can open is refused, not handed on", async () => {
++  const page = globalThis as unknown as Record<string, unknown>;
++  const before = page.Image;
++  page.Image = class {
++    onerror = () => undefined;
++    set src(_: string) {
++      queueMicrotask(() => this.onerror());
++    }
++  };
++  try {
++    for (const type of ["heic", "heif", "svg+xml", "jpeg", "png", "webp", "gif"])
++      await assert.rejects(fitImageDataUrl(`data:image/${type};base64,AAAA`, 1024), /JPEG or PNG/, type);
++    for (const type of ["tiff", "avif", "bmp"]) {
++      const file = `data:image/${type};base64,AAAA`;
++      assert.equal(await fitImageDataUrl(file, 1024), file, `the server may open ${type}`);
++    }
++  } finally {
++    page.Image = before;
++  }
++});
++
++test("a reference picture is shrunk only when the server would refuse its size", async () => {
++  const backend = readFileSync(new URL("../../backend/core/inference/video_minimax_h3.py", import.meta.url), "utf8");
++  assert.match(backend, /H3_REF_IMAGE_SOURCE_MAX_SIDE = 8192\nH3_REF_IMAGE_SOURCE_MAX_PIXELS = 32_000_000\n/);
++  const fit = (w: number, h: number) => fitWithinMaxSide(w, h, referenceUploadSide(w, h));
++  for (const [w, h] of [[5712, 4284], [8000, 4000], [8192, 3000]]) assert.equal(fit(w, h), null);
++  assert.deepEqual(fit(8064, 6048), { width: 4096, height: 3072 });
++  assert.deepEqual(fit(9000, 3000), { width: 4096, height: 1365 });
++  await onPage([8064, 6048], { "image/jpeg": "data:image/jpeg;base64," }, async () => {
++    const photo = "data:image/jpeg;base64,AAAA";
++    assert.equal(await fitImageDataUrl(photo, referenceUploadSide), "data:image/jpeg;base64,4096x3072");
++  });
++});
+diff --git a/studio/frontend/tests/images-add-picture-words.test.ts b/studio/frontend/tests/images-add-picture-words.test.ts
+index 54fe974ebe3..d3eab10b7c0 100644
+--- a/studio/frontend/tests/images-add-picture-words.test.ts
++++ b/studio/frontend/tests/images-add-picture-words.test.ts
+@@ -26,7 +26,14 @@ const code = (name: string): Run => {
+   return run;
+ };
+ const scope: Record<string, unknown> = {
+-  workflow: "create",
++  get workflow() {
++    return now.tool;
++  },
++  initImage: null,
++  editRequest: { current: 0 },
++  addedLast: { current: 0 },
++  landing: { current: null },
++  flushSync: (draw: () => void) => draw(),
+   usedPrompts: { current: { create: "a red fox", edit: OLD, reference: "", transform: "" } },
+   get latestPrompts() {
+     return { current: now.words };
+@@ -35,8 +42,11 @@ const scope: Record<string, unknown> = {
+   get withTypedWords() {
+     return code("withTypedWords");
+   },
+-  get addSource() {
+-    return code("addSource");
++  get latestAddSource() {
++    return { current: code("addSource") };
++  },
++  get addPicture() {
++    return code("addPicture");
+   },
+   useImageWorkflowStore: { getState: () => ({ workflow: now.tool }) },
+   setWorkflow: (tool: string) => {
+@@ -49,9 +59,11 @@ const scope: Record<string, unknown> = {
+     now.words = next(now.words);
+   },
+   toast: (_said: string, { action }: { action: { onClick: () => void } }) => now.undo.push(action.onClick),
+-  readFile: (_file: unknown, onRead: Run) => {
+-    now.whileRead();
+-    onRead("data:,x");
++  arriving: {
++    pick: (_slot: null, _file: unknown, take: Run) => {
++      now.whileRead();
++      take("data:,x");
++    },
+   },
+ };
+ 
+diff --git a/studio/frontend/tests/images-generate-during-switch.test.ts b/studio/frontend/tests/images-generate-during-switch.test.ts
+index 74681e9b6ac..0af970db729 100644
+--- a/studio/frontend/tests/images-generate-during-switch.test.ts
++++ b/studio/frontend/tests/images-generate-during-switch.test.ts
+@@ -74,7 +74,7 @@ test("the Images page tracks every pick and gates the button on it", () => {
+     .filter(([, next]) => !next.includes("setPickInFlight(quantRevert.current !== null)"));
+   assert.deepEqual(unpaired, []);
+   assert.match(page, /switching: pickInFlight,/);
+-  assert.match(page, /disabled=\{generateButton\.disabled \|\| ideas\.writing\}/);
++  assert.match(page, /disabled=\{generateButton\.disabled \|\| ideas\.writing \|\| pictureComing\}/);
+   // Compare, Vary and Queue reach handleGenerate directly.
+   assert.match(page, /if \(!external && quantRevert\.current\) \{/);
+ });
+diff --git a/studio/frontend/tests/library-edit-image.test.ts b/studio/frontend/tests/library-edit-image.test.ts
+index 99c045cb6e4..785232b2302 100644
+--- a/studio/frontend/tests/library-edit-image.test.ts
++++ b/studio/frontend/tests/library-edit-image.test.ts
+@@ -94,10 +94,11 @@ test("Edit image hands nothing to an account that signed in during the read", as
+   assert.deepEqual(navigations, []);
+ });
+ 
+-test("Edit image keeps only the newest click when an earlier read finishes last", async () => {
++function slowReads() {
+   const offered: string[] = [];
+   const reads = new Map<string, (blob: Blob) => void>();
+-  const { editLibraryImage } = loadWithStubs<{
++  const actions = loadWithStubs<{
++    openLibraryImage: (item: { name: string }, use: (url: string) => void, current?: () => boolean) => Promise<void>;
+     editLibraryImage: (navigate: (to: unknown) => Promise<void>, item: { name: string }) => Promise<void>;
+   }>(new URL("../src/features/library/actions.ts", import.meta.url), {
+     fflate: {},
+@@ -132,6 +133,11 @@ test("Edit image keeps only the newest click when an earlier read finishes last"
+     "./file-name": {},
+     "./start-chat": {},
+   });
++  return { offered, reads, ...actions };
++}
++
++test("Edit image keeps only the newest click when an earlier read finishes last", async () => {
++  const { offered, reads, editLibraryImage } = slowReads();
+   const navigate = async () => {};
+   const first = editLibraryImage(navigate, { name: "first" });
+   const second = editLibraryImage(navigate, { name: "second" });
+@@ -141,3 +147,16 @@ test("Edit image keeps only the newest click when an earlier read finishes last"
+   await first;
+   assert.deepEqual(offered, ["data:second"]);
+ });
++
++test("a picture with its own claim is not dropped by the next picture opened", async () => {
++  const { offered, reads, openLibraryImage } = slowReads();
++  const use = (url: string) => offered.push(url);
++  let wanted = true;
++  const start = openLibraryImage({ name: "start" }, use, () => true);
++  const replaced = openLibraryImage({ name: "replaced" }, use, () => wanted);
++  const end = openLibraryImage({ name: "end" }, use, () => true);
++  wanted = false;
++  for (const name of ["end", "replaced", "start"]) reads.get(name)?.(new Blob([name]));
++  await Promise.all([start, replaced, end]);
++  assert.deepEqual(offered, ["data:end", "data:start"]);
++});
+diff --git a/studio/frontend/tests/video-fps.test.ts b/studio/frontend/tests/video-fps.test.ts
+index 64fa42a94b9..f8975f25b7e 100644
+--- a/studio/frontend/tests/video-fps.test.ts
++++ b/studio/frontend/tests/video-fps.test.ts
+@@ -200,7 +200,7 @@ test("a rate picked or restored mid-load goes through the pending preset rate",
+   assert.match(page, /if \(!statusKnown\) \{\s*setPendingPresetFps\(\{ fps: clipFps \}\);/);
+   assert.match(page, /setPendingPresetFps\(\{ fps: clipFps \}\);[^}]*setNumFrames\(clipFrames\);/);
+   assert.match(page, /disabled=\{recoveringVideo \|\| \(!hosted && busy !== null\) \|\| !prompt\.trim\(\) \|\| ideas\.writing \|\| !readyToGenerate\}/);
+-  assert.match(page, /readyToGenerate = hosted !== null \|\| \(status\?\.loaded === true && statusKnown && pendingPresetFps == null\)/);
++  assert.match(page, /readyToGenerate =\s*!arriving\.busy && \(hosted !== null \|\| \(status\?\.loaded === true && statusKnown && pendingPresetFps == null\)\)/);
+   const edge = videoDurationOptions([1, 2, 3, 5], 24, 4, 1, 5, 149);
+   assert.equal(keptNumFrames(edge, 121, 121 / 24, false), 121);
+ });
