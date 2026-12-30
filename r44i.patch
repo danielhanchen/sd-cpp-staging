@@ -1,0 +1,425 @@
+diff --git a/studio/frontend/src/components/image-dropzone.tsx b/studio/frontend/src/components/image-dropzone.tsx
+index 1680c4c1565..2f765b632e1 100644
+--- a/studio/frontend/src/components/image-dropzone.tsx
++++ b/studio/frontend/src/components/image-dropzone.tsx
+@@ -27,7 +27,7 @@ import {
+   startImageSlotDrag,
+ } from "@/components/image-slot-drag";
+ import { GALLERY_ITEM_DRAG_TYPE } from "@/hooks/use-strip-reorder";
+-import { type ImageSideLimit, MAX_UPLOAD_IMAGE_SIDE, fitImageDataUrl } from "@/lib/image-fit";
++import { type ImageSideLimit, MAX_UPLOAD_IMAGE_SIDE, blobToDataUrl, fitImageDataUrl } from "@/lib/image-fit";
+ import { cn } from "@/lib/utils";
+ import { toast } from "@/lib/toast";
+ 
+@@ -56,6 +56,7 @@ const ROUND = "size-8 rounded-full text-muted-foreground hover:text-foreground";
+ export function ImageDropzone({
+   value,
+   onChange,
++  onRead,
+   label = "Click or drop an image",
+   removeLabel = "Remove source image",
+   className,
+@@ -65,6 +66,8 @@ export function ImageDropzone({
+ }: {
+   value: string | null;
+   onChange: (dataUrl: string | null, galleryId?: string) => void;
++  /** Takes over a picked picture: reading it, waiting for it and giving it up. */
++  onRead?: (read: () => Promise<string>) => void;
+   label?: string;
+   removeLabel?: string;
+   className?: string;
+@@ -91,66 +94,55 @@ export function ImageDropzone({
+     selection.current += 1;
+   }, [value]);
+ 
++  const take = useCallback(
++    async (read: () => Promise<string>, galleryId?: string) => {
++      if (onRead) return onRead(read);
++      selection.current += 1;
++      const claimed = selection.current;
++      try {
++        const dataUrl = await read();
++        if (!mounted.current || claimed !== selection.current) return;
++        onChange(dataUrl, galleryId);
++      } catch (error) {
++        toast.error("Could not read the image", {
++          description: error instanceof Error ? error.message : String(error),
++        });
++      }
++    },
++    [onChange, onRead],
++  );
++
+   const readFile = useCallback(
+-    (file: Blob | undefined | null, galleryId?: string) => {
+-      if (!file || !file.type.startsWith("image/")) {
+-        if (file) toast.error("Please choose an image file");
++    (file: File | undefined) => {
++      if (!file) return;
++      if (!file.type.startsWith("image/")) {
++        toast.error("Please choose an image file");
+         return;
+       }
+-      selection.current += 1;
+-      const claimed = selection.current;
+-      const reader = new FileReader();
+-      reader.onload = async () => {
+-        if (claimed !== selection.current) return;
+-        if (typeof reader.result !== "string") {
+-          onChange(null);
+-          return;
+-        }
+-        try {
+-          const dataUrl = await fitImageDataUrl(reader.result, maxSide);
+-          if (!mounted.current || claimed !== selection.current) return;
+-          onChange(dataUrl, galleryId);
+-        } catch (error) {
+-          toast.error("Could not read the image", {
+-            description: error instanceof Error ? error.message : String(error),
+-          });
+-        }
+-      };
+-      reader.onerror = () => toast.error("Could not read the image");
+-      reader.readAsDataURL(file);
++      void take(async () => fitImageDataUrl(await blobToDataUrl(file), maxSide));
+     },
+-    [onChange, maxSide],
++    [take, maxSide],
+   );
+ 
+   const readGalleryItem = useCallback(
+-    async (id: string) => {
++    (id: string) => {
+       const source = gallerySource;
+       if (!source) return;
+-      selection.current += 1;
+-      const claimed = selection.current;
+-      try {
++      void take(async () => {
+         const blob = await source(id);
+-        if (!blob || !mounted.current || claimed !== selection.current) return;
+-        readFile(blob, id);
+-      } catch (error) {
+-        toast.error("Could not read the image", {
+-          description: error instanceof Error ? error.message : String(error),
+-        });
+-      }
++        if (!blob) throw new Error("It is no longer in the gallery.");
++        return fitImageDataUrl(await blobToDataUrl(blob), maxSide);
++      }, id);
+     },
+-    [readFile],
++    [take, maxSide],
+   );
+ 
+   // Tauri suppresses the webview drop event, so desktop drops arrive as native paths.
+   const readNativePath = useCallback(
+-    async (path: string | undefined) => {
++    (path: string | undefined) => {
+       const kind = classifyNativeImageDrop(path);
+       const slotImage = kind === "none" || kind === "in-app" ? draggedImageSlot() : null;
+-      if (slotImage !== null) {
+-        selection.current += 1;
+-        onChange(slotImage);
+-        return;
+-      }
++      if (slotImage !== null) return void take(async () => slotImage);
+       if (!path) return;
+       if (kind === "in-app") {
+         toast.error("Can't drop this image here", {
+@@ -164,23 +156,13 @@ export function ImageDropzone({
+         });
+         return;
+       }
+-      selection.current += 1;
+-      const claimed = selection.current;
+-      try {
++      void take(async () => {
+         const intent = await registerNativeAttachmentPath(path);
+         const file = await readNativeAttachmentFile(intent.path.token);
+-        if (!mounted.current || claimed !== selection.current) return;
+-        const raw = `data:${file.mimeType};base64,${file.base64}`;
+-        const dataUrl = await fitImageDataUrl(raw, maxSide);
+-        if (!mounted.current || claimed !== selection.current) return;
+-        onChange(dataUrl);
+-      } catch (error) {
+-        toast.error("Could not read the image", {
+-          description: error instanceof Error ? error.message : String(error),
+-        });
+-      }
++        return fitImageDataUrl(`data:${file.mimeType};base64,${file.base64}`, maxSide);
++      });
+     },
+-    [onChange, maxSide],
++    [take, maxSide],
+   );
+ 
+   const applyCrop = useCallback(
+@@ -193,7 +175,7 @@ export function ImageDropzone({
+   const { openCrop, cropDialog } = useImageCrop(value, applyCrop, cropSubject ?? "");
+ 
+   const nativeDropRef = useNativeDropTarget({
+-    onDrop: (paths) => void readNativePath(paths[0]),
++    onDrop: (paths) => readNativePath(paths[0]),
+     onDragOver: setDragging,
+   });
+ 
+@@ -290,13 +272,9 @@ export function ImageDropzone({
+         e.preventDefault();
+         setDragging(false);
+         const slotImage = isSlotDrag(e) ? draggedImageSlot() : null;
+-        if (slotImage) {
+-          selection.current += 1;
+-          onChange(slotImage);
+-          return;
+-        }
++        if (slotImage) return void take(async () => slotImage);
+         const galleryId = isGalleryDrag(e) ? e.dataTransfer.getData(GALLERY_ITEM_DRAG_TYPE) : "";
+-        if (galleryId) void readGalleryItem(galleryId);
++        if (galleryId) readGalleryItem(galleryId);
+         else readFile(e.dataTransfer.files?.[0]);
+       }}
+       className={cn(
+diff --git a/studio/frontend/src/features/images/images-page.tsx b/studio/frontend/src/features/images/images-page.tsx
+index 03c2dfd4c73..d4854290620 100644
+--- a/studio/frontend/src/features/images/images-page.tsx
++++ b/studio/frontend/src/features/images/images-page.tsx
+@@ -7635,13 +7635,14 @@ export function ImagesPage({
+   const addPicture = (source: PictureSource, tool?: WorkflowId) => {
+     const claimed = editRequest.current;
+     const before = addedLanding.current;
+-    addedLanding.current = arriving.pick(
++    const landed = arriving.pick(
+       null,
+       source,
+       // Drawn at once, so the next one sees this one in place.
+       (dataUrl) => flushSync(() => latestAddSource.current(dataUrl, pictureIdOf(source), { claimed, from: workflow, tool })),
+       () => before.then(sourceLanded),
+     );
++    addedLanding.current = before.then(() => landed);
+   };
+   const readSource = (source: PictureSource | (() => Promise<string>), onRead: (dataUrl: string, galleryId?: string) => void) => {
+     const claimed = ++editRequest.current;
+diff --git a/studio/frontend/src/features/video/video-page.tsx b/studio/frontend/src/features/video/video-page.tsx
+index f338ad504d7..2d390f4f066 100644
+--- a/studio/frontend/src/features/video/video-page.tsx
++++ b/studio/frontend/src/features/video/video-page.tsx
+@@ -1412,6 +1412,7 @@ function VideoGenerator({
+   const [portrait, setPortrait] = useState(false);
+   const arriving = usePressWhileArriving<{ form: ClipForm; model: string; drawn: boolean }>("Your video is made");
+   const { drop: dropArriving, pressed, press, forget: dropPress } = arriving;
++  const referenceLanding = useRef<Promise<void>>(Promise.resolve());
+   const [firstFrame, storeFirstFrame] = useState<string | null>(null);
+   const [lastFrame, storeLastFrame] = useState<string | null>(null);
+   const setFirstFrame = useCallback((next: string | null) => {
+@@ -4677,24 +4678,32 @@ function VideoGenerator({
+       .catch((error) =>
+         toast.error("Could not open the video", { description: error instanceof Error ? error.message : undefined }),
+       );
+-  const startOn = (source: PictureSource) =>
++  const startOn = (source: PictureSource | (() => Promise<string>)) =>
+     void arriving.pick("start", source, (dataUrl) => {
+       if (!supportsFirstFrame) return holdStart({ dataUrl });
+       setStartFrom("animate");
+       setFirstFrame(dataUrl);
+       dropContinuationClip("a start frame replaces it");
+     });
+-  const endOn = (source: PictureSource) =>
++  const endOn = (source: PictureSource | (() => Promise<string>)) =>
+     void arriving.pick("end", source, (dataUrl) => {
+       setLastFrame(dataUrl);
+       dropContinuationClip("an end frame replaces it");
+     });
+-  const addReference = (source: PictureSource) =>
+-    void arriving.pick(null, source, (dataUrl) =>
+-      setReferenceImages((prev) =>
+-        prev.length < 9 && hasReferenceRoom ? [...prev, stageReferenceImage(dataUrl)] : prev,
+-      ),
++  const addReference = (source: PictureSource | (() => Promise<string>)) => {
++    // Read side by side, numbered in the order picked.
++    const before = referenceLanding.current;
++    const landed = arriving.pick(
++      null,
++      source,
++      (dataUrl) =>
++        setReferenceImages((prev) =>
++          prev.length < 9 && hasReferenceRoom ? [...prev, stageReferenceImage(dataUrl)] : prev,
++        ),
++      () => before,
+     );
++    referenceLanding.current = before.then(() => landed);
++  };
+   const hasOrAwaits = (slot: "start" | "end", frame: string | null) => frame !== null || arriving.slots.includes(slot);
+   const addStart = supportsReferences
+     ? addReference
+@@ -5389,10 +5398,8 @@ function VideoGenerator({
+                         <ImageDropzone
+                           key={restoreGeneration}
+                           value={firstFrame}
+-                          onChange={(next) => {
+-                            setFirstFrame(next);
+-                            if (next) dropContinuationClip("a start frame replaces it");
+-                          }}
++                          onChange={setFirstFrame}
++                          onRead={startOn}
+                           label="Click or drop"
+                           removeLabel="Remove start frame"
+                         />
+@@ -5404,10 +5411,8 @@ function VideoGenerator({
+                         <ImageDropzone
+                           key={restoreGeneration}
+                           value={lastFrame}
+-                          onChange={(next) => {
+-                            setLastFrame(next);
+-                            if (next) dropContinuationClip("an end frame replaces it");
+-                          }}
++                          onChange={setLastFrame}
++                          onRead={endOn}
+                           label="Click or drop"
+                           removeLabel="Remove end frame"
+                         />
+@@ -5492,10 +5497,8 @@ function VideoGenerator({
+                         <ImageDropzone
+                           key={restoreGeneration}
+                           value={null}
+-                          onChange={(next) =>
+-                            next &&
+-                            setReferenceImages((prev) => [...prev, stageReferenceImage(next)])
+-                          }
++                          onChange={() => {}}
++                          onRead={addReference}
+                           label="Add"
+                           className="h-24"
+                           maxSide={referenceUploadSide}
+diff --git a/studio/frontend/tests/arriving-pictures.test.ts b/studio/frontend/tests/arriving-pictures.test.ts
+index 5157a9ce42d..3199c0e4f92 100644
+--- a/studio/frontend/tests/arriving-pictures.test.ts
++++ b/studio/frontend/tests/arriving-pictures.test.ts
+@@ -5,7 +5,7 @@ import assert from "node:assert/strict";
+ import test from "node:test";
+ 
+ import { loadWithStubs } from "./helpers/module-stubs.ts";
+-import { effect, handler } from "./helpers/page-code.ts";
++import { effect, handler, passed } from "./helpers/page-code.ts";
+ 
+ type Pick = (
+   slot: string | null,
+@@ -187,6 +187,88 @@ test("Images: a second reference picked while the first still loads keeps both,
+     }
+ });
+ 
++test("Images: a reference that cannot be read does not let a later one pass an earlier one", async () => {
++  const { page, answer, add } = imagesPage("reference");
++  for (const name of ["first", "a", "broken", "c"]) add(file(name));
++  await answer("first");
++  await answer("broken", null);
++  await answer("c");
++  await answer("a");
++  assert.deepEqual([page.initImage, page.refs], ["first", ["a", "c"]]);
++});
++
++const VIDEO = "features/video/video-page.tsx";
++
++test("Video: references are numbered in the order picked, also when one between them cannot be read", async () => {
++  for (const broken of [false, true]) {
++    const { view, answer } = arriving();
++    let refs: string[] = [];
++    const scope: Record<string, unknown> = {
++      get arriving() {
++        return view();
++      },
++      referenceLanding: { current: Promise.resolve() },
++      hasReferenceRoom: true,
++      stageReferenceImage: (url: string) => url,
++      setReferenceImages: (next: (prev: string[]) => string[]) => void (refs = next(refs)),
++    };
++    const add = handler<(source: unknown) => void>(VIDEO, "addReference", scope);
++    add({ name: "a" });
++    add(file("b"));
++    add(file("c"));
++    await answer("b", broken ? null : "b");
++    await answer("c");
++    assert.deepEqual([refs, view().busy], [[], true]);
++    await answer("a");
++    assert.deepEqual([refs, view().busy], [broken ? ["a", "c"] : ["a", "b", "c"], false]);
++  }
++});
++
++test("Video: a picture put into the settings panel is one the page waits for", async () => {
++  const { view } = arriving();
++  let start: string | null = null;
++  const scope: Record<string, unknown> = {
++    get arriving() {
++      return view();
++    },
++    supportsFirstFrame: true,
++    setFirstFrame: (url: string) => (start = url),
++  };
++  scope.startOn = handler(VIDEO, "startOn", scope);
++  let read = (_: string) => {};
++  passed<(read: () => Promise<string>) => void>(VIDEO, "ImageDropzone", "onRead", scope)(
++    () => new Promise((resolve) => (read = resolve)),
++  );
++  assert.deepEqual([view().busy, view().slots, start], [true, ["start"], null]);
++  read("cat");
++  await settled();
++  assert.deepEqual([view().busy, start], [false, "cat"]);
++});
++
++test("the picture field hands its read to the page, or keeps the newest one itself", async () => {
++  const ZONE = "components/image-dropzone.tsx";
++  type Take = (read: () => Promise<string>, id?: string) => Promise<void>;
++  const got: unknown[] = [];
++  const scope: Record<string, unknown> = {
++    onRead: undefined,
++    selection: { current: 0 },
++    mounted: { current: true },
++    onChange: (url: string, id?: string) => got.push([url, id]),
++  };
++  const take = handler<Take>(ZONE, "take", scope);
++  let slow = (_: string) => {};
++  const old = take(() => new Promise((resolve) => (slow = resolve)));
++  await take(async () => "new", "id");
++  slow("old");
++  await old;
++  assert.deepEqual(got, [["new", "id"]]);
++  const handed: unknown[] = [];
++  scope.onRead = (read: unknown) => handed.push(read);
++  const read = async () => "mine";
++  await handler<Take>(ZONE, "take", scope)(read);
++  assert.deepEqual([handed, got.length], [[read], 1]);
++});
++
+ test("Images: a picture added while the picture to work on still loads comes after it", async () => {
+   const { page, answer, add, work } = imagesPage("reference");
+   work({ name: "source" });
+@@ -380,8 +462,6 @@ test("Images: the Queue arrow remembers one press while a picture is read", () =
+   assert.deepEqual(calls, [{ form: "form", toQueue: true }, "queued"]);
+ });
+ 
+-const VIDEO = "features/video/video-page.tsx";
+-
+ function videoPage() {
+   const runs: unknown[] = [];
+   const page: Record<string, unknown> = {
+diff --git a/studio/frontend/tests/image-slot-drag.test.ts b/studio/frontend/tests/image-slot-drag.test.ts
+index c9d3759b75a..9b062da1c62 100644
+--- a/studio/frontend/tests/image-slot-drag.test.ts
++++ b/studio/frontend/tests/image-slot-drag.test.ts
+@@ -60,14 +60,14 @@ test("a filled slot drags its image and an empty slot copies it in", () => {
+   assert.match(IMAGE_DROPZONE, /<img\s+src=\{value\}\s+draggable=\{false\}/);
+   assert.match(
+     IMAGE_DROPZONE,
+-    /onDrop=\{\(e\) => \{[\s\S]*?isSlotDrag\(e\) \? draggedImageSlot\(\) : null;[\s\S]*?onChange\(slotImage\)/,
++    /onDrop=\{\(e\) => \{[\s\S]*?isSlotDrag\(e\) \? draggedImageSlot\(\) : null;[\s\S]*?take\(async \(\) => slotImage\)/,
+   );
+ });
+ 
+ test("a native drop with no path or an in-app URL takes the dragged slot image", () => {
+   assert.match(
+     IMAGE_DROPZONE,
+-    /const kind = classifyNativeImageDrop\(path\);\s*const slotImage =\s*kind === "none" \|\| kind === "in-app" \? draggedImageSlot\(\) : null;[\s\S]*?onChange\(slotImage\);\s*return;\s*\}\s*if \(!path\) return;/,
++    /const kind = classifyNativeImageDrop\(path\);\s*const slotImage =\s*kind === "none" \|\| kind === "in-app" \? draggedImageSlot\(\) : null;[\s\S]*?take\(async \(\) => slotImage\);\s*if \(!path\) return;/,
+   );
+ });
+ 
