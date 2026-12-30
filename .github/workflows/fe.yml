@@ -1,0 +1,28 @@
+name: Studio frontend tests
+on:
+  push:
+    branches: ['cpubench-r42d2-fe']
+permissions:
+  contents: read
+jobs:
+  fe:
+    name: fe-${{ matrix.arm }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    strategy: {fail-fast: false, matrix: {arm: [base, r42d]}}
+    steps:
+      - uses: actions/checkout@v4
+        with: {path: h}
+      - uses: actions/setup-node@v4
+        with: {node-version: 24}
+      - run: |
+          set +e
+          mkdir u; cd u; git init -q; git fetch -q --depth 1 https://github.com/unslothai/unsloth 3e30135f031d4d2aab81b9cadb8e522cbf821e7a && git checkout -q FETCH_HEAD || exit 1
+          [ ${{ matrix.arm }} = base ] || { git apply --index ../h/${{ matrix.arm }}.patch || exit 1; }; git diff --cached --stat | tail -1
+          cd studio/frontend; npm ci --no-audit --no-fund > ../npm.log 2>&1 || { tail -30 ../npm.log; exit 1; }
+          npm run typecheck > ../tc.log 2>&1; echo "Z FE ${{ matrix.arm }} typecheck rc $?"; grep -E 'error TS' ../tc.log | head
+          npx vite build --outDir $PWD/../dist > ../b.log 2>&1; echo "Z FE build rc $?"
+          npx eslint $(ls  src/features/audio/api.ts src/features/audio/transcript-gallery.tsx src/features/chat/api/chat-api.ts src/features/chat/hooks/use-chat-sidebar-items.ts src/features/chat/index.ts src/features/chat/utils/chat-history-storage.ts src/features/create/wall-actions.ts src/features/images/api.ts src/features/library/chats/chats-library.tsx src/features/settings/components/archived-chats-dialog.tsx src/features/settings/components/archived-media-dialog.tsx src/features/translate/history-api.ts src/features/translate/translate-store.ts src/features/video/api.ts tests/archived-chats-delete-all.test.ts tests/audio-offroute-dialogs.test.ts tests/create-wall-actions.test.ts tests/helpers/store-stubs/sidebar-items-deps.ts tests/image-gallery-delete.test.ts tests/transcript-gallery-clear-all.test.ts tests/translate-store.test.ts  2>/dev/null) > ../l.log 2>&1; echo "Z FE eslint rc $? $(tail -3 ../l.log | tr '\n' ' ')"
+          npm test > ../t.log 2>&1; echo "Z FE ${{ matrix.arm }} tests rc $?"; grep -E '^ℹ (tests|pass|fail) ' ../t.log | sed 's/^/Z FE /'; grep -E '^✖ ' ../t.log | sed 's/ (.*ms)$//' | sort -u | sed 's/^/Z FE /' | cut -c1-200 | head -60; true
+      - uses: actions/upload-artifact@v4
+        with: {name: "dist-${{ matrix.arm }}", path: u/studio/dist, retention-days: 2}
