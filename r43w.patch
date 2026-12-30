@@ -1,8 +1,8 @@
 diff --git a/studio/frontend/src/features/images/images-page.tsx b/studio/frontend/src/features/images/images-page.tsx
-index 8021a3e9a71..ec97d2f7722 100644
+index 216a98098c2..e0f6565b7aa 100644
 --- a/studio/frontend/src/features/images/images-page.tsx
 +++ b/studio/frontend/src/features/images/images-page.tsx
-@@ -2701,8 +2701,11 @@ export function ImagesPage({
+@@ -2702,8 +2702,11 @@ export function ImagesPage({
        const applied = pickRecipe(recommended, lorasRef.current, sortedLorasRef.current);
        setSteps(applied.steps);
        setGuidance(applied.guidance);
@@ -16,7 +16,7 @@ index 8021a3e9a71..ec97d2f7722 100644
            ? { width: published.width, height: published.height }
            : defaultSizeFor(recipeKey);
        if (nativeSize) {
-@@ -3347,7 +3350,9 @@ export function ImagesPage({
+@@ -3345,7 +3348,9 @@ export function ImagesPage({
      const { base, size: restored, overLimit } = shown;
      setHires(shown.hires);
      setUpscaleModel(image.upscale_model ?? null);
@@ -27,7 +27,7 @@ index 8021a3e9a71..ec97d2f7722 100644
      setWidth(restored.width);
      setHeight(restored.height);
      setBatchSize(image.batch_size ?? 1);
-@@ -3447,7 +3452,7 @@ export function ImagesPage({
+@@ -3445,7 +3450,7 @@ export function ImagesPage({
        toast.info(`This image was made with ${reloadModel}`, { description: recipeModelReloadNote(image, "image") });
      }
      return true;
@@ -36,7 +36,7 @@ index 8021a3e9a71..ec97d2f7722 100644
  
    // Like dropping an image on ComfyUI: Unsloth's recipe first, else AUTOMATIC1111 / ComfyUI metadata.
    const importFileRef = useRef<HTMLInputElement>(null);
-@@ -3961,6 +3966,9 @@ export function ImagesPage({
+@@ -3959,6 +3964,9 @@ export function ImagesPage({
              setPageSize(start);
              setWidth(start.width);
              setHeight(start.height);
@@ -47,10 +47,10 @@ index 8021a3e9a71..ec97d2f7722 100644
                description: start.fromLoad
                  ? "This model runs on the processor here, so it starts small: 1024x1024 takes more than three times as long. You can choose a larger size at any time."
 diff --git a/studio/frontend/src/features/video/video-page.tsx b/studio/frontend/src/features/video/video-page.tsx
-index 3ff19f4c1dd..9e4d2b0c510 100644
+index db218f852d9..9318a6cad3c 100644
 --- a/studio/frontend/src/features/video/video-page.tsx
 +++ b/studio/frontend/src/features/video/video-page.tsx
-@@ -1378,6 +1378,9 @@ function VideoGenerator({
+@@ -1398,6 +1398,9 @@ function VideoGenerator({
    const [aspect, setAspect] = useState(() => matchAspect(...FALLBACK_RESOLUTION_PRESETS[0]!).key);
    // A family's first-render size must not replace a chosen/restored one.
    const resolutionChosen = useRef(false);
@@ -60,7 +60,7 @@ index 3ff19f4c1dd..9e4d2b0c510 100644
    const durationChosen = useRef(false);
    const [sizePicked, setSizePicked] = useState(false);
    const resolutionIntentRef = useRef(resolutionIntent);
-@@ -1766,12 +1769,11 @@ function VideoGenerator({
+@@ -1795,12 +1798,11 @@ function VideoGenerator({
    const shownSize = (sourceSized && matchedResolution) || videoSize;
  
    const videoPresetParams = useMemo<VideoGenerationPresetParams>(() => {
@@ -76,7 +76,7 @@ index 3ff19f4c1dd..9e4d2b0c510 100644
        durationSeconds: durationIntentSeconds,
        steps,
        guidance,
-@@ -1779,7 +1781,7 @@ function VideoGenerator({
+@@ -1808,7 +1810,7 @@ function VideoGenerator({
        audioFlowShift,
        fps: pendingPresetFps ? pendingPresetFps.fps : status?.defaults != null && fpsOptions ? fps : null,
      };
@@ -85,7 +85,7 @@ index 3ff19f4c1dd..9e4d2b0c510 100644
    const defaultSteps = status?.defaults?.steps;
    const defaultGuidance = status?.defaults?.guidance;
    const fixedNote = fixedRecipeNote(status?.defaults, steps, guidance);
-@@ -1866,6 +1868,8 @@ function VideoGenerator({
+@@ -1895,6 +1897,8 @@ function VideoGenerator({
        if (!statusKnown) setPendingPresetFps({ fps: rate });
        else if (rate != null) setPickedFps(rate);
        setResolutionIntent(size);
@@ -94,7 +94,7 @@ index 3ff19f4c1dd..9e4d2b0c510 100644
        const matched = videoSizeAspect(size[0], size[1], sizeLimits, ASPECT_RATIOS);
        setAspect(matched.key);
        setPortrait(matched.portrait);
-@@ -1914,6 +1918,9 @@ function VideoGenerator({
+@@ -1943,6 +1947,9 @@ function VideoGenerator({
      normalizeParams: normalizeVideoPresetParams,
      untouchedIsFresh: true,
    });
@@ -104,7 +104,7 @@ index 3ff19f4c1dd..9e4d2b0c510 100644
    const claimVideoRecipe = videoPresets.claimRecipe;
    const videoFormClaimId = videoPresets.formClaimId;
    const formSettings = useRef<{ steps: number; guidance: number }>(VIDEO_DEFAULT_GEN);
-@@ -2007,10 +2014,13 @@ function VideoGenerator({
+@@ -2036,10 +2043,13 @@ function VideoGenerator({
      if (has === hadKeyframeRef.current) return;
      if (has && !matchedResolution && !shapeRefused) return;
      hadKeyframeRef.current = has;
@@ -121,7 +121,7 @@ index 3ff19f4c1dd..9e4d2b0c510 100644
  
    const restoredClipLanded = useCallback(
      (loaded: VideoStatus | null) =>
-@@ -2018,6 +2028,7 @@ function VideoGenerator({
+@@ -2047,6 +2057,7 @@ function VideoGenerator({
      [],
    );
    const prevFamilyRef = useRef<string | null>(null);
@@ -129,7 +129,7 @@ index 3ff19f4c1dd..9e4d2b0c510 100644
    const prevFpsRef = useRef(fps);
    useEffect(() => {
      const familyChanged = loadedFamily !== prevFamilyRef.current;
-@@ -2029,7 +2040,11 @@ function VideoGenerator({
+@@ -2058,7 +2069,11 @@ function VideoGenerator({
        videoPresets.storedRecipe,
        pickRecipeSuperseded.current?.() ?? false,
      ) && !restoredClipLanded(status);
@@ -142,7 +142,7 @@ index 3ff19f4c1dd..9e4d2b0c510 100644
        const firstSize: [number, number] | null | undefined =
          residentWidth && residentHeight
            ? [residentWidth, residentHeight]
-@@ -2284,7 +2299,8 @@ function VideoGenerator({
+@@ -2314,7 +2329,8 @@ function VideoGenerator({
        });
        if (video.width && video.height) {
          const size = fitVideoSize(video.width, video.height, sizeLimits);
