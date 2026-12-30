@@ -1,0 +1,930 @@
+diff --git a/studio/backend/core/inference/chat_image_models.py b/studio/backend/core/inference/chat_image_models.py
+index 7584436cac..c964967c86 100644
+--- a/studio/backend/core/inference/chat_image_models.py
++++ b/studio/backend/core/inference/chat_image_models.py
+@@ -10,6 +10,7 @@ from core.inference.media_model_index import (
+     IMAGE_TASK,
+     MediaModelPick,
+     _cached_repo_file,
++    cached_checkpoints,
+     identity_key,
+     picks_by_row,
+     same_identity,
+@@ -46,7 +47,23 @@ def _loads_for_chat(pick: MediaModelPick, workflows: frozenset[str] = DRAWS) ->
+         )
+     except Exception:  # noqa: BLE001 -- whatever the loader refuses is not offered
+         return False
+-    return not workflows.isdisjoint(_family_workflows(family))
++    return not workflows.isdisjoint(_family_workflows(family)) and _runs_here(pick)
++
++
++def _runs_here(pick: MediaModelPick) -> bool:
++    """False for a checkpoint only PyTorch runs, on a computer without it or without a GPU it can use."""
++    from core.inference.media_locality import detected_image_family, predicted_engine
++    from core.inference.sd_cpp_engine import ENGINE_DIFFUSERS
++    from core.inference.torch_free import torch_absent
++
++    family = detected_image_family(pick)
++    if family is None:
++        return True
++    try:
++        engine = predicted_engine(pick, family)
++    except ValueError:
++        return False
++    return engine != ENGINE_DIFFUSERS or not torch_absent()
+ 
+ 
+ def chat_image_models(workflows: frozenset[str] = DRAWS) -> list[ChatImageModel]:
+@@ -61,6 +78,11 @@ def chat_image_models(workflows: frozenset[str] = DRAWS) -> list[ChatImageModel]
+                 continue
+             model_id = repo_id or pick.model_path
+             models[key] = ChatImageModel(pick.model_id, replace(pick, model_id = model_id), repo_id)
++    for repo_id, filename in cached_checkpoints(IMAGE_TASK):
++        key = (identity_key(repo_id), filename)
++        pick = MediaModelPick(repo_id, repo_id, filename, "single_file")
++        if key not in models and _loads_for_chat(pick, workflows):
++            models[key] = ChatImageModel(repo_id, pick, repo_id)
+     return sorted(models.values(), key = lambda m: (m.name.lower(), m.pick.gguf_filename or ""))
+ 
+ 
+diff --git a/studio/backend/core/inference/media_model_index.py b/studio/backend/core/inference/media_model_index.py
+index 22d3957fc5..526f4689fd 100644
+--- a/studio/backend/core/inference/media_model_index.py
++++ b/studio/backend/core/inference/media_model_index.py
+@@ -263,6 +263,7 @@ class _Row:
+     active: bool
+     folded: bool
+     task: Optional[str]
++    partial: bool = False
+ 
+ 
+ @in_scan_memo
+@@ -309,9 +310,11 @@ def _scan_rows() -> list[_Row]:
+     for info in (*listed, *folded_copies.values()):
+         try:
+             active = is_active_cache(info)
+-            if _pull_is_incomplete(info):
++            partial = _pull_is_incomplete(info)
++            if partial and not active:
+                 continue
+-            rows.append(_Row(info, active, id(info) in folded_copies, _local_model_task(info)))
++            folded = id(info) in folded_copies
++            rows.append(_Row(info, active, folded, _local_model_task(info), partial))
+         except Exception as exc:  # noqa: BLE001 -- one unreadable model must not hide the rest
+             logger.debug("media auto-switch: skipped %s: %s", getattr(info, "id", "?"), exc)
+     return rows
+@@ -322,7 +325,7 @@ def _task_picks(rows: list[_Row], task: str) -> dict[str, MediaModelPick]:
+     active_picks: dict[str, MediaModelPick] = {}
+     folded_picks: dict[str, MediaModelPick] = {}
+     for row in rows:
+-        if row.task != task:
++        if row.task != task or row.partial:
+             continue
+         info, active = row.info, row.active
+         try:
+@@ -549,10 +552,29 @@ def picks_by_row(task: str) -> list[tuple[Any, list[MediaModelPick]]]:
+                 ],
+             )
+             for row in rows
+-            if row.task == task
++            if row.task == task and not row.partial
+         ]
+ 
+ 
++def cached_checkpoints(task: str) -> list[tuple[str, str]]:
++    """(repo id, file) of the checkpoints at the top of cached repos, such as the builds of one -FP8 repo.
++    A repo fetched for one file counts as a partial pull, so the index has no row for it."""
++    from utils.account_context import current_account_id
++
++    found = []
++    for row in _cached_rows(current_account_id())[1]:
++        if not row.active or row.folded or row.task != task or not row.info.model_id:
++            continue
++        try:
++            root = _resolve_load_dir(Path(row.info.path).expanduser())
++            files = [p.name for p in root.glob("*.safetensors") if p.is_file()]
++        except OSError:
++            continue
++        repo_id = row.info.model_id
++        found += [(repo_id, name) for name in sorted(files) if _loader_can_open(repo_id, name)]
++    return found
++
++
+ def available_media_model_ids(task: str) -> list[str]:
+     return sorted(
+         {pick.model_id for pick in _cached_index(task).values() if pick is not _AMBIGUOUS}
+@@ -668,6 +690,7 @@ __all__ = [
+     "VIDEO_TASK",
+     "MediaModelPick",
+     "available_media_model_ids",
++    "cached_checkpoints",
+     "expected_partition",
+     "identity_key",
+     "invalidate_index",
+diff --git a/studio/backend/core/inference/peer_image_models.py b/studio/backend/core/inference/peer_image_models.py
+index 3e54880bcb..0c0c092b23 100644
+--- a/studio/backend/core/inference/peer_image_models.py
++++ b/studio/backend/core/inference/peer_image_models.py
+@@ -17,32 +17,40 @@ MAKING_IMAGE = "It is making an image right now. Try again when it is done."
+ MAKING_VIDEO = "It is making a video right now. Try again when it is done."
+ ANSWERING = "A chat is being answered there right now. Try again when it is done."
+ LOADING = "It is loading another model right now. Try again when it is done."
++FILES_MISSING = (
++    "It was downloaded there but not used yet, so files it needs are missing{size}. Load it once on the Images page "
++    "of that computer, which downloads them."
++)
++
++
++def files_missing(missing: int) -> str:
++    from core.inference.media_switch_errors import UNSIZED_MISSING
++    size = "" if missing == UNSIZED_MISSING else f" (about {missing / 1e9:.1f} GB)"
++    return FILES_MISSING.format(size = size)
+ 
+ 
+ def _listed() -> dict[str, tuple[str, MediaModelPick]]:
+     """{id: (label, pick)}. Two models of one name are left out: a load could not tell them apart."""
+     from core.inference.chat_image_models import DRAWS, EDITS, chat_image_models
+-    from core.inference.remote_unsloth_images import _model_label, model_id
+-    from core.inference.model_ids import display_model_name
++    from core.inference.remote_unsloth_images import model_id, model_label
+     from hub.utils.gguf import extract_quant_token
+ 
+     rows = []
+     for model in chat_image_models(DRAWS | EDITS):
+         name = model.repo_id or model.name
+         filename = model.pick.gguf_filename
+-        quant = (
+-            extract_quant_token(filename) if filename and model.pick.model_kind == "gguf" else None
+-        )
+-        label = _model_label(display_model_name(name))
+-        rows.append(
+-            (
+-                model_id({"repo_id": name, "gguf_filename": filename}),
+-                f"{label} {quant}" if quant else label,
+-                model.pick,
+-            )
+-        )
+-    seen = Counter(id for id, _, _ in rows)
+-    return {id: (label[:300], pick) for id, label, pick in rows if seen[id] == 1 and len(id) <= 300}
++        gguf = model.pick.model_kind == "gguf"
++        quant = extract_quant_token(filename) if filename and gguf else None
++        label = model_label(name, filename, quant, own_file = not (model.repo_id and gguf))
++        id = model_id({"repo_id": name, "gguf_filename": filename})
++        rows.append((id, label, name, model.pick))
++    seen = Counter(id for id, *_ in rows)
++    same = Counter(label.lower() for _, label, *_ in rows)
++    return {
++        id: ((f"{label} ({name})" if same[label.lower()] > 1 else label)[:300], pick)
++        for id, label, name, pick in rows
++        if seen[id] == 1 and len(id) <= 300
++    }
+ 
+ 
+ def listed_models(status: dict) -> list[dict[str, str]]:
+diff --git a/studio/backend/core/inference/remote_unsloth_images.py b/studio/backend/core/inference/remote_unsloth_images.py
+index efb1879380..2a589b1e08 100644
+--- a/studio/backend/core/inference/remote_unsloth_images.py
++++ b/studio/backend/core/inference/remote_unsloth_images.py
+@@ -6,6 +6,7 @@ from __future__ import annotations
+ import asyncio
+ import io
+ import json
++import os
+ import re
+ import time
+ import uuid
+@@ -24,6 +25,8 @@ logger = get_logger(__name__)
+ NO_IMAGE_MODEL = "no_image_model"
+ OTHER_ACCOUNT = "other_account"
+ NOT_SHARED = "not_shared"
++SEVERAL_ACCOUNTS = "several_accounts"
++OUTDATED = "outdated"
+ 
+ _PROBLEM_TEXT = {
+     remote_unsloth.PEER_UNREACHABLE: remote_unsloth._PROBLEM_TEXT[remote_unsloth.PEER_UNREACHABLE],
+@@ -33,6 +36,9 @@ _PROBLEM_TEXT = {
+     NO_IMAGE_MODEL: "No image model is loaded there. Load one on its Images page, then it can be used here.",
+     OTHER_ACCOUNT: "Another account there is using the image model.",
+     NOT_SHARED: "It has a model loaded that the owner of this connection does not share.",
++    SEVERAL_ACCOUNTS: "Several accounts use Unsloth there, so its downloaded models are not listed here. Load one "
++    "on its Images page, then it can be used here.",
++    OUTDATED: "Its Unsloth is older. Update it to load its models from here, or load one on its Images page.",
+ }
+ 
+ _IMAGES = "/api/inference/images"
+@@ -78,19 +84,31 @@ def _model_label(name: Optional[str]) -> str:
+     return re.sub(r"-GGUF$", "", name or "Image model", flags = re.IGNORECASE)
+ 
+ 
++def model_label(name: str, filename: Optional[str], quant: Optional[str], *, own_file: bool) -> str:
++    """One rule for a loaded and a downloaded model. ``own_file``: the file names the model, not its repo or folder."""
++    from core.inference.model_ids import display_model_name
++
++    if filename and own_file:
++        return _model_label(filename.replace("\\", "/").rpartition("/")[2].rpartition(".")[0])
++    label = _model_label(display_model_name(name))
++    return f"{label} {quant}" if quant else label
++
++
+ def describe_model(status: Mapping[str, Any], steps: int, guidance: float) -> dict[str, Any]:
+     from core.inference.diffusion_conditioning import default_txt2img_size
+-    from core.inference.model_ids import display_model_name
++    from core.inference.media_model_index import resident_is_gguf
+     from hub.utils.gguf import extract_quant_token
+ 
+     name = status.get("display_repo_id") or status.get("repo_id") or ""
+-    label = _model_label(display_model_name(name))
+-    filename = status.get("gguf_filename") if status.get("model_kind") == "gguf" else None
+-    quant = status.get("gguf_variant") or (extract_quant_token(filename) if filename else None)
++    filename, gguf = status.get("gguf_filename"), resident_is_gguf(dict(status))
++    quant = status.get("gguf_variant") or (
++        extract_quant_token(filename) if filename and gguf else None
++    )
++    in_folder = os.path.isabs(str(status.get("repo_id") or ""))
+     width, height = default_txt2img_size(status) or (1024, 1024)
+     return {
+         "id": model_id(status),
+-        "label": f"{label} {quant}" if quant else label,
++        "label": model_label(name, filename, quant, own_file = in_folder or not gguf),
+         "family": status.get("family"),
+         "workflows": list(status.get("workflows") or ["txt2img"]),
+         "defaults": {"steps": steps, "guidance": guidance, "width": width, "height": height},
+@@ -668,7 +686,7 @@ _LOAD_LOST = " The model may still be loading there."
+ 
+ 
+ async def read_peer_models(http: httpx.AsyncClient, base_url: str, headers: dict) -> Any:
+-    """Its downloaded image models, or None: an older Unsloth, a key that may not load, nothing to answer."""
++    """Its downloaded image models or why it lists none; None: a refused key, nothing to answer."""
+     from models.inference import PeerImageModelsResponse
+     try:
+         response = await remote_unsloth._peer_request(
+@@ -678,6 +696,8 @@ async def read_peer_models(http: httpx.AsyncClient, base_url: str, headers: dict
+             headers = headers,
+             timeout = _LOAD_LIST_TIMEOUT,
+         )
++        if response.status_code == 404:
++            return PeerImageModelsResponse(problem = OUTDATED)
+         if response.status_code != 200:
+             return None
+         return PeerImageModelsResponse.model_validate(response.json())
+diff --git a/studio/backend/models/inference.py b/studio/backend/models/inference.py
+index 9b7f4d2105..ca761f631c 100644
+--- a/studio/backend/models/inference.py
++++ b/studio/backend/models/inference.py
+@@ -7220,6 +7220,9 @@ class PeerImageModelsResponse(BaseModel):
+         max_length = 16,
+         description = "Loaded models that such a load may take out of memory",
+     )
++    problem: Optional[str] = Field(
++        None, max_length = 500, description = "Why its models are not listed, as a code or in words"
++    )
+ 
+ 
+ class PeerImageLoadRequest(BaseModel):
+diff --git a/studio/backend/routes/inference.py b/studio/backend/routes/inference.py
+index aacb58e452..c73c3edb5a 100644
+--- a/studio/backend/routes/inference.py
++++ b/studio/backend/routes/inference.py
+@@ -63115,7 +63115,9 @@ def _may_offer_peer_models() -> bool:
+ async def peer_image_model_list(current_subject: str = Depends(get_current_subject)):
+     """For another Unsloth holding a key of this one: the downloaded image models it may load here."""
+     if not _may_offer_peer_models():
+-        return PeerImageModelsResponse()
++        several = account_access.account_scope() is not None and _loads_anything()
++        problem = remote_unsloth_images.SEVERAL_ACCOUNTS if several else None
++        return PeerImageModelsResponse(problem = problem)
+     from core.inference import peer_image_models
+ 
+     def read() -> dict:
+@@ -63139,7 +63141,6 @@ async def load_peer_image_model(
+     from core.inference.gpu_arbiter import DIFFUSION
+     from core.inference.media_auto_switch import _start_load
+     from core.inference.media_locality import cached_build
+-    from core.inference.media_switch_errors import incomplete_message
+ 
+     def refuse_if_busy() -> None:
+         why = peer_image_models.in_use(body.load_token, _image_queue)
+@@ -63153,7 +63154,7 @@ async def load_peer_image_model(
+             raise HTTPException(status_code = 404, detail = "That model is no longer there.")
+         missing, build = await asyncio.to_thread(cached_build, DIFFUSION, pick)
+         if missing:
+-            detail = incomplete_message(body.model, missing, "image")
++            detail = peer_image_models.files_missing(missing)
+             raise HTTPException(status_code = 409, detail = detail)
+         await _start_load(
+             DIFFUSION,
+@@ -63200,8 +63201,10 @@ async def computer_image_models(
+         found = await remote_unsloth_images.read_peer_models(
+             _external_http_client(), base_url, headers
+         )
+-        if found is None or not found.models:
++        if found is None or not (found.models or found.problem):
+             return None
++        if found.problem:
++            found.problem = remote_unsloth_images.problem_text(found.problem)
+         return ComputerImageModels(
+             provider_id = row["id"],
+             provider_name = row.get("display_name") or row["provider_type"],
+diff --git a/studio/backend/tests/test_chat_image_models.py b/studio/backend/tests/test_chat_image_models.py
+index c7f1cf97b2..c06b64f722 100644
+--- a/studio/backend/tests/test_chat_image_models.py
++++ b/studio/backend/tests/test_chat_image_models.py
+@@ -279,3 +279,33 @@ def test_the_edit_list_names_models_that_change_pictures(library, monkeypatch):
+     ]
+     assert listed(chat_models.EDITS) == ["flux1-merge-Q4_K_M.gguf"]
+     assert listed(chat_models.DRAWS) == ["sdxl-only.safetensors"]
++
++
++def test_the_builds_of_an_fp8_repo_are_listed_file_by_file(library, monkeypatch):
++    from test_comfy_file_detection import _row, _write_safetensors
++
++    monkeypatch.setenv("UNSLOTH_DIFFUSION_CPU_GGUF_DIFFUSERS_FALLBACK", "1")
++    repo = "unsloth/Z-Image-Turbo-FP8"
++    builds = ["Z-Image-Turbo-FP8.safetensors", "Z-Image-Turbo-INT8.safetensors"]
++    encoder = "Z-Image-Turbo-text_encoder-FP8.safetensors"
++    folder = library("fp8", *builds, encoder, repo_id = repo)
++    for name, like in [(b, "z_image_int8_convrot.safetensors") for b in builds] + [
++        (encoder, "qwen_3_4b.safetensors")
++    ]:
++        _write_safetensors(folder / name, _row(like)["shapes"])
++    # The repo holds more builds than were fetched, so it counts as a partial pull.
++    monkeypatch.setattr(index, "_pull_is_incomplete", lambda info: True)
++    monkeypatch.setattr(chat_models, "_cached_repo_file", lambda path, name: folder / name)
++    assert _files() == [(repo, build) for build in builds]
++
++
++def test_a_checkpoint_only_pytorch_runs_is_not_listed_without_it(library, monkeypatch):
++    from core.inference import diffusion_engine_router, torch_free
++
++    library("fp8", "flux1-dev-fp8.safetensors")
++    gguf = library("quants", "flux1-merge-Q4_K_M.gguf")
++    monkeypatch.delenv("UNSLOTH_DIFFUSION_CPU_GGUF_DIFFUSERS_FALLBACK", raising = False)
++    monkeypatch.setattr(torch_free, "torch_absent", lambda: True)
++    cpu = SimpleNamespace(backend = "cpu", device = "cpu")
++    monkeypatch.setattr(diffusion_engine_router, "resolve_diffusion_device_target", lambda: cpu)
++    assert _files() == [(str(gguf), "flux1-merge-Q4_K_M.gguf")]
+diff --git a/studio/backend/tests/test_remote_unsloth_images.py b/studio/backend/tests/test_remote_unsloth_images.py
+index 0f02fa9203..32f216f074 100644
+--- a/studio/backend/tests/test_remote_unsloth_images.py
++++ b/studio/backend/tests/test_remote_unsloth_images.py
+@@ -826,6 +826,60 @@ def test_two_models_of_one_name_are_not_offered(loadable):
+     assert [m["id"] for m in computer["models"]] == [OFFERED["model"]]
+ 
+ 
++def test_files_of_a_folder_are_told_apart_and_named_alike_once_loaded(loadable):
++    from core.inference.chat_image_models import ChatImageModel
++    from core.inference.media_model_index import MediaModelPick
++
++    def own(
++        name,
++        filename,
++        kind = "gguf",
++    ):
++        path = f"/home/ann/{name}"
++        return ChatImageModel(name, MediaModelPick(path, path, filename, kind))
++
++    loadable.disk[:] = [
++        own("mixed", "flux1-merge-Q4_K_M.gguf"),
++        own("mixed", "cyber.gguf"),
++        own("one/z", "z-image-Q4_K_M.gguf"),
++        own("two/z", "z-image-Q4_K_M.gguf"),
++        own("krea", "krea2-int8.safetensors", "single_file"),
++    ]
++    (computer,) = loadable.client.get(PEER_MODELS).json()["computers"]
++    assert [m["label"] for m in computer["models"]] == [
++        "flux1-merge-Q4_K_M",
++        "cyber",
++        "z-image-Q4_K_M (one/z)",
++        "z-image-Q4_K_M (two/z)",
++        "krea2-int8",
++    ]
++    status = {
++        "repo_id": "/home/ann/mixed",
++        "display_repo_id": "mixed",
++        "gguf_filename": "flux1-merge-Q4_K_M.gguf",
++        "dtype": "gguf",
++    }
++    model = remote_unsloth_images.describe_model(status, 4, 1.0)
++    assert (model["id"], model["label"]) == ("mixed:flux1-merge-Q4_K_M.gguf", "flux1-merge-Q4_K_M")
++
++
++@pytest.mark.parametrize(
++    "missing,size", [(2_500_000_000, "missing (about 2.5 GB)."), (None, "missing.")]
++)
++def test_missing_files_are_said_with_the_computer_that_lacks_them(
++    loadable, monkeypatch, missing, size
++):
++    from core.inference import media_locality
++    from core.inference.media_switch_errors import UNSIZED_MISSING
++
++    absent = UNSIZED_MISSING if missing is None else missing
++    monkeypatch.setattr(media_locality, "cached_build", lambda owner, pick: (absent, {}))
++    loadable.load()
++    error = loadable.ended()["error"]
++    assert size in error and "Images page of that computer" in error
++    assert loadable.started == []
++
++
+ def test_a_picked_model_is_loaded_there_and_nothing_is_loaded_here(loadable):
+     assert loadable.load().json()["phase"] == "loading"
+     _wait(lambda: loadable.started)
+@@ -911,17 +965,26 @@ def test_a_computer_closed_during_the_load_ends_it(loadable, monkeypatch):
+     assert ended["phase"] == "error" and "could not be reached" in ended["error"]
+ 
+ 
+-@pytest.mark.parametrize("answer", [404, 403, 500])
+-def test_an_older_unsloth_or_a_key_that_may_not_load_offers_nothing(loadable, answer):
++@pytest.mark.parametrize("answer", [403, 500])
++def test_a_key_that_may_not_load_offers_nothing(loadable, answer):
+     loadable.block = loadable.off = lambda request: httpx.Response(answer, json = {})
+     assert loadable.client.get(PEER_MODELS).json() == {"computers": []}
+     assert loadable.load().status_code == 409
+     assert loadable.started == []
+ 
+ 
++def test_an_older_unsloth_there_is_named_as_the_reason(loadable):
++    loadable.block = loadable.off = lambda request: httpx.Response(404, json = {})
++    (computer,) = loadable.client.get(PEER_MODELS).json()["computers"]
++    assert computer["models"] == [] and "Update it" in computer["problem"]
++    assert loadable.load().status_code == 409
++    assert loadable.started == []
++
++
+ def test_with_several_accounts_there_nothing_is_offered(loadable, monkeypatch):
+     monkeypatch.setattr(ri.account_access, "account_scope", lambda: "owner")
+-    assert loadable.client.get(PEER_MODELS).json() == {"computers": []}
++    (computer,) = loadable.client.get(PEER_MODELS).json()["computers"]
++    assert computer["models"] == [] and "Several accounts use Unsloth there" in computer["problem"]
+     own = {"host": f"{PEER}:8888", "authorization": f"Bearer {KEY}"}
+     order = {"model": OFFERED["model"], "load_token": "a-token-of-mine"}
+     url = f"http://{PEER}:8888/api/inference/images/peer-models/load"
+diff --git a/studio/frontend/src/features/images/images-page.tsx b/studio/frontend/src/features/images/images-page.tsx
+index 22add624da..8c02ba0743 100644
+--- a/studio/frontend/src/features/images/images-page.tsx
++++ b/studio/frontend/src/features/images/images-page.tsx
+@@ -102,6 +102,7 @@ import { VramBudgetControl } from "@/features/settings/components/vram-budget-co
+ import { NATIVE_GPU_HINT, takesVramBudget, useDiffusionGpuChoices, useGpuDevices } from "@/hooks/use-gpu-info";
+ import { useMediaLoadCards } from "@/hooks/use-media-load-cards";
+ import { usePersistedChoice } from "@/hooks/use-persisted-choice";
++import { REMOTE_UNSLOTH_PROVIDER_TYPE } from "@/features/chat/provider-types";
+ import { ModelSelector } from "@/features/model-picker/components/model-selector";
+ import {
+   explicitFamily,
+@@ -319,7 +320,7 @@ import { ModelAbilities } from "./model-abilities";
+ import { activeTier, draftEnhancement, draftSettings, qualityTiers, sizeChanged, tierSettings } from "./lib/quality-tiers";
+ import { estimateLabel, estimateSeconds } from "./lib/time-estimate";
+ import { useComputerLoad, useComputerModels } from "./computer-models-api";
+-import { type ComputerLoad, isLoadPick } from "./lib/computer-models";
++import { type ComputerLoad, computerRows, findOffer, isLoadPick, loadChoice, loadingLine, parseLoadChoice } from "./lib/computer-models";
+ import { ConnectedModelSettings, RunTarget } from "./run-target";
+ import { SourceDropzone, type StagePicture } from "./source-dropzone";
+ import {
+@@ -2482,13 +2483,18 @@ export function ImagesPage({
+     if (externalModelId === null) localRecipe.current = null;
+   }, [externalModelId]);
+   const { computers: downloadedThere, look: lookForDownloaded } = useComputerModels();
++  const computerName = (load: ComputerLoad) => connections.find((c) => c.id === load.provider_id)?.name ?? "the other computer";
+   const computerLoads = useComputerLoad(externalModelId, (load: ComputerLoad, { models }: ImageConnections) => {
+     const ready = load.phase === "ready" && models.find((m) => m.remote && m.provider_id === load.provider_id);
++    if (load.phase === "error") toast.error(`Could not load ${load.label} on ${computerName(load)}`, { description: load.error });
+     if (!ready) return;
+     if (isLoadPick(load, externalModelId)) pickExternal(connectedModelId(ready), models);
+     else toast.success(`${ready.label} is ready on ${ready.provider_name}`);
+   });
+   const loadsPick = isLoadPick(computerLoads.load, externalModelId);
++  useEffect(() => {
++    if (active && selectorOpen) lookForDownloaded();
++  }, [active, lookForDownloaded, selectorOpen]);
+   const loadKnown = computerLoads.known;
+   const lostId = lost?.provider_id;
+   useEffect(() => {
+@@ -7154,33 +7160,67 @@ export function ImagesPage({
+       : sourceDims
+         ? sourceDims.width / sourceDims.height
+         : 1;
+-  const choosing = noModel && !pickInFlight;
++  const loadingThere = loadsPick ? computerLoads.load : null;
++  const choosing = noModel && !pickInFlight && !loadingThere;
+   const loadedName = useMemo(() => loadedMediaName(status), [status]);
+   const loadedVariant = loadedMediaVariant(status);
++  const listedModels = useMemo(
++    () => [
++      ...externalModels.map((m) => (m.providerType === REMOTE_UNSLOTH_PROVIDER_TYPE ? { ...m, mark: "Loaded" } : m)),
++      ...computerRows(unreachableComputers, downloadedThere),
++    ],
++    [downloadedThere, externalModels, unreachableComputers],
++  );
++  const loadThere = (providerId: string, model: { id: string; label: string }) => {
++    handleModelSelect(buildExternalModelId(providerId, model.id), { source: "external", isLora: false });
++    computerLoads.start(providerId, model);
++  };
++  const pickListed = (id: string, meta: ModelSelectorChangeMeta) => {
++    const toLoad = parseLoadChoice(id);
++    if (!toLoad) return handleModelSelect(id, meta);
++    if (busy !== null) return;
++    if (computerLoads.load) {
++      toast.error(`${computerLoads.load.label} is still loading. Cancel that first, or wait for it.`);
++      return;
++    }
++    const model = findOffer(downloadedThere, toLoad);
++    if (model) loadThere(toLoad.providerId, model);
++  };
+   const modelPicker = (
+     <ComposerModel
+       choosing={choosing}
+-      loading={busy === "loading"}
++      loading={busy === "loading" || loadingThere !== null}
+       className={busy === "generating" ? NARROW_HIDDEN : undefined}
+     >
+       {busy === "loading" && closedLoad && (
+         <LoadInlineStatus p={closedLoad} />
+       )}
++      {loadingThere && (
++        <ModelLoadCompactStatus
++          label={`Loading on ${computerName(loadingThere)}…`}
++          title={loadingLine(loadingThere, computerName(loadingThere))}
++          progressPercent={loadingThere.fraction === null ? null : loadingThere.fraction * 100}
++        />
++      )}
+       <ModelSelector
+         triggerDataTour="images-model"
+         models={imageModels}
+-        externalModels={externalModels}
+-        value={(external && externalModelId) || selectorModelId}
++        externalModels={listedModels}
++        value={
++          loadingThere
++            ? loadChoice(loadingThere.provider_id, loadingThere.model)
++            : (external && externalModelId) || selectorModelId
++        }
+         loadedModelIdOverride={selectorModelId}
+         loadedName={!external && busy !== "unloading" ? loadedName : null}
+         loadedGgufVariantOverride={loadedVariant}
+         activeGgufVariant={quant}
+-        onValueChange={handleModelSelect}
++        onValueChange={pickListed}
+         resolveDownloadFootprint={resolveDownloadFootprint}
+-        loaded={busy === "unloading" ? false : undefined}
++        loaded={busy === "unloading" || loadingThere ? false : undefined}
+         onEject={status?.loaded && busy !== "unloading" ? handleEject : undefined}
+         variant="ghost"
+-        className={cn(choosing ? COMPOSER_MODEL_CHOOSE : COMPOSER_MODEL, busy === "loading" && NARROW_HIDDEN)}
++        className={cn(choosing ? COMPOSER_MODEL_CHOOSE : COMPOSER_MODEL, (busy === "loading" || loadingThere) && NARROW_HIDDEN)}
+         triggerLabel={choosing ? "Select model" : undefined}
+         align="end"
+         task={IMAGE_GEN_TASKS}
+@@ -7213,6 +7253,11 @@ export function ImagesPage({
+           <TooltipContent>Stop loading this model</TooltipContent>
+         </Tooltip>
+       )}
++      {loadingThere && (
++        <Button type="button" variant="outline" size="sm" aria-label="Cancel load" className={COMPOSER_STOP} onClick={computerLoads.cancel}>
++          <span>Cancel<span className={PHONE_HIDDEN}> load</span></span>
++        </Button>
++      )}
+     </ComposerModel>
+   );
+   const toolList: CreateTool[] = [
+@@ -7674,10 +7719,7 @@ export function ImagesPage({
+         lookForDownloaded();
+       }}
+       onPick={(id) => handleModelSelect(id, { source: "external", isLora: false })}
+-      onLoad={(providerId, model) => {
+-        handleModelSelect(buildExternalModelId(providerId, model.id), { source: "external", isLora: false });
+-        computerLoads.start(providerId, model);
+-      }}
++      onLoad={loadThere}
+       onLocal={() => pickExternal(null)}
+     />
+   );
+@@ -8239,7 +8281,7 @@ export function ImagesPage({
+                       }
+                     />
+                   </div>
+-                  {generateButton.notice ? (
++                  {generateButton.notice && !loadingThere ? (
+                     <p role="status" data-testid="images-generate-notice" title={generateButton.notice} className={COMPOSER_NOTE}>
+                       {generateButton.notice}
+                     </p>
+diff --git a/studio/frontend/src/features/images/lib/computer-models.ts b/studio/frontend/src/features/images/lib/computer-models.ts
+index f1910e3ada..4040da3acb 100644
+--- a/studio/frontend/src/features/images/lib/computer-models.ts
++++ b/studio/frontend/src/features/images/lib/computer-models.ts
+@@ -2,6 +2,9 @@
+ // Copyright 2026-present the Unsloth AI Inc. team. All rights reserved. See /studio/LICENSE.AGPL-3.0
+ 
+ import { buildExternalModelId, parseExternalModelId } from "../../chat/external-providers.ts";
++import { REMOTE_UNSLOTH_PROVIDER_TYPE } from "../../chat/provider-types.ts";
++import type { ExternalModelOption } from "../../model-picker/components/model-selector/types";
++import type { UnreachableComputer } from "./connected-models";
+ 
+ export interface ReplacedModel {
+   kind: string;
+@@ -14,6 +17,8 @@ export interface ComputerModels {
+   provider_name: string;
+   models: { id: string; label: string }[];
+   may_unload: ReplacedModel[];
++  /** Why it lists nothing, in words. */
++  problem?: string | null;
+ }
+ 
+ export interface ComputerLoad {
+@@ -29,6 +34,8 @@ export interface ComputerLoad {
+ }
+ 
+ const LOAD_PREFIX = "load:";
++const LOADED_FIRST = 1_000;
++export const NO_MODEL = "No image model is loaded. Pick one to load it there.";
+ 
+ export function loadChoice(providerId: string, modelId: string): string {
+   return LOAD_PREFIX + buildExternalModelId(providerId, modelId);
+@@ -38,6 +45,13 @@ export function parseLoadChoice(value: string): { providerId: string; modelId: s
+   return value.startsWith(LOAD_PREFIX) ? parseExternalModelId(value.slice(LOAD_PREFIX.length)) : null;
+ }
+ 
++export function findOffer(
++  downloaded: readonly ComputerModels[] | null,
++  choice: { providerId: string; modelId: string },
++): { id: string; label: string } | undefined {
++  return downloaded?.find((c) => c.provider_id === choice.providerId)?.models.find((m) => m.id === choice.modelId);
++}
++
+ function named({ kind, model }: ReplacedModel): string {
+   const what = kind === "image" ? "image model" : `${kind} model`;
+   return model ? `the ${what} ${model}` : `its ${what}`;
+@@ -50,6 +64,58 @@ export function mayUnloadNote(models: readonly ReplacedModel[]): string | null {
+   return `Loading a model there can unload ${names.length > 0 ? `${names.join(", ")} and ` : ""}${last}.`;
+ }
+ 
++/** What each computer without a loaded model says about itself; the models it could load say it better. */
++export function computerProblems(
++  unreachable: readonly UnreachableComputer[],
++  downloaded: readonly ComputerModels[] | null,
++): UnreachableComputer[] {
++  return unreachable.map((computer) => {
++    const there = downloaded?.find((c) => c.provider_id === computer.provider_id);
++    const problem = there?.models.length ? NO_MODEL : (there?.problem ?? computer.problem);
++    return { ...computer, problem };
++  });
++}
++
++/** What the model list shows of the connected computers beside their loaded models: the same offers as Run on. */
++export function computerRows(
++  unreachable: readonly UnreachableComputer[],
++  downloaded: readonly ComputerModels[] | null,
++): ExternalModelOption[] {
++  const row = (computer: { provider_id: string; provider_name: string }) => ({
++    providerId: computer.provider_id,
++    providerName: computer.provider_name,
++    providerType: REMOTE_UNSLOTH_PROVIDER_TYPE,
++  });
++  const line = (computer: { provider_id: string; provider_name: string }, text: string) => ({
++    ...row(computer),
++    id: `text:${computer.provider_id}`,
++    name: computer.provider_name,
++    order: LOADED_FIRST,
++    text,
++  });
++  const offering = (downloaded ?? []).filter((computer) => computer.models.length > 0);
++  return [
++    ...offering.flatMap((computer) => {
++      const note = mayUnloadNote(computer.may_unload);
++      return [
++        ...(note ? [line(computer, note)] : []),
++        ...computer.models.map((model, index) => ({
++          ...row(computer),
++          id: loadChoice(computer.provider_id, model.id),
++          name: model.label,
++          description: `Loads on ${computer.provider_name}`,
++          order: LOADED_FIRST + 1 + index,
++          mark: "Load there",
++          offer: true,
++        })),
++      ];
++    }),
++    ...computerProblems(unreachable, downloaded)
++      .filter((computer) => !offering.some((c) => c.provider_id === computer.provider_id))
++      .map((computer) => line(computer, computer.problem)),
++  ];
++}
++
+ export function loadingLine(load: ComputerLoad, name: string): string {
+   if (load.message) return load.message;
+   const done = load.fraction === null ? "" : ` ${Math.round(load.fraction * 100)}%`;
+diff --git a/studio/frontend/src/features/images/run-target.tsx b/studio/frontend/src/features/images/run-target.tsx
+index 476e0c22bd..fcdc9b289a 100644
+--- a/studio/frontend/src/features/images/run-target.tsx
++++ b/studio/frontend/src/features/images/run-target.tsx
+@@ -25,7 +25,7 @@ import type { ExternalModelOption } from "@/features/model-picker/components/mod
+ import { useSettingsDialogStore } from "@/features/settings/stores/settings-dialog-store";
+ import { cn } from "@/lib/utils";
+ import type { ComputerLoadControl } from "./computer-models-api";
+-import { type ComputerModels, loadChoice, loadingLine, mayUnloadNote, parseLoadChoice } from "./lib/computer-models";
++import { type ComputerModels, computerProblems, findOffer, loadChoice, loadingLine, mayUnloadNote, parseLoadChoice } from "./lib/computer-models";
+ import {
+   choiceOptionLabel,
+   type ConnectedImageModel,
+@@ -37,7 +37,6 @@ import {
+ 
+ const LOCAL = "local";
+ const LOADING = "loading";
+-const NO_MODEL = "No image model is loaded. Pick one to load it there.";
+ const isComputer = (model: ExternalModelOption) => model.providerType === REMOTE_UNSLOTH_PROVIDER_TYPE;
+ 
+ function byProvider(models: readonly ExternalModelOption[]) {
+@@ -86,7 +85,8 @@ export function RunTarget({
+     useSettingsDialogStore.getState().openConnectionSettings(newConnectionRequest(REMOTE_UNSLOTH_PROVIDER_TYPE));
+   const computers = models.filter(isComputer);
+   const providers = models.filter((model) => !isComputer(model));
+-  const lost = lostComputer(unreachable, value);
++  const silent = computerProblems(unreachable, downloaded);
++  const lost = lostComputer(silent, value);
+   const offKey = (computer: UnreachableComputer) => `off:${computer.provider_id}`;
+   const offered = (providerId: string) => downloaded?.find((computer) => computer.provider_id === providerId);
+   const { load, failed } = loads;
+@@ -131,7 +131,7 @@ export function RunTarget({
+           onValueChange={(id) => {
+             const toLoad = parseLoadChoice(id);
+             if (toLoad) {
+-              const model = offered(toLoad.providerId)?.models.find((m) => m.id === toLoad.modelId);
++              const model = findOffer(downloaded, toLoad);
+               if (model) onLoad(toLoad.providerId, model);
+             } else if (id === LOCAL) onLocal();
+             else if (id === "add") openConnections();
+@@ -167,26 +167,23 @@ export function RunTarget({
+                       {loadable(model.providerId)}
+                     </Fragment>
+                   ))}
+-                  {unreachable.map((computer) => {
+-                    const problem = offered(computer.provider_id) ? NO_MODEL : computer.problem;
+-                    return (
+-                      <Fragment key={offKey(computer)}>
+-                        <SelectItem
+-                          value={offKey(computer)}
+-                          textValue={computer.provider_name}
+-                          title={problem}
+-                          disabled
+-                        >
+-                          <span className="flex min-w-0 items-center gap-2">
+-                            <HugeiconsIcon icon={ComputerIcon} className="size-3.5 shrink-0" />
+-                            <span className="shrink-0">{computer.provider_name}</span>
+-                            <span className="truncate text-muted-foreground">{problem}</span>
+-                          </span>
+-                        </SelectItem>
+-                        {loadable(computer.provider_id)}
+-                      </Fragment>
+-                    );
+-                  })}
++                  {silent.map((computer) => (
++                    <Fragment key={offKey(computer)}>
++                      <SelectItem
++                        value={offKey(computer)}
++                        textValue={computer.provider_name}
++                        title={computer.problem}
++                        disabled
++                      >
++                        <span className="flex min-w-0 items-center gap-2">
++                          <HugeiconsIcon icon={ComputerIcon} className="size-3.5 shrink-0" />
++                          <span className="shrink-0">{computer.provider_name}</span>
++                          <span className="truncate text-muted-foreground">{computer.problem}</span>
++                        </span>
++                      </SelectItem>
++                      {loadable(computer.provider_id)}
++                    </Fragment>
++                  ))}
+                 </SelectGroup>
+               )}
+               {byProvider(providers).map((rows) => (
+@@ -246,7 +243,7 @@ export function RunTarget({
+             <p role={lost ? "status" : undefined} className="text-ui-12 leading-snug text-muted-foreground">
+               {hosted
+                 ? runNote(hosted)
+-                : `${lost?.provider_name}: ${lost && offered(lost.provider_id) ? NO_MODEL : lost?.problem}`}
++                : `${lost?.provider_name}: ${lost?.problem}`}
+             </p>
+           )}
+     </div>
+diff --git a/studio/frontend/src/features/model-picker/components/model-selector/pickers.tsx b/studio/frontend/src/features/model-picker/components/model-selector/pickers.tsx
+index b53f6fbd5c..aa08683384 100644
+--- a/studio/frontend/src/features/model-picker/components/model-selector/pickers.tsx
++++ b/studio/frontend/src/features/model-picker/components/model-selector/pickers.tsx
+@@ -6692,9 +6692,9 @@ export function HubModelPicker({
+       for (const group of connectedGroups) {
+         if (collapsedConnectedGroups.has(group.providerId)) continue;
+         keys.push(
+-          ...group.models.map((model) =>
+-            makeModelOptionKey("connected", model.id),
+-          ),
++          ...group.models
++            .filter((model) => !model.text)
++            .map((model) => makeModelOptionKey("connected", model.id)),
+         );
+       }
+       return keys;
+@@ -7490,6 +7490,13 @@ export function HubModelPicker({
+     model: ExternalModelOption,
+     headless = false,
+   ) => {
++    if (model.text) {
++      return (
++        <p key={model.id} className="ml-4 px-3.5 py-1.5 text-xs leading-relaxed text-muted-foreground">
++          {headless ? `${model.providerName}: ${model.text}` : model.text}
++        </p>
++      );
++    }
+     const optionKey = makeModelOptionKey("connected", model.id);
+     const isSelected = value === model.id;
+     const isPinned = pinnedConnectedSet.has(model.id);
+@@ -7511,7 +7518,8 @@ export function HubModelPicker({
+         <div className="min-w-0 flex-1">
+           <ModelRow
+             label={model.name}
+-            about={model.description}
++            meta={model.mark}
++            about={model.offer ? undefined : model.description}
+             tooltipText={
+               headless || model.description ? (
+                 <>
+@@ -7535,7 +7543,7 @@ export function HubModelPicker({
+             className={cn(downloadedRowButtonClassName, "pl-3.5")}
+           />
+         </div>
+-        <span className={ROW_ACTIONS_CLASS}>
++        {!model.offer && <span className={ROW_ACTIONS_CLASS}>
+           <ModelRowMenu
+             ariaLabel={`More options for ${model.name}`}
+             pin={{
+@@ -7597,7 +7605,7 @@ export function HubModelPicker({
+               })
+             }
+           />
+-        </span>
++        </span>}
+       </div>
+     );
+   };
+diff --git a/studio/frontend/src/features/model-picker/components/model-selector/types.ts b/studio/frontend/src/features/model-picker/components/model-selector/types.ts
+index 1075bd5f11..1bc0a26aa2 100644
+--- a/studio/frontend/src/features/model-picker/components/model-selector/types.ts
++++ b/studio/frontend/src/features/model-picker/components/model-selector/types.ts
+@@ -51,6 +51,12 @@ export interface ExternalModelOption extends ModelOption {
+   providerName: string;
+   providerType: string;
+   order?: number;
++  /** Shown at the end of the row. */
++  mark?: string;
++  /** Not a model of the connection yet, so it has no menu and no settings. */
++  offer?: boolean;
++  /** The row is only this text and cannot be picked. */
++  text?: string;
+ }
+ 
+ export interface ModelSelectorChangeMeta {
+diff --git a/studio/frontend/tests/images-computer-models.test.ts b/studio/frontend/tests/images-computer-models.test.ts
+index 2b251869c1..6b1bbb2da1 100644
+--- a/studio/frontend/tests/images-computer-models.test.ts
++++ b/studio/frontend/tests/images-computer-models.test.ts
+@@ -9,7 +9,7 @@ import { installLocalStorageFake, registerBundlerResolver } from "./helpers/kit.
+ 
+ registerBundlerResolver();
+ installLocalStorageFake();
+-const { isLoadPick, loadChoice, loadingLine, mayUnloadNote, parseLoadChoice } = await import(
++const { computerRows, findOffer, isLoadPick, loadChoice, loadingLine, mayUnloadNote, parseLoadChoice } = await import(
+   "../src/features/images/lib/computer-models.ts"
+ );
+ const { buildExternalModelId } = await import("../src/features/chat/external-providers.ts");
+@@ -61,3 +61,34 @@ test("while its model loads, the page neither draws nor switches the pick by its
+   assert.match(page, /busy === null && loadKnown && !loadsPick \? replacedOnComputer/);
+   assert.match(page, /externalModelId !== null &&\s*loadKnown &&\s*!loadsPick &&/);
+ });
++
++const office = { provider_id: "p3", provider_name: "Office PC" };
++const downloaded = [{ ...office, models: [{ id: load.model, label: load.label }, { id: "b", label: "B" }], may_unload: [{ kind: "chat", model: "Qwen3-8B" }] }];
++
++test("the model list offers what Run on offers, under the name of the computer", () => {
++  const off = { ...office, problem: "No image model is loaded there." };
++  const [note, ...rows] = computerRows([off], downloaded);
++  assert.equal(note.text, "Loading a model there can unload the chat model Qwen3-8B.");
++  assert.deepEqual(rows.map((row) => [row.name, row.providerName, row.mark]), [
++    [load.label, "Office PC", "Load there"],
++    ["B", "Office PC", "Load there"],
++  ]);
++  const choice = parseLoadChoice(rows[0].id);
++  assert.ok(choice);
++  assert.deepEqual(findOffer(downloaded, choice), { id: load.model, label: load.label });
++  assert.equal(findOffer(null, choice), undefined);
++});
++
++test("a computer that offers nothing says why, in its own words when it has some", () => {
++  const off = { ...office, problem: "It is off." };
++  assert.deepEqual(computerRows([off], null).map((row) => row.text), ["It is off."]);
++  const several = [{ ...office, models: [], may_unload: [], problem: "Several accounts use Unsloth there." }];
++  assert.deepEqual(computerRows([off], several).map((row) => row.text), ["Several accounts use Unsloth there."]);
++  assert.deepEqual(computerRows([], several), []);
++});
++
++test("a row that is only text is neither picked nor reached by the keyboard", () => {
++  const pickers = readFileSync(new URL("../src/features/model-picker/components/model-selector/pickers.tsx", import.meta.url), "utf8");
++  assert.match(pickers, /if \(model\.text\) \{\s*return \(\s*<p /);
++  assert.match(pickers, /\.filter\(\(model\) => !model\.text\)/);
++});
