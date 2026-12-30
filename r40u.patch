@@ -1,0 +1,744 @@
+diff --git a/studio/backend/core/inference/diffusion.py b/studio/backend/core/inference/diffusion.py
+index f1520e1a13d..637173d756f 100644
+--- a/studio/backend/core/inference/diffusion.py
++++ b/studio/backend/core/inference/diffusion.py
+@@ -23265,6 +23265,10 @@ class DiffusionBackend:
+                         "active_loras": _active_lora_pairs(state.pipe),
+                         "workflow": workflow,
+                         "reference_resolution": ref_resolution,
++                        # Match Image 1 can use a different grid than the same explicit size.
++                        "edit_match_source": True
++                        if ideogram46_source_size and workflow == "edit"
++                        else None,
+                         "localized_edit": localized_edit.mode
+                         if localized_edit is not None
+                         else None,
+diff --git a/studio/backend/core/inference/remote_unsloth_images.py b/studio/backend/core/inference/remote_unsloth_images.py
+index 941d0e6ff3e..efb1879380c 100644
+--- a/studio/backend/core/inference/remote_unsloth_images.py
++++ b/studio/backend/core/inference/remote_unsloth_images.py
+@@ -263,6 +263,7 @@ _RECIPE_FIELDS = (
+     "hires_base_height",
+     "reference_image_count",
+     "reference_resolution",
++    "edit_match_source",
+     "localized_edit",
+     "sampler",
+     "schedule_type",
+diff --git a/studio/backend/models/inference.py b/studio/backend/models/inference.py
+index 45dec6bc062..9fd84aa1fe3 100644
+--- a/studio/backend/models/inference.py
++++ b/studio/backend/models/inference.py
+@@ -6568,6 +6568,9 @@ class GalleryImage(BaseModel):
+     reference_resolution: Optional[int] = Field(
+         None, description = "Condition-image preprocessing resolution, when the model has one"
+     )
++    edit_match_source: Optional[bool] = Field(
++        None, description = "The edit took its size from Image 1, not an explicit width and height"
++    )
+     localized_edit: Optional[str] = Field(
+         None, description = "Localized edit convention used: annotate, paint or mask"
+     )
+diff --git a/studio/backend/routes/inference.py b/studio/backend/routes/inference.py
+index 213807f8429..f350ea7c17a 100644
+--- a/studio/backend/routes/inference.py
++++ b/studio/backend/routes/inference.py
+@@ -61410,6 +61410,7 @@ async def _generate_diffusion_image_run(
+                                 "base_shift",
+                                 "max_shift",
+                                 "embeddings",
++                                "edit_match_source",
+                                 "mask_blur",
+                                 "inpaint_only_masked",
+                                 "inpaint_padding",
+diff --git a/studio/backend/tests/test_edit_without_a_size.py b/studio/backend/tests/test_edit_without_a_size.py
+index 9d5301c1336..20f61c5ce7d 100644
+--- a/studio/backend/tests/test_edit_without_a_size.py
++++ b/studio/backend/tests/test_edit_without_a_size.py
+@@ -169,6 +169,29 @@ def test_ideogram_edit_without_a_size_returns_the_photos_own_size(studio, fake_r
+     assert _answer(app, init_image = _photo(PORTRAIT))[0] == PORTRAIT
+ 
+ 
++def test_ideogram_gallery_distinguishes_matching_from_custom(studio, fake_runtime, tmp_path):
++    # The final sizes agree but only the first request denoises at 768 x 416.
++    app = studio(_pytorch(tmp_path, IDEOGRAM))
++    client = TestClient(app)
++    root = "/api/inference/images"
++    for size, matched in (({}, True), ({"width": 768, "height": 432}, None)):
++        response = client.post(
++            f"{root}/generate",
++            json = {
++                "prompt": "make it snow",
++                "init_image": _photo((768, 432)),
++                "workflow": "edit",
++                **size,
++            },
++        )
++        assert response.status_code == 200
++        image = response.json()["images"][0]
++        assert (image["width"], image["height"]) == (768, 432)
++        records = client.get(f"{root}/gallery").json()["images"]
++        saved = next(row for row in records if row["id"] == image["id"])
++        assert saved.get("edit_match_source") is matched
++
++
+ def test_a_reference_never_grows_to_the_larger_edit_size(studio, fake_runtime, tmp_path):
+     h3, large = PYTORCH["minimax-h3-image"], (3000, 4000)
+     for backend in (_pytorch(tmp_path, h3), _native(tmp_path, NATIVE["minimax-h3-image"])):
+diff --git a/studio/frontend/src/features/images/api.ts b/studio/frontend/src/features/images/api.ts
+index a2b3d78be78..9eef7d321a9 100644
+--- a/studio/frontend/src/features/images/api.ts
++++ b/studio/frontend/src/features/images/api.ts
+@@ -404,6 +404,7 @@ export interface GalleryImage {
+   hires_guidance?: number | null;
+   hires_base_width?: number | null;
+   hires_base_height?: number | null;
++  edit_match_source?: boolean | null;
+   snapback?: boolean | null;
+   sources?: {
+     init?: ImageSourceRef;
+diff --git a/studio/frontend/src/features/images/images-page.tsx b/studio/frontend/src/features/images/images-page.tsx
+index 8e58c3f55d7..31093bbfba7 100644
+--- a/studio/frontend/src/features/images/images-page.tsx
++++ b/studio/frontend/src/features/images/images-page.tsx
+@@ -423,10 +423,8 @@ import {
+   type SizeLimits,
+   DEFAULT_SIZE_LIMITS,
+   fitSize,
+-  restorableSize,
+   sizeLimitsFrom,
+   snapDim,
+-  xyGridCellSize,
+ } from "./image-size";
+ import {
+   type EditSizing,
+@@ -618,7 +616,6 @@ import { HiresControls, UpscaleModelField } from "./hires-controls";
+ import {
+   HIRES_OFF,
+   HIRES_UPSCALER_LABELS,
+-  hiresBaseSize,
+   hiresEngagesNegative,
+   hiresFromRecipe,
+   hiresRecordUsedNegative,
+@@ -626,10 +623,10 @@ import {
+   hiresRequest,
+   hiresSummary,
+   hiresVisible,
+-  resolveRestoredHires,
+   upscaleModelRequest,
+   type HiresChoice,
+ } from "./lib/hires-choice";
++import { type RecipeForm, recipeForm } from "./lib/recipe-form";
+ import {
+   enhancePromptRequestField,
+   enhanceRestoreFor,
+@@ -744,6 +741,7 @@ function useImageModels(
+ const labelOf = (labels: Record<string, string>, id: string) =>
+   Object.hasOwn(labels, id) ? labels[id] : id;
+ 
++const samplerKeyOf = (s: DiffusionStatus): string => `${s.repo_id ?? ""}|${s.gguf_filename ?? ""}`;
+ const onlyMaskedKeyOf = (s: DiffusionStatus): string => `${s.repo_id ?? ""}|${s.family ?? ""}`;
+ // The load an import started under: model plus the engine and build, so a reload of the same repo on
+ // another engine or quant counts as a change. Status carries no per-load id; an identical reload leaves
+@@ -1898,7 +1896,7 @@ export function ImagesPage({
+     pageSize.current = size;
+     sizeChosen.current = false;
+   }, []);
+-  const restoredRecipe = useRef<RestoredRecipe<GalleryImage> | null>(null);
++  const restoredRecipe = useRef<(RestoredRecipe<GalleryImage> & { shown: RecipeForm }) | null>(null);
+   const restoredFrom = useRef<GalleryImage | null>(null);
+   const revertPick = useCallback((r: PickRevert) => {
+     setQuant(r.prev);
+@@ -1972,6 +1970,7 @@ export function ImagesPage({
+   // "" holds a cleared reference slot so the others do not renumber.
+   const [referenceImages, setReferenceImages] = useState<string[]>([]);
+   const [referenceResolution, setReferenceResolution] = useState<number | null>(null);
++  const [keepReferenceDetail, setKeepReferenceDetail] = useState(false);
+   const [editSizing, setEditSizing] = useState<EditSizing>("source");
+   const [matchResolution, setMatchResolution] = useState(1024);
+   const [referenceRaise, setReferenceRaise] = useState<ReferenceRaise | null>(null);
+@@ -2759,7 +2758,7 @@ export function ImagesPage({
+     setDetailerOptionsState(readDetailerOptions());
+     // eslint-disable-next-line react-hooks/exhaustive-deps -- residentKey stands for the status
+   }, [residentKey]);
+-  const samplerModelKey = status?.loaded ? `${status.repo_id ?? ""}|${status.gguf_filename ?? ""}` : "";
++  const samplerModelKey = status?.loaded ? samplerKeyOf(status) : "";
+   const samplerChoice = normalizeSamplerChoice(
+     samplerOptions,
+     restoredSampler ?? samplerChoices[samplerModelKey],
+@@ -3170,15 +3169,14 @@ export function ImagesPage({
+         textEncoderQuant: mlx ? null : clipTextEncoderPrecisionSelection(image.text_encoder_quant, image.model_kind),
+       });
+     }
+-    // Hires fix records the output size; Width/Height take the base pass.
+-    const base = hiresBaseSize(image) ?? xyGridCellSize(image) ?? { width: image.width, height: image.height };
+     const limits = connection
+       ? sizeLimitsFrom(connectedConditioning(connection))
+       : comesHome
+         ? sizeLimitsFrom(loadedConditioning)
+         : sizeLimits;
+-    const restored = restorableSize(base.width, base.height, image.workflow, limits);
+-    setHires(resolveRestoredHires(hiresFromRecipe(image), status?.hires));
++    const shown = recipeForm(image, limits, status?.hires);
++    const { base, size: restored, overLimit } = shown;
++    setHires(shown.hires);
+     setUpscaleModel(image.upscale_model ?? null);
+     chooseSize();
+     setWidth(restored.width);
+@@ -3231,17 +3229,12 @@ export function ImagesPage({
+     setLocalizedMode(reopened === "edit" ? (image.localized_edit ?? null) : null);
+     setLocalizedLayer(null);
+     setLocalizedColors([]);
+-    // An edit over the model's limit cannot be repeated at its own size, so it matches Image 1.
+-    const overLimit =
+-      reopened === "edit" &&
+-      (Math.max(base.width, base.height) > limits.maxSide ||
+-        base.width * base.height > limits.maxPixels);
+-    if (reopened === "edit") setEditSizing(overLimit ? "source" : "custom");
++    if (shown.editSizing) setEditSizing(shown.editSizing);
+     setControlnetId("");
+     setControlImage(null);
+     const rescaled = overLimit
+       ? { description: `${base.width} × ${base.height} is over this model's limit, so the output matches Image 1.` }
+-      : restored.width !== base.width || restored.height !== base.height
++      : shown.editSizing !== "source" && (restored.width !== base.width || restored.height !== base.height)
+         ? { description: `Size scaled to ${restored.width} × ${restored.height} to fit the ${MIN_DIM}-${limits.maxSide} range.` }
+         : undefined;
+     const conditioned =
+@@ -3277,7 +3270,7 @@ export function ImagesPage({
+     }
+     const reloadModel = via === "restore" ? recipeModelToReload(image, status, ggufQuantLabel) : null;
+     if (reloadModel) {
+-      restoredRecipe.current = { recipe: image, step: "waiting" };
++      restoredRecipe.current = { recipe: image, step: "waiting", shown };
+       toast.info(`This image was made with ${reloadModel}`, { description: recipeModelReloadNote(image, "image") });
+     }
+     return true;
+@@ -3566,14 +3559,42 @@ export function ImagesPage({
+   pageActive.current = active;
+   // Only the newest status ticket may write: an older read can answer after an eject.
+   const statusTicket = useRef(0);
++  // Once the restored picture's own model is loaded, the picture's values outrank that model's defaults. What was
++  // fitted to the model loaded before is fitted to this one; a value changed after the restore stays.
++  const keepRestoredOn = useCallback((loaded: DiffusionStatus) => {
++    const restored = restoredRecipe.current;
++    if (!restored || !restoredModelLanded(restored, loaded, ggufQuantLabel)) return;
++    restoredRecipe.current = null;
++    const { recipe, shown, cutTo } = restored;
++    setSteps((cur) => (cur === cutTo ? recipe.steps : cur));
++    // Its LoRAs are this family's, so the family change must not drop them.
++    prevLoraFamilyRef.current = loaded.family ?? null;
++    setShiftState((cur) => ({ ...cur, key: samplerKeyOf(loaded) }));
++    if (promptUpsamplerCapability(loaded).supported) {
++      setEnhanceOverrideState((cur) => cur && { ...cur, family: loaded.family ?? "" });
++    }
++    setKeepReferenceDetail(typeof recipe.reference_resolution === "number");
++    const own = recipeForm(recipe, sizeLimitsFrom(loaded.conditioning), loaded.hires);
++    setHires((cur) => (cur === shown.hires ? own.hires : cur));
++    setEditSizing((cur) => (own.editSizing && cur === shown.editSizing ? own.editSizing : cur));
++    // Without a model the size may have been cut to the page's own limits.
++    if ([shown.size, fitSize(shown.size.width, shown.size.height)].some((size) => sameSize(size, formSize.current))) {
++      setWidth(own.size.width);
++      setHeight(own.size.height);
++      const matched = matchAspect(own.size.width, own.size.height);
++      setAspect(matched.key);
++      setPortrait(matched.portrait);
++    }
++  }, []);
+   const setStatusIfNewest = useCallback(
+     (ticket: number, next: DiffusionStatus) => {
+       if (ticket !== statusTicket.current) return;
++      keepRestoredOn(next);
+       setStatus(next);
+       // Any accepted status, not only the poll's ready branch: a load that finished while the page was closed.
+       setEngineChoices((all) => rememberLoadedEngine(all, next));
+     },
+-    [],
++    [keepRestoredOn],
+   );
+ 
+   const refreshStatus = useCallback(async function read(): Promise<void> {
+@@ -3731,13 +3752,7 @@ export function ImagesPage({
+           loaded.generation_defaults,
+         );
+         pickDefaults.current = null;
+-        const restored = restoredRecipe.current;
+-        if (restored && restoredModelLanded(restored, loaded, ggufQuantLabel)) {
+-          restoredRecipe.current = null;
+-          setSteps((cur) => (cur === restored.cutTo ? restored.recipe.steps : cur));
+-          // Its LoRAs are this family's, so the family change must not drop them.
+-          prevLoraFamilyRef.current = loaded.family ?? null;
+-        } else if (restored?.step === "passed") restoredRecipe.current = null;
++        if (restoredRecipe.current?.step === "passed") restoredRecipe.current = null;
+         if (loadedRecipe && !pickRecipeSuperseded.current?.()) {
+           setSteps((cur) => (cur === DEFAULT_GEN.steps ? loadedRecipe.steps : cur));
+           setGuidance((cur) => (cur === DEFAULT_GEN.guidance ? loadedRecipe.guidance : cur));
+@@ -5573,9 +5588,10 @@ export function ImagesPage({
+         transformerQuant: status.transformer_quant,
+         transformerQuantSource: status.resolved?.transformer_quant?.source,
+       }).width;
+-      setReferenceResolution(
+-        seedReferenceResolution(status.conditioning?.reference_resolutions ?? [], tier),
+-      );
++      const allowed = status.conditioning?.reference_resolutions ?? [];
++      if (!keepReferenceDetail || referenceResolution === null || !allowed.includes(referenceResolution)) {
++        setReferenceResolution(seedReferenceResolution(allowed, tier));
++      }
+       setMatchResolution(
+         seedMatchResolution(
+           tier,
+@@ -5586,6 +5602,8 @@ export function ImagesPage({
+     }
+   }
+ 
++  if (keepReferenceDetail) setKeepReferenceDetail(false);
++
+   // Fit before the Reference raise so it starts from the fitted size.
+   const limitsKey = `${sizeLimits.multiple}|${sizeLimits.maxSide}|${sizeLimits.maxPixels}`;
+   const [fittedLimits, setFittedLimits] = useState(limitsKey);
+diff --git a/studio/frontend/src/features/images/lib/image-metadata.ts b/studio/frontend/src/features/images/lib/image-metadata.ts
+index 0dc7bc58083..1faf45c22e4 100644
+--- a/studio/frontend/src/features/images/lib/image-metadata.ts
++++ b/studio/frontend/src/features/images/lib/image-metadata.ts
+@@ -906,6 +906,7 @@ export interface RestorableRecipe {
+   provider_id?: string;
+   provider_type?: string;
+   connection_options?: Record<string, string>;
++  edit_match_source?: boolean;
+   snapback?: boolean;
+   sampler?: string;
+   schedule_type?: string;
+@@ -955,6 +956,7 @@ export const APPLIED_RECIPE_KEYS = [
+   "localized_edit",
+   "connection_options",
+   "provider_id",
++  "edit_match_source",
+   "snapback",
+   "sampler",
+   "schedule_type",
+@@ -1262,6 +1264,7 @@ export function recipeSettings(
+     provider_id: str(r.provider_id),
+     provider_type: str(r.provider_type),
+     connection_options: optionsOf(r.connection_options),
++    edit_match_source: r.edit_match_source === true ? true : undefined,
+     snapback: typeof r.snapback === "boolean" ? r.snapback : undefined,
+     sampler: str(r.sampler),
+     schedule_type: str(r.schedule_type),
+diff --git a/studio/frontend/src/features/images/lib/recipe-form.ts b/studio/frontend/src/features/images/lib/recipe-form.ts
+new file mode 100644
+index 00000000000..17c4ced4448
+--- /dev/null
++++ b/studio/frontend/src/features/images/lib/recipe-form.ts
+@@ -0,0 +1,45 @@
++// SPDX-License-Identifier: AGPL-3.0-only
++// Copyright 2026-present the Unsloth AI Inc. team. All rights reserved. See /studio/LICENSE.AGPL-3.0
++
++import type { GalleryImage } from "../api";
++import type { EditSizing } from "../edit-conditioning";
++import { type SizeLimits, restorableSize, xyGridCellSize } from "../image-size.ts";
++import { recipeWorkflowTab } from "../workflows.ts";
++import {
++  type HiresCapability,
++  type HiresChoice,
++  hiresBaseSize,
++  hiresFromRecipe,
++  resolveRestoredHires,
++} from "./hires-choice.ts";
++
++/** The part of a recipe that has to fit a model. */
++export interface RecipeForm {
++  base: { width: number; height: number };
++  size: { width: number; height: number };
++  overLimit: boolean;
++  /** null when the recipe is not an edit. */
++  editSizing: EditSizing | null;
++  hires: HiresChoice;
++}
++
++export function recipeForm(
++  image: GalleryImage,
++  limits: SizeLimits,
++  hires: HiresCapability | null | undefined,
++): RecipeForm {
++  // Hires fix records the output size; Width/Height take the base pass.
++  const base = hiresBaseSize(image) ?? xyGridCellSize(image) ?? { width: image.width, height: image.height };
++  const edit = recipeWorkflowTab(image.workflow) === "edit";
++  // An edit over the model's limit cannot be repeated at its own size, so it matches Image 1.
++  const overLimit =
++    edit &&
++    (Math.max(base.width, base.height) > limits.maxSide || base.width * base.height > limits.maxPixels);
++  return {
++    base,
++    size: restorableSize(base.width, base.height, image.workflow, limits),
++    overLimit,
++    editSizing: edit ? (overLimit || image.edit_match_source === true ? "source" : "custom") : null,
++    hires: resolveRestoredHires(hiresFromRecipe(image), hires),
++  };
++}
+diff --git a/studio/frontend/src/features/video/video-page.tsx b/studio/frontend/src/features/video/video-page.tsx
+index bc381c426e5..d22021429da 100644
+--- a/studio/frontend/src/features/video/video-page.tsx
++++ b/studio/frontend/src/features/video/video-page.tsx
+@@ -1961,6 +1961,12 @@ function VideoGenerator({
+     if (has) restoredSizeRef.current = false;
+   }, [autoMatchSource, canvasSource, keepsCanvas, matchedResolution]);
+ 
++  // The clip's own model keeps the restored values, also when another window or the API loaded it.
++  const restoredClipLanded = useCallback(
++    (loaded: VideoStatus | null) =>
++      restoredClip.current !== null && restoredModelLanded(restoredClip.current, loaded, ggufQuantLabel),
++    [],
++  );
+   const prevFamilyRef = useRef<string | null>(null);
+   const prevFpsRef = useRef(fps);
+   useEffect(() => {
+@@ -1972,7 +1978,7 @@ function VideoGenerator({
+       familySeeded.current,
+       videoPresets.storedRecipe,
+       pickRecipeSuperseded.current?.() ?? false,
+-    );
++    ) && !restoredClipLanded(status);
+     if (familyChanged && loadedFamily && applyFamilyDefault && !resolutionChosen.current) {
+       const firstSize: [number, number] | null | undefined =
+         residentWidth && residentHeight
+@@ -2004,8 +2010,9 @@ function VideoGenerator({
+     residentHeight,
+     residentWidth,
+     resolutionPresets,
++    restoredClipLanded,
+     showResolution,
+-    status?.defaults,
++    status,
+     videoPresets.storedRecipe,
+   ]);
+ 
+@@ -2028,11 +2035,12 @@ function VideoGenerator({
+     if (!modelChanged && loadedModelKey && formerDefaults.current) formerDefaults.current.model = loadedModelId;
+     if (modelChanged && loadedModelKey && defaultSteps != null && defaultGuidance != null) {
+       setPendingModelDefaults(null);
++      const landed = restoredClipLanded(status);
+       const applyDefaults = shouldApplyModelDefaults(
+         modelSeeded.current,
+         videoPresets.storedRecipe,
+         pickRecipeSuperseded.current?.() ?? false,
+-      );
++      ) && !landed;
+       const former = formerDefaults.current;
+       const reloaded = pickRecipeSuperseded.current == null && former?.model === loadedModelId;
+       const startsAt = { steps: residentSteps ?? defaultSteps, guidance: residentGuidance ?? defaultGuidance };
+@@ -2046,7 +2054,7 @@ function VideoGenerator({
+       pickRecipeSuperseded.current = null;
+       modelSeeded.current = true;
+       const restored = restoredClip.current;
+-      if (restored && !applyDefaults && restoredModelLanded(restored, status, ggufQuantLabel)) {
++      if (restored && landed) {
+         restoredClip.current = null;
+         const { fps: clipFps } = restored.recipe;
+         if (clipFps && fpsOptions?.includes(clipFps)) setPickedFps(clipFps);
+@@ -2076,6 +2084,7 @@ function VideoGenerator({
+     residentSteps,
+     loadedModelId,
+     loadedModelKey,
++    restoredClipLanded,
+     setPickedFps,
+     status,
+     videoPresets.storedRecipe,
+diff --git a/studio/frontend/tests/image-metadata.test.ts b/studio/frontend/tests/image-metadata.test.ts
+index 08afdc29b71..dd0b878c2ca 100644
+--- a/studio/frontend/tests/image-metadata.test.ts
++++ b/studio/frontend/tests/image-metadata.test.ts
+@@ -535,6 +535,7 @@ test("a connected model's settings survive a round through the file", () => {
+     model_kind: "connection",
+     provider_id: "p1",
+     connection_options: { quality: "high" },
++    edit_match_source: true,
+     snapback: true,
+     sources: { init: { key: "a" } },
+   };
+diff --git a/studio/frontend/tests/image-restore-negative-prompt.test.ts b/studio/frontend/tests/image-restore-negative-prompt.test.ts
+index 41eb8d75223..76d33ed94e1 100644
+--- a/studio/frontend/tests/image-restore-negative-prompt.test.ts
++++ b/studio/frontend/tests/image-restore-negative-prompt.test.ts
+@@ -9,6 +9,8 @@ import { enhanceRestoreFor } from "../src/features/images/lib/prompt-enhance.ts"
+ import { restoredInpaintMaskOptions } from "../src/features/images/lib/inpaint-options.ts";
+ import { detailerNotApplied, restoredDetailer } from "../src/features/images/lib/detailer.ts";
+ import { fastCfgEndFromRecipe, fastCfgNotApplied } from "../src/features/images/lib/fast-cfg.ts";
++import { DEFAULT_SIZE_LIMITS } from "../src/features/images/image-size.ts";
++import { recipeForm } from "../src/features/images/lib/recipe-form.ts";
+ import * as workflows from "../src/features/images/workflows.ts";
+ import { recipeModelToReload } from "../src/lib/recipe-precision.ts";
+ import { isWorkflowEnabled } from "../src/features/images/stores/image-workflow-store.ts";
+@@ -43,9 +45,9 @@ function restoreSettingsWith(negativeCapable: boolean, supported: string[] | nul
+   const known: Record<string, unknown> = {
+     useCallback: (fn: unknown) => fn,
+     negativeCapable,
+-    sizeLimits: { maxSide: 2048 },
++    sizeLimits: DEFAULT_SIZE_LIMITS,
+     MIN_DIM: 256,
+-    restorableSize: (width: number, height: number) => ({ width, height }),
++    recipeForm,
+     matchAspect: () => ({ key: "1:1", portrait: false }),
+     restoreInputsNote: () => null,
+     CONDITIONED_WORKFLOW_INPUTS: {},
+diff --git a/studio/frontend/tests/image-restore-settings-size.test.ts b/studio/frontend/tests/image-restore-settings-size.test.ts
+index 253cfcfe8f8..6032f049be9 100644
+--- a/studio/frontend/tests/image-restore-settings-size.test.ts
++++ b/studio/frontend/tests/image-restore-settings-size.test.ts
+@@ -6,12 +6,15 @@
+ import assert from "node:assert/strict";
+ import test from "node:test";
+ 
++import type { GalleryImage } from "../src/features/images/api.ts";
+ import {
++  DEFAULT_SIZE_LIMITS,
+   MAX_DIM,
+   MIN_DIM,
+   restorableSize,
+   snapDim,
+ } from "../src/features/images/image-size.ts";
++import { recipeForm } from "../src/features/images/lib/recipe-form.ts";
+ 
+ import { readSrc } from "./helpers/kit.ts";
+ 
+@@ -83,14 +86,9 @@ const restoreSettingsBody = () => {
+ 
+ test("restoreSettings puts the record through restorableSize", () => {
+   const body = restoreSettingsBody();
+-  assert.match(
+-    body,
+-    /restorableSize\(base\.width, base\.height, image\.workflow, limits\)/,
+-  );
+-  assert.match(
+-    body,
+-    /const base = hiresBaseSize\(image\) \?\? xyGridCellSize\(image\) \?\? \{ width: image\.width, height: image\.height \}/,
+-  );
++  assert.match(body, /const shown = recipeForm\(image, limits, status\?\.hires\);/);
++  const image = { width: 4032, height: 3024, workflow: "txt2img" } as GalleryImage;
++  assert.deepEqual(recipeForm(image, DEFAULT_SIZE_LIMITS, null).size, restorableSize(4032, 3024, "txt2img"));
+   assert.doesNotMatch(
+     body,
+     /setWidth\(image\.width\)|setHeight\(image\.height\)/,
+diff --git a/studio/frontend/tests/images-xy-api.test.ts b/studio/frontend/tests/images-xy-api.test.ts
+index c70806026cd..d2545baa5e4 100644
+--- a/studio/frontend/tests/images-xy-api.test.ts
++++ b/studio/frontend/tests/images-xy-api.test.ts
+@@ -6,8 +6,10 @@ import { readFileSync } from "node:fs";
+ import test from "node:test";
+ 
+ import { availableAxes, MAX_COMPARE_CELLS, type CompareContext } from "../src/features/images/compare/compare-axes.ts";
+-import { xyGridCellSize } from "../src/features/images/image-size.ts";
++import type { GalleryImage } from "../src/features/images/api.ts";
++import { DEFAULT_SIZE_LIMITS, xyGridCellSize } from "../src/features/images/image-size.ts";
+ import { recipeSettings, unknownRecipeKeys } from "../src/features/images/lib/image-metadata.ts";
++import { recipeForm } from "../src/features/images/lib/recipe-form.ts";
+ import { readSrc } from "./helpers/kit.ts";
+ 
+ const backend = readFileSync(new URL("../../backend/models/inference.py", import.meta.url), "utf8");
+@@ -56,7 +58,8 @@ test("reusing a server grid's recipe restores the cell size, not the grid's pixe
+   assert.deepEqual(xyGridCellSize({ xy_grid: { cell_width: 768, cell_height: 512 } }), { width: 768, height: 512 });
+   assert.equal(xyGridCellSize({ xy_grid: null }), null);
+   assert.equal(xyGridCellSize({}), null);
+-  assert.match(readSrc("features/images/images-page.tsx"), /hiresBaseSize\(image\) \?\? xyGridCellSize\(image\) \?\?/);
++  const grid = { width: 1536, height: 1024, xy_grid: { cell_width: 768, cell_height: 512 } } as GalleryImage;
++  assert.deepEqual(recipeForm(grid, DEFAULT_SIZE_LIMITS, null).size, { width: 768, height: 512 });
+   const dropped = { prompt: "a fox", width: 2880, height: 2441, xy_grid: { cell_width: 768, cell_height: 768, cells: [] } };
+   const settings = recipeSettings(dropped, { width: 1024, height: 1024, steps: 8, guidance: 1 });
+   assert.deepEqual([settings.width, settings.height], [768, 768]);
+diff --git a/studio/frontend/tests/restored-recipe-keeps-steps.test.ts b/studio/frontend/tests/restored-recipe-keeps-steps.test.ts
+index c835db11cb3..1c9f5c1a5fa 100644
+--- a/studio/frontend/tests/restored-recipe-keeps-steps.test.ts
++++ b/studio/frontend/tests/restored-recipe-keeps-steps.test.ts
+@@ -6,8 +6,13 @@
+ import assert from "node:assert/strict";
+ import test from "node:test";
+ 
++import { seedMatchResolution, seedReferenceResolution } from "../src/features/images/edit-conditioning.ts";
+ import * as imageDefaults from "../src/features/images/image-generation-defaults.ts";
++import { DEFAULT_SIZE_LIMITS, fitSize, sizeLimitsFrom } from "../src/features/images/image-size.ts";
+ import { loraPresetRecipe, pickRecipe } from "../src/features/images/lib/lora-preset.ts";
++import { overrideAfterFamilyChange, promptUpsamplerCapability } from "../src/features/images/lib/prompt-enhance.ts";
++import { recipeForm } from "../src/features/images/lib/recipe-form.ts";
++import { EMPTY_SHIFT, shiftFromRecipe } from "../src/features/images/lib/shift-choice.ts";
+ import { shouldApplyModelDefaults } from "../src/features/generation-presets/preset-policy.ts";
+ import { keptNumFrames, videoDurationOptions, videoFpsOptions } from "../src/features/video/video-fps.ts";
+ import { reseedAction } from "../src/lib/failed-load-reseed.ts";
+@@ -22,7 +27,9 @@ import ts from "./helpers/typescript.mjs";
+ type Scope = Record<string, any>;
+ 
+ /** Runs the page's own declarations; a setter the scope lacks stores its value in it. */
+-function openPage(path: string, declared: RegExp, effects: Record<string, string>, known: Scope): Scope {
++function openPage(
++  path: string, declared: RegExp, effects: Record<string, string>, known: Scope, rendered: string[] = [],
++): Scope {
+   const tree = ts.createSourceFile(path, readSrc(path), ts.ScriptTarget.Latest, true, ts.ScriptKind.TSX);
+   const code: string[] = [];
+   const found: string[] = [];
+@@ -30,6 +37,8 @@ function openPage(path: string, declared: RegExp, effects: Record<string, string
+     if (ts.isVariableDeclaration(node) && ts.isIdentifier(node.name) && declared.test(node.name.text)) {
+       code.push(`const ${node.getText(tree)};`);
+       found.push(node.name.text);
++    } else if (ts.isIfStatement(node) && rendered.includes(node.expression.getText(tree))) {
++      code.push(node.getText(tree));
+     } else if (ts.isCallExpression(node) && node.expression.getText(tree) === "useEffect") {
+       const name = Object.keys(effects).find((key) => node.getText(tree).includes(effects[key]!));
+       if (name) {
+@@ -100,9 +109,12 @@ function images() {
+     imageFormClaimId: claims.claimId,
+     isWorkflowEnabled: () => true,
+     recipeWorkflowTab: () => "create",
+-    restorableSize: (width: number, height: number) => ({ width, height }),
+-    hiresBaseSize: () => null,
+-    xyGridCellSize: () => null,
++    recipeForm,
++    sizeLimits: DEFAULT_SIZE_LIMITS,
++    sizeLimitsFrom,
++    fitSize,
++    promptUpsamplerCapability,
++    formSize: { get current() { return { width: form.width, height: form.height }; } },
+     fastCfgEndFromRecipe: () => null,
+     matchAspect: () => ({ key: "1:1", portrait: false }),
+     restoredDetailer: () => ({ enabled: false }),
+@@ -137,7 +149,7 @@ function images() {
+   Object.assign(form, restoredPrecisionOver(form));
+   const page = openPage(
+     "features/images/images-page.tsx",
+-    /^(restoredRecipe|pickDefaults|heldLoraRecipe|pickRecipeSuperseded|revertPick|applyImagePresetParams|applyImageModelDefaults|restoreSettings|pollLoadProgress|prevLoraFamilyRef|bakedLorasFor|currentLoadAdvanced)$/,
++    /^(restoredRecipe|pickDefaults|samplerKeyOf|setStatusIfNewest|keepRestoredOn|heldLoraRecipe|pickRecipeSuperseded|revertPick|applyImagePresetParams|applyImageModelDefaults|restoreSettings|pollLoadProgress|prevLoraFamilyRef|bakedLorasFor|currentLoadAdvanced)$/,
+     { familyLanded: "prevLoraFamilyRef.current = fam", cutSteps: "setSteps(maxSteps)", otherModel: "[residentKey]", reseed: "handledFailedLoadReseed.current = failedLoadReseed" },
+     form,
+   );
+@@ -175,6 +187,18 @@ function images() {
+   };
+ }
+ 
++test("Images: Ideogram 4.6 restores Match Image 1, not a custom size with the same dimensions", () => {
++  const { form, restore } = images();
++  form.recipeWorkflowTab = () => "edit";
++  form.externalModelId = null;
++  form.sizeLimits = { maxSide: 6272, maxPixels: 4096 ** 2 };
++  const edit = { ...image, model: "ideogram-ai/Ideogram-4.6-dev", workflow: "edit", width: 768, height: 432 };
++  restore({ ...edit, edit_match_source: true });
++  assert.equal(form.editSizing, "source");
++  restore(edit);
++  assert.equal(form.editSizing, "custom");
++});
++
+ const RESTORED = { steps: 12, guidance: 5 };
+ 
+ test("Images: loading the restored picture's model keeps its steps and guidance", async () => {
+@@ -243,6 +267,79 @@ test("Images: the restored LoRAs outlive a model of another family being replace
+   }
+ });
+ 
++const OTHER = { repo_id: "org/other", family: "other", supports_prompt_upsampler: true, conditioning: { max_output_side: 2048, max_output_pixels: 2048 * 2048, reference_resolutions: [512, 1024] } };
++const OWN = { repo_id: SDXL, family: "own", supports_prompt_upsampler: true, conditioning: { dimension_multiple: 32, max_output_side: 2752, max_output_pixels: 2400 * 1792, reference_resolutions: [512, 1024, 2048] } };
++const BIG_EDIT = { ...image, workflow: "edit", width: 2752, height: 1536, reference_resolution: 2048, max_shift: 1.5 };
++
++/** What the form asks for once `next` is loaded over `before`; `change` is what the user set after the restore. */
++async function modelBound(next: Scope, before: Scope | null, change: Scope = {}) {
++  const { form, restore, pick, loaded } = images();
++  Object.assign(form, {
++    status: before && { loaded: true, ...before },
++    sizeLimits: sizeLimitsFrom(before?.conditioning),
++    shiftFromRecipe,
++    recipeWorkflowTab: () => "edit",
++    enhanceRestoreFor: () => ({ prompt: "", enhance: false }),
++    seedReferenceResolution,
++    seedMatchResolution,
++    overrideAfterFamilyChange,
++    EMPTY_SHIFT,
++    keepReferenceDetail: false,
++    seededBuild: null,
++    shiftState: { key: "", value: EMPTY_SHIFT },
++  });
++  const page = () => {
++    form.enhanceFamilyKey = form.status?.family ?? "";
++    form.enhanceTrackKey = form.enhanceFamilyKey;
++    return openPage(
++      "features/images/images-page.tsx",
++      /^(buildKey|samplerKeyOf|samplerModelKey|shiftValue|setShiftValue|setEnhanceOverride)$/,
++      { familyChanged: "overrideAfterFamilyChange(prev, enhanceTrackKey)" },
++      form,
++      ["buildKey !== seededBuild", "keepReferenceDetail"],
++    );
++  };
++  const start = page();
++  Object.assign(form, { setShiftValue: start.setShiftValue, setEnhanceOverride: start.setEnhanceOverride });
++  restore(BIG_EDIT);
++  if (change.maxShift) form.setShiftValue({ ...EMPTY_SHIFT, maxShift: change.maxShift });
++  Object.assign(form, change.form);
++  pick(next.repo_id);
++  await loaded(next);
++  const now = page();
++  now.familyChanged();
++  return {
++    size: `${form.width}x${form.height}`,
++    sizing: form.editSizing,
++    maxShift: now.shiftValue.maxShift,
++    enhance: form.enhanceOverrideState?.on ?? null,
++    detail: form.referenceResolution,
++  };
++}
++
++test("Images: what was fitted to the model loaded before comes back with the restored picture's own model", async () => {
++  const kept = { size: "2752x1536", sizing: "custom", maxShift: "1.5", enhance: false, detail: 2048 };
++  assert.deepEqual(await modelBound(OWN, OTHER), kept);
++  assert.deepEqual(await modelBound(OWN, null), kept);
++});
++
++test("Images: a value changed after the restore stays, and what the model cannot do stays out", async () => {
++  const form = { width: 1024, height: 768, referenceResolution: 512 };
++  assert.deepEqual(await modelBound(OWN, OTHER, { maxShift: "1.7", form }), {
++    size: "1024x768", sizing: "custom", maxShift: "1.7", enhance: false, detail: 512,
++  });
++  const small = { ...OWN, conditioning: { ...OTHER.conditioning, reference_resolutions: [1024] } };
++  assert.deepEqual(await modelBound(small, OTHER), {
++    size: "2048x1136", sizing: "source", maxShift: "1.5", enhance: false, detail: 1024,
++  });
++});
++
++test("Images: a third model takes its own values, not the restored ones", async () => {
++  const third = { ...OWN, repo_id: "org/third", family: "third" };
++  const { maxShift, enhance, detail } = await modelBound(third, OTHER);
++  assert.deepEqual({ maxShift, enhance, detail }, { maxShift: "", enhance: null, detail: 1024 });
++});
++
+ test("Images: a local GGUF picked by its full path keeps the restored recipe, its neighbour does not", () => {
+   const local = { ...image, model: "/models", model_kind: "gguf", gguf_filename: "sdxl-mine.gguf" };
+   const { restore, pick } = images();
+@@ -295,8 +392,6 @@ function restoredOverOther(status: Scope | null) {
+   const saved: string[] = [];
+   Object.assign(form, {
+     status,
+-    sizeLimits: { maxSide: 2048 },
+-    sizeLimitsFrom: () => ({ maxSide: 2048 }),
+     splitComponentFileList: () => [],
+     vaeFile: "",
+     selectedGpu: "auto",
+@@ -475,7 +570,7 @@ function video() {
+   Object.assign(form, restoredPrecisionOver(form));
+   const page = openPage(
+     "features/video/video-page.tsx",
+-    /^(restoredClip|pickRecipeSuperseded|revertPick|applyVideoModelDefaults|restoreSettings|loadControlsRef|currentLoadAdvanced)$/,
++    /^(restoredClip|restoredClipLanded|pickRecipeSuperseded|revertPick|applyVideoModelDefaults|restoreSettings|loadControlsRef|currentLoadAdvanced)$/,
+     { familyLanded: "prevFamilyRef.current = loadedFamily", modelLanded: "prevLoadedModelRef.current = loadedModelKey", reseed: "handledFailedLoadReseed.current = failedLoadReseed" },
+     form,
+   );
+@@ -550,6 +645,17 @@ test("Video: a clip restored while its model is loading keeps its recipe too", (
+   assert.deepEqual([form.steps, form.guidance], [50, 5], "a pick after the load is a new one");
+ });
+ 
++test("Video: a clip keeps its recipe when another window loads its model", () => {
++  for (const resident of [LTX, null]) {
++    const { form, land, restore, values } = video();
++    if (resident) land("ltx", resident);
++    restore(clip);
++    land(clip.model, WAN);
++    assert.deepEqual(values(), CLIP);
++    assert.equal(form.flowShift, WAN.flow_shift);
++  }
++});
++
+ test("Video: choosing the restored clip's model again while it downloads keeps the recipe", () => {
+   const { land, restore, pick, values } = video();
+   restore(clip);
