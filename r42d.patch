@@ -1,0 +1,1117 @@
+diff --git a/studio/backend/core/inference/transcript_gallery.py b/studio/backend/core/inference/transcript_gallery.py
+index 9f97f448c70..9863cd96b60 100644
+--- a/studio/backend/core/inference/transcript_gallery.py
++++ b/studio/backend/core/inference/transcript_gallery.py
+@@ -14,6 +14,7 @@ import sys
+ import threading
+ import uuid
+ from collections import OrderedDict
++from collections.abc import Iterable
+ from datetime import datetime, timezone
+ from pathlib import Path
+ 
+@@ -468,13 +469,16 @@ def delete(transcript_id: str) -> bool:
+     return True
+ 
+ 
+-def clear() -> int:
++def clear(ids: Iterable[str] | None = None) -> int:
+     directory = gallery_dir()
++    listed = None if ids is None else set(ids)
+     with gallery_flags.exclusive(directory, require_file_lock = True):
+         flags = gallery_flags.read_trusted(directory)
+         removed = []
+         recordings = set()
+         for path in directory.glob("*.json"):
++            if listed is not None and path.stem not in listed:
++                continue
+             if not gallery_flags.on_shelf(flags, path.stem, False):
+                 continue
+             record = _read(directory, path.stem)
+diff --git a/studio/backend/routes/chat_history.py b/studio/backend/routes/chat_history.py
+index faacaad521d..5afe77cfec7 100644
+--- a/studio/backend/routes/chat_history.py
++++ b/studio/backend/routes/chat_history.py
+@@ -60,6 +60,7 @@ from storage.studio_db import (
+     ChatMessageConflictError,
+     ChatMessageProtectedError,
+     ChatMessagesMissingError,
++    ChatNotArchivedError,
+     ChatThreadDeletedError,
+     ChatThreadPreconditionFailed,
+     CorruptSettingsError,
+@@ -654,6 +655,8 @@ class ChatMessageSyncRequest(BaseModel):
+ class ChatDeleteRequest(BaseModel):
+     ids: list[str]
+     delete_files: bool = False
++    # Refuse with 409 when another window took one of the chats out of the archive.
++    archived_only: bool = False
+ 
+ 
+ class ChatClearRequest(BaseModel):
+@@ -1314,10 +1317,16 @@ async def delete_threads(
+     # Before the rows go, so a thread id that comes back in the gap is cut here.
+     cutoff = _archive_cutoff()
+     files = await run_in_threadpool(chat_attachment_files, payload.ids)
+-    deleted_research_run_ids, deleted_chat_run_ids = await run_in_threadpool(
+-        delete_chat_threads_with_active_runs,
+-        payload.ids,
+-    )
++    try:
++        deleted_research_run_ids, deleted_chat_run_ids = await run_in_threadpool(
++            delete_chat_threads_with_active_runs,
++            payload.ids,
++            archived_only = payload.archived_only,
++        )
++    except ChatNotArchivedError as exc:
++        raise HTTPException(
++            status_code = 409, detail = {"code": "chat_not_archived", "message": str(exc)}
++        ) from exc
+     _cancel_research_runs(request, deleted_research_run_ids)
+     _cancel_chat_generation_runs(request, deleted_chat_run_ids)
+     _cancel_active_generations(payload.ids)
+diff --git a/studio/backend/routes/gallery_delete.py b/studio/backend/routes/gallery_delete.py
+new file mode 100644
+index 00000000000..74e925f6146
+--- /dev/null
++++ b/studio/backend/routes/gallery_delete.py
+@@ -0,0 +1,32 @@
++# SPDX-License-Identifier: AGPL-3.0-only
++# Copyright 2026-present the Unsloth AI Inc. team. All rights reserved. See /studio/LICENSE.AGPL-3.0
++
++from types import ModuleType
++
++from fastapi import HTTPException
++
++from core.inference import gallery_flags
++
++
++def delete_gallery_item(
++    gallery: ModuleType, item_id: str, archived_only: bool, missing: str
++) -> bool:
++    """With archived_only, an item another window took out of the archive stays; False then."""
++    if not archived_only:
++        deleted = gallery.delete(item_id)
++    else:
++        directory = gallery.gallery_dir()
++        try:
++            # Restore takes the same lock. All windows share this process, so a disk without file locks is fine.
++            with gallery_flags.exclusive(directory):
++                flags = gallery_flags.read_trusted(directory)
++                if not gallery_flags.on_shelf(flags, item_id, True):
++                    return False
++                deleted = gallery.delete(item_id)
++        except gallery_flags.FlagsUnavailable as exc:
++            raise HTTPException(
++                status_code = 503, detail = "Could not check the archive. This file was not deleted."
++            ) from exc
++    if not deleted:
++        raise HTTPException(status_code = 404, detail = missing)
++    return True
+diff --git a/studio/backend/routes/inference.py b/studio/backend/routes/inference.py
+index 213807f8429..7dc4f2825b6 100644
+--- a/studio/backend/routes/inference.py
++++ b/studio/backend/routes/inference.py
+@@ -61993,13 +61993,18 @@ async def update_gallery_image_flags(
+ 
+ 
+ @studio_router.delete("/images/gallery/{image_id}")
+-async def delete_gallery_image(image_id: str, current_subject: str = Depends(get_current_subject)):
++async def delete_gallery_image(
++    image_id: str,
++    current_subject: str = Depends(get_current_subject),
++    archived_only: bool = False,
++):
+     from core.inference import image_gallery
++    from routes.gallery_delete import delete_gallery_item
+ 
+-    deleted = await asyncio.to_thread(image_gallery.delete, image_id)
+-    if not deleted:
+-        raise HTTPException(status_code = 404, detail = "Image not found.")
+-    return {"deleted": True}
++    deleted = await asyncio.to_thread(
++        delete_gallery_item, image_gallery, image_id, archived_only, "Image not found."
++    )
++    return {"deleted": deleted}
+ 
+ 
+ @studio_router.delete("/images/gallery")
+@@ -62232,13 +62237,18 @@ async def add_gallery_audio_to_project(
+ 
+ 
+ @studio_router.delete("/audio/gallery/{audio_id}")
+-async def delete_gallery_audio(audio_id: str, current_subject: str = Depends(get_current_subject)):
++async def delete_gallery_audio(
++    audio_id: str,
++    current_subject: str = Depends(get_current_subject),
++    archived_only: bool = False,
++):
+     from core.inference import audio_gallery
++    from routes.gallery_delete import delete_gallery_item
+ 
+-    deleted = await asyncio.to_thread(audio_gallery.delete, audio_id)
+-    if not deleted:
+-        raise HTTPException(status_code = 404, detail = "Audio not found.")
+-    return {"deleted": True}
++    deleted = await asyncio.to_thread(
++        delete_gallery_item, audio_gallery, audio_id, archived_only, "Audio not found."
++    )
++    return {"deleted": deleted}
+ 
+ 
+ @studio_router.delete("/audio/gallery/group/{group_id}")
+@@ -62655,21 +62665,40 @@ async def archive_gallery_transcript(
+ 
+ @studio_router.delete("/audio/transcripts/{transcript_id}")
+ async def delete_gallery_transcript(
+-    transcript_id: str, current_subject: str = Depends(get_current_subject)
++    transcript_id: str,
++    current_subject: str = Depends(get_current_subject),
++    archived_only: bool = False,
+ ):
+     from core.inference import transcript_gallery
+-    if not await asyncio.to_thread(transcript_gallery.delete, transcript_id):
+-        raise HTTPException(status_code = 404, detail = "Transcript not found.")
+-    return {"deleted": True}
++    from routes.gallery_delete import delete_gallery_item
++
++    deleted = await asyncio.to_thread(
++        delete_gallery_item,
++        transcript_gallery,
++        transcript_id,
++        archived_only,
++        "Transcript not found.",
++    )
++    return {"deleted": deleted}
++
++
++class TranscriptClearRequest(BaseModel):
++    ids: list[str] = Field(max_length = 200_000)
+ 
+ 
+ @studio_router.delete("/audio/transcripts")
+-async def clear_gallery_transcripts(current_subject: str = Depends(get_current_subject)):
++async def clear_gallery_transcripts(
++    payload: Optional[TranscriptClearRequest] = None,
++    current_subject: str = Depends(get_current_subject),
++):
++    """With ids, only those: the list on screen can be older than the history."""
+     from core.inference import transcript_gallery
+     from core.inference.gallery_flags import FlagsUnavailable
+ 
+     try:
+-        removed = await asyncio.to_thread(transcript_gallery.clear)
++        removed = await asyncio.to_thread(
++            transcript_gallery.clear, None if payload is None else payload.ids
++        )
+     except FlagsUnavailable as exc:
+         logger.warning("transcript_gallery.clear_blocked: %s", exc)
+         raise HTTPException(
+diff --git a/studio/backend/routes/settings.py b/studio/backend/routes/settings.py
+index def85b574c0..1d3aa2c558d 100644
+--- a/studio/backend/routes/settings.py
++++ b/studio/backend/routes/settings.py
+@@ -6357,11 +6357,18 @@ def delete_translate_history_entry_settings(
+     return _translate_history_response(remove_translate_history(entry_id))
+ 
+ 
++class TranslateHistoryClearPayload(BaseModel):
++    ids: list[str] = Field(max_length = 10_000)
++
++
+ @_account_settings_router.delete("/translate-history", response_model = TranslateHistoryResponse)
+ def clear_translate_history_settings(
++    payload: Optional[TranslateHistoryClearPayload] = None,
+     current_subject: str = Depends(get_current_subject),
+ ) -> TranslateHistoryResponse:
+-    return _translate_history_response(clear_translate_history())
++    return _translate_history_response(
++        clear_translate_history(None if payload is None else payload.ids)
++    )
+ 
+ 
+ class DebugLogSourceModel(BaseModel):
+diff --git a/studio/backend/routes/video.py b/studio/backend/routes/video.py
+index fc7fea76d61..e0f568a8bf2 100644
+--- a/studio/backend/routes/video.py
++++ b/studio/backend/routes/video.py
+@@ -2144,16 +2144,22 @@ async def update_gallery_video_flags(
+ 
+ 
+ @router.delete("/video/gallery/{video_id}")
+-async def delete_gallery_video(video_id: str, current_subject: str = Depends(get_current_subject)):
++async def delete_gallery_video(
++    video_id: str,
++    current_subject: str = Depends(get_current_subject),
++    archived_only: bool = False,
++):
+     from core.inference import video_gallery
++    from routes.gallery_delete import delete_gallery_item
+ 
+-    deleted = await asyncio.to_thread(video_gallery.delete, video_id)
+-    if not deleted:
+-        raise HTTPException(status_code = 404, detail = "Video not found.")
+-    _forget_terminal_video(video_id)
+-    if not await asyncio.to_thread(_forget_openai_job, video_id):
+-        raise HTTPException(status_code = 500, detail = "Could not delete the video job.")
+-    return {"deleted": True}
++    deleted = await asyncio.to_thread(
++        delete_gallery_item, video_gallery, video_id, archived_only, "Video not found."
++    )
++    if deleted:
++        _forget_terminal_video(video_id)
++        if not await asyncio.to_thread(_forget_openai_job, video_id):
++            raise HTTPException(status_code = 500, detail = "Could not delete the video job.")
++    return {"deleted": deleted}
+ 
+ 
+ @router.delete("/video/gallery")
+diff --git a/studio/backend/storage/studio_db.py b/studio/backend/storage/studio_db.py
+index ad9b21ad70f..beba1de7058 100644
+--- a/studio/backend/storage/studio_db.py
++++ b/studio/backend/storage/studio_db.py
+@@ -3899,12 +3899,25 @@ def delete_chat_threads_in(conn: sqlite3.Connection, ids: list[str]) -> tuple[li
+     return active_research_run_ids, active_chat_run_ids
+ 
+ 
+-def delete_chat_threads_with_active_runs(ids: list[str]) -> tuple[list[str], list[str]]:
++class ChatNotArchivedError(RuntimeError):
++    """An archived-only delete named a chat that is out of the archive; nothing was deleted."""
++
++
++def delete_chat_threads_with_active_runs(
++    ids: list[str], *, archived_only: bool = False
++) -> tuple[list[str], list[str]]:
+     if not ids:
+         return [], []
+     conn = get_connection(_CONTENDED_BUSY_TIMEOUT_SECONDS)
+     try:
+         conn.execute("BEGIN IMMEDIATE")
++        if archived_only and any(
++            conn.execute(
++                "SELECT 1 FROM chat_threads WHERE id = ? AND COALESCE(archived, 0) = 0", (id,)
++            ).fetchone()
++            for id in ids
++        ):
++            raise ChatNotArchivedError("This chat was taken out of the archive, so it was kept.")
+         active = delete_chat_threads_in(conn, ids)
+         _load_chat_pins_in_conn(conn, repair = True, remember_removed = True)
+         conn.commit()
+diff --git a/studio/backend/tests/test_archive_delete_all.py b/studio/backend/tests/test_archive_delete_all.py
+new file mode 100644
+index 00000000000..daeed7c75a3
+--- /dev/null
++++ b/studio/backend/tests/test_archive_delete_all.py
+@@ -0,0 +1,96 @@
++# SPDX-License-Identifier: AGPL-3.0-only
++# Copyright 2026-present the Unsloth AI Inc. team. All rights reserved. See /studio/LICENSE.AGPL-3.0
++
++"""Delete all in an archive window that is out of date keeps what another window restored."""
++
++import contextlib
++
++import pytest
++from fastapi import FastAPI
++from fastapi.testclient import TestClient
++from PIL import Image
++
++from auth.authentication import authenticated_via_api_key, get_current_subject
++from core.inference import audio_gallery, gallery_flags, image_gallery, transcript_gallery
++from routes import chat_history, inference
++from storage import studio_db
++
++
++@pytest.fixture
++def client(monkeypatch, tmp_path):
++    monkeypatch.setenv("UNSLOTH_STUDIO_HOME", str(tmp_path))
++    monkeypatch.setattr(studio_db, "_schema_ready", set())
++    app = FastAPI()
++    app.dependency_overrides[get_current_subject] = lambda: "unsloth"
++    app.dependency_overrides[authenticated_via_api_key] = lambda: False
++    app.include_router(inference.router, prefix = "/api/inference")
++    app.include_router(inference.studio_router, prefix = "/api/inference")
++    app.include_router(chat_history.router, prefix = "/api/chat")
++    return TestClient(app)
++
++
++def _picture():
++    meta = {"prompt": "p", "model": "m", "created_at": 1.0, "width": 8, "height": 8}
++    meta.update(steps = 1, guidance = 1.0, seed = 1)
++    return image_gallery.save(Image.new("RGB", (8, 8)), meta)
++
++
++def _clip():
++    meta = {"prompt": "p", "model": "m", "audio_type": "snac", "sample_rate": 24000}
++    meta.update(created_at = "2026-08-06T00:00:00Z", duration_s = 1.0)
++    return audio_gallery.save(b"RIFF\x24\x00\x00\x00WAVEfmt ", meta)
++
++
++def _transcript():
++    return transcript_gallery.save({"text": "t", "model": "m", "duration": 1.0}, "t")
++
++
++@pytest.mark.parametrize("file_locks", [True, False])
++@pytest.mark.parametrize(
++    "root,save,gallery",
++    [
++        ("images/gallery", _picture, image_gallery),
++        ("audio/gallery", _clip, audio_gallery),
++        ("audio/transcripts", _transcript, transcript_gallery),
++    ],
++)
++def test_a_restored_file_is_kept(client, monkeypatch, root, save, gallery, file_locks):
++    if not file_locks:
++        monkeypatch.setattr(gallery_flags, "_file_lock", lambda _: contextlib.nullcontext(False))
++    url = f"/api/inference/{root}/{save()['id']}"
++
++    def files():
++        return [p.name for p in gallery.gallery_dir().iterdir() if p.stem in url]
++
++    assert client.delete(url + "?archived_only=true").json() == {"deleted": False}
++    assert files()
++
++    assert client.patch(url, json = {"archived": True}).status_code == 200
++    assert client.delete(url + "?archived_only=true").json() == {"deleted": True}
++    assert not files()
++    assert client.delete(url).status_code == 404
++
++
++def test_a_file_is_kept_when_the_archive_cannot_be_read(client):
++    url = f"/api/inference/images/gallery/{_picture()['id']}"
++    assert client.patch(url, json = {"archived": True}).status_code == 200
++    (image_gallery.gallery_dir() / ".flags.json").write_text("{broken")
++    assert client.delete(url + "?archived_only=true").status_code == 503
++    assert client.get(url + "/file").status_code == 200
++
++
++def test_a_restored_chat_is_kept_with_every_chat_of_its_request(client):
++    for id, archived in (("a", True), ("b", False), ("c", True)):
++        thread = {"id": id, "title": id, "modelType": "base", "archived": archived, "createdAt": 1}
++        assert client.post("/api/chat/threads", json = thread).status_code == 200
++
++    def delete(*ids, **extra):
++        return client.request("DELETE", "/api/chat/threads", json = {"ids": ids, **extra})
++
++    kept = delete("a", "b", archived_only = True)
++    assert (kept.status_code, kept.json()["detail"]["code"]) == (409, "chat_not_archived")
++    assert all(studio_db.get_chat_thread(id) for id in "abc")
++    assert delete("a", "gone", archived_only = True).status_code == 200
++    assert studio_db.get_chat_thread("a") is None
++    assert delete("b").status_code == 200
++    assert studio_db.get_chat_thread("b") is None and studio_db.get_chat_thread("c")
+diff --git a/studio/backend/tests/test_device_sync_settings.py b/studio/backend/tests/test_device_sync_settings.py
+index a55efc3ce38..a4b26202e3a 100644
+--- a/studio/backend/tests/test_device_sync_settings.py
++++ b/studio/backend/tests/test_device_sync_settings.py
+@@ -426,6 +426,13 @@ def test_translate_history_import_merges_by_id_and_deletes_stay_deleted(client):
+     assert _ids(client.delete(_HISTORY)) == _ids(client.get(_HISTORY)) == []
+ 
+ 
++def test_translate_history_clear_keeps_what_another_window_added(client):
++    _add(client, "seen", 1)
++    _add(client, "new", 2)
++    kept = client.request("DELETE", _HISTORY, json = {"ids": ["seen", "gone"]})
++    assert _ids(kept) == _ids(client.get(_HISTORY)) == ["new"]
++
++
+ def test_translate_history_keeps_the_newest_entries_within_its_caps(client):
+     entries = [_translation(f"e{at}", at, source = str(at)) for at in range(sync_history.MAX_ENTRIES)]
+     _add(client, "new", 1000)
+diff --git a/studio/backend/tests/test_transcript_gallery.py b/studio/backend/tests/test_transcript_gallery.py
+index 32d8474fe74..1185acb287e 100644
+--- a/studio/backend/tests/test_transcript_gallery.py
++++ b/studio/backend/tests/test_transcript_gallery.py
+@@ -121,6 +121,16 @@ def test_account_roots_are_separate(monkeypatch, tmp_path):
+     assert gallery.get(account["id"]) is None
+ 
+ 
++def test_clear_with_ids_keeps_what_the_page_did_not_list():
++    listed, other, archived = save(), save(), save()
++    gallery.set_archived(archived["id"], True)
++    assert gallery.clear([listed["id"], archived["id"], "f" * 32]) == 1
++    assert [t["id"] for t in gallery.list_transcripts()["transcripts"]] == [other["id"]]
++    assert gallery.get(archived["id"])
++    assert gallery.clear([]) == 0
++    assert gallery.clear() == 1
++
++
+ def test_archive_and_delete_survive_a_filesystem_without_flock(monkeypatch):
+     """Archive and delete use the plain lock; require_file_lock would 500 on a mount without flock."""
+     import contextlib
+diff --git a/studio/backend/tests/test_video_routes.py b/studio/backend/tests/test_video_routes.py
+index 0173dbfa5c7..1f9dcf53f06 100644
+--- a/studio/backend/tests/test_video_routes.py
++++ b/studio/backend/tests/test_video_routes.py
+@@ -836,6 +836,22 @@ def test_serve_and_export_refuse_orphan_mp4(client, tmp_path):
+     assert client.get("/api/inference/video/gallery/recording/export?format=gif").status_code == 404
+ 
+ 
++def test_archive_delete_skips_a_video_restored_in_another_tab(client):
++    _shared_setup_1(client)
++    clip = _generate_and_wait(client, {"prompt": "keep me"})
++    url = f"/api/inference/video/gallery/{clip['id']}"
++    assert client.patch(url, json = {"archived": True}).status_code == 200
++    archive = client.get("/api/inference/video/gallery?archived=true").json()["videos"]
++    assert [v["id"] for v in archive] == [clip["id"]]
++    assert client.patch(url, json = {"archived": False}).status_code == 200
++
++    assert client.delete(url + "?archived_only=true").json() == {"deleted": False}
++    assert client.get(url + "/file").status_code == 200
++    assert client.patch(url, json = {"archived": True}).status_code == 200
++    assert client.delete(url + "?archived_only=true").json() == {"deleted": True}
++    assert client.get(url + "/file").status_code == 404
++
++
+ def test_delete_and_clear(client):
+     _shared_setup_1(client)
+     first = _generate_and_wait(client, {"prompt": "a"})
+diff --git a/studio/backend/utils/translate_history_settings.py b/studio/backend/utils/translate_history_settings.py
+index e9773509a3d..af47ad69dc0 100644
+--- a/studio/backend/utils/translate_history_settings.py
++++ b/studio/backend/utils/translate_history_settings.py
+@@ -69,5 +69,9 @@ def remove_translate_history(entry_id: str) -> list[dict]:
+     return _update(lambda entries: [e for e in entries if e["id"] != entry_id])
+ 
+ 
+-def clear_translate_history() -> list[dict]:
+-    return _update(lambda entries: [])
++def clear_translate_history(ids: Iterable[str] | None = None) -> list[dict]:
++    """With ids, only those: another window may have added entries since."""
++    if ids is None:
++        return _update(lambda entries: [])
++    listed = set(ids)
++    return _update(lambda entries: [e for e in entries if e["id"] not in listed])
+diff --git a/studio/frontend/src/features/audio/api.ts b/studio/frontend/src/features/audio/api.ts
+index 3435935026b..14c9a7610a3 100644
+--- a/studio/frontend/src/features/audio/api.ts
++++ b/studio/frontend/src/features/audio/api.ts
+@@ -235,9 +235,10 @@ export async function setAudioClipFlags(
+   return parseJson<AudioGalleryClip>(response);
+ }
+ 
+-export async function deleteAudioClip(id: string): Promise<void> {
++export async function deleteAudioClip(id: string, scope?: "archive"): Promise<void> {
++  const query = scope === "archive" ? "?archived_only=true" : "";
+   const response = await authFetch(
+-    `/api/inference/audio/gallery/${encodeURIComponent(id)}`,
++    `/api/inference/audio/gallery/${encodeURIComponent(id)}${query}`,
+     { method: "DELETE" },
+   );
+   if (!response.ok) throw new Error(await readFastApiError(response));
+@@ -312,13 +313,14 @@ export async function archiveTranscript(
+   );
+ }
+ 
++/** Ends an undoable delete: a transcript that was restored meanwhile stays. */
+ export async function deleteTranscript(
+-  id?: string,
++  id: string,
+   { keepalive = false }: { keepalive?: boolean } = {},
+ ): Promise<void> {
+   await parseJson(
+     await authFetch(
+-      `/api/inference/audio/transcripts${id ? `/${encodeURIComponent(id)}` : ""}`,
++      `/api/inference/audio/transcripts/${encodeURIComponent(id)}?archived_only=true`,
+       {
+         method: "DELETE",
+         keepalive,
+@@ -327,6 +329,16 @@ export async function deleteTranscript(
+   );
+ }
+ 
++export async function deleteTranscripts(ids: readonly string[]): Promise<void> {
++  await parseJson(
++    await authFetch("/api/inference/audio/transcripts", {
++      method: "DELETE",
++      headers: { "Content-Type": "application/json" },
++      body: JSON.stringify({ ids }),
++    }),
++  );
++}
++
+ /** The status tells an expired upload (404) from a refusal. */
+ export class AudioApiError extends Error {
+   readonly status: number;
+diff --git a/studio/frontend/src/features/audio/transcript-gallery.tsx b/studio/frontend/src/features/audio/transcript-gallery.tsx
+index a60e1f4b025..1acf6317c2f 100644
+--- a/studio/frontend/src/features/audio/transcript-gallery.tsx
++++ b/studio/frontend/src/features/audio/transcript-gallery.tsx
+@@ -43,7 +43,12 @@ import { downloadTranscript } from "./transcript-download";
+ import { copyToClipboard, copyToClipboardFrom } from "@/lib/copy-to-clipboard";
+ import { toast } from "@/lib/toast";
+ import { offerUndoDelete } from "@/lib/undoable-delete";
+-import { archiveTranscript, deleteTranscript, listTranscripts } from "./api";
++import {
++  archiveTranscript,
++  deleteTranscript,
++  deleteTranscripts,
++  listTranscripts,
++} from "./api";
+ import {
+   type ClipSendHandlers,
+   ClipSendToMenu,
+@@ -179,7 +184,7 @@ export function TranscriptGallery({
+   const [cursor, setCursor] = useState<string | null>(null);
+   const [loading, setLoading] = useState(true);
+   const [failed, setFailed] = useState(false);
+-  const [confirmingClear, setConfirmingClear] = useState(false);
++  const [clearing, setClearing] = useState<readonly string[] | null>(null);
+   const [copyLoad, setCopyLoad] = useState<CopyLoad | null>(null);
+   const [archivedIds, setArchivedIds] = useState<readonly string[]>([]);
+   const [menuOf, setMenuOf] = useState<string | null>(null);
+@@ -287,6 +292,23 @@ export function TranscriptGallery({
+       );
+     }
+   };
++  // The ids as listed now: what another window adds before the confirmation stays.
++  const askClear = async () => {
++    const ids = records.map(({ id }) => id);
++    try {
++      for (let before = cursor; before; ) {
++        const page = await listTranscripts(false, before, "", sort);
++        ids.push(...page.transcripts.map(({ id }) => id));
++        before = page.next_cursor;
++      }
++    } catch (error) {
++      toast.error(
++        error instanceof Error ? error.message : "Could not load transcripts.",
++      );
++      return;
++    }
++    setClearing([...new Set(ids)]);
++  };
+   const remove = async (record: TranscriptRecord) => {
+     const back = async () => {
+       if (!record.archived) await archiveTranscript(record.id, false);
+@@ -394,7 +416,7 @@ export function TranscriptGallery({
+       loading={loading}
+       archived={archived}
+       byDay={sort.by === "updated"}
+-      onClear={!archived && !query.trim() && records.length > 0 ? () => setConfirmingClear(true) : null}
++      onClear={!archived && !query.trim() && records.length > 0 ? () => void askClear() : null}
+       onMore={cursor ? () => void loadMore() : null}
+       onOpen={(record) => {
+         if (canSelect()) onSelect(record);
+@@ -407,7 +429,7 @@ export function TranscriptGallery({
+     <div className="contents">
+       {topRow}
+       {rows}
+-      <AlertDialog open={active && confirmingClear} onOpenChange={setConfirmingClear}>
++      <AlertDialog open={active && clearing !== null} onOpenChange={(open) => !open && setClearing(null)}>
+         <AlertDialogContent size="sm">
+           <AlertDialogHeader>
+             <AlertDialogTitle>Delete all transcripts?</AlertDialogTitle>
+@@ -420,7 +442,7 @@ export function TranscriptGallery({
+             <AlertDialogCancel>Cancel</AlertDialogCancel>
+             <AlertDialogAction
+               variant="destructive"
+-              onClick={() => void mutate(() => deleteTranscript(), null)}
++              onClick={() => clearing && void mutate(() => deleteTranscripts(clearing), [...clearing])}
+             >
+               Delete all
+             </AlertDialogAction>
+diff --git a/studio/frontend/src/features/chat/api/chat-api.ts b/studio/frontend/src/features/chat/api/chat-api.ts
+index b7cdb614921..3ade1cc375d 100644
+--- a/studio/frontend/src/features/chat/api/chat-api.ts
++++ b/studio/frontend/src/features/chat/api/chat-api.ts
+@@ -406,6 +406,11 @@ export class LoadModelError extends Error {
+   }
+ }
+ 
++/** Another window took the chat out of the archive, so an archived-only delete left it alone. */
++export const isChatNotArchived = (error: unknown): boolean =>
++  error instanceof LoadModelError &&
++  (error.detail as { code?: unknown } | null)?.code === "chat_not_archived";
++
+ /** Only the two padded routes may pass `paddedLabel`: elsewhere truncation is valid. */
+ async function parseJsonOrThrow<T>(
+   response: Response,
+@@ -1444,7 +1449,7 @@ export async function getThreadForkCounts(
+ /** Returns thread ids whose sandbox still holds files. */
+ export async function deleteChatThreads(
+   threadIds: string[],
+-  args: { deleteFiles?: boolean } = {},
++  args: { deleteFiles?: boolean; archivedOnly?: boolean } = {},
+ ): Promise<string[]> {
+   if (threadIds.length === 0) return [];
+   const response = await threadWriteFetch(
+@@ -1452,7 +1457,11 @@ export async function deleteChatThreads(
+     {
+       method: "DELETE",
+       headers: { "Content-Type": "application/json" },
+-      body: JSON.stringify({ ids: threadIds, delete_files: !!args.deleteFiles }),
++      body: JSON.stringify({
++        ids: threadIds,
++        delete_files: !!args.deleteFiles,
++        archived_only: !!args.archivedOnly,
++      }),
+     },
+     threadIds,
+   );
+diff --git a/studio/frontend/src/features/chat/hooks/use-chat-sidebar-items.ts b/studio/frontend/src/features/chat/hooks/use-chat-sidebar-items.ts
+index 11e080f18bc..ef73d1f877f 100644
+--- a/studio/frontend/src/features/chat/hooks/use-chat-sidebar-items.ts
++++ b/studio/frontend/src/features/chat/hooks/use-chat-sidebar-items.ts
+@@ -5,6 +5,7 @@ import { useEffect, useState } from "react";
+ import { keepUnchanged } from "@/lib/keep-unchanged";
+ import {
+   CHAT_HISTORY_UPDATED_EVENT,
++  isChatNotArchived,
+   notifyChatHistoryUpdated,
+ } from "../api/chat-api";
+ import { useBookmarkedTurnsStore } from "../stores/bookmarked-turns-store";
+@@ -381,7 +382,7 @@ export async function deleteChatItems(
+   items: SidebarItem[],
+   activeId: string | undefined,
+   onSelect: (view: { mode: "single"; newThreadNonce: string }) => void,
+-  args: { deleteFiles?: boolean } = {},
++  args: { deleteFiles?: boolean; archivedOnly?: boolean } = {},
+ ) {
+   const threadIds = await collectItemThreadIds(items);
+ 
+@@ -432,3 +433,22 @@ export async function deleteChatItem(
+ ) {
+   return deleteChatItems([item], activeId, onSelect, args);
+ }
++
++/** Deletes chats listed as archived. One that another window took out of the archive stays; returns the deleted ones. */
++export async function deleteArchivedChatItems(
++  items: SidebarItem[],
++  activeId: string | undefined,
++  onSelect: (view: { mode: "single"; newThreadNonce: string }) => void,
++  args: { deleteFiles?: boolean } = {},
++): Promise<SidebarItem[]> {
++  const deleted: SidebarItem[] = [];
++  for (const item of items) {
++    try {
++      await deleteChatItems([item], activeId, onSelect, { ...args, archivedOnly: true });
++      deleted.push(item);
++    } catch (error) {
++      if (!isChatNotArchived(error)) throw error;
++    }
++  }
++  return deleted;
++}
+diff --git a/studio/frontend/src/features/chat/index.ts b/studio/frontend/src/features/chat/index.ts
+index 5159aae6702..b7ccbb1d078 100644
+--- a/studio/frontend/src/features/chat/index.ts
++++ b/studio/frontend/src/features/chat/index.ts
+@@ -694,6 +694,7 @@ export {
+   archiveAllChatItems,
+   archiveChatItem,
+   archiveChatItems,
++  deleteArchivedChatItems,
+   deleteChatItem,
+   deleteChatItems,
+   renameChatItem,
+diff --git a/studio/frontend/src/features/chat/utils/chat-history-storage.ts b/studio/frontend/src/features/chat/utils/chat-history-storage.ts
+index 382bceb113f..7b2cb4b53b6 100644
+--- a/studio/frontend/src/features/chat/utils/chat-history-storage.ts
++++ b/studio/frontend/src/features/chat/utils/chat-history-storage.ts
+@@ -1277,7 +1277,7 @@ export async function listStoredChatMessagesMany(
+ 
+ export async function deleteStoredChatThreads(
+   idsToDelete: string[],
+-  args: { deleteFiles?: boolean } = {},
++  args: { deleteFiles?: boolean; archivedOnly?: boolean } = {},
+ ): Promise<string[]> {
+   // Incognito ids still name sandboxes: send all ids for file cleanup.
+   idsToDelete = Array.from(new Set(idsToDelete));
+diff --git a/studio/frontend/src/features/create/wall-actions.ts b/studio/frontend/src/features/create/wall-actions.ts
+index bd6f87f568a..3299d35cc06 100644
+--- a/studio/frontend/src/features/create/wall-actions.ts
++++ b/studio/frontend/src/features/create/wall-actions.ts
+@@ -108,6 +108,10 @@ const setArchived = (
+ 
+ const idsOf = (items: readonly LibraryItem[]) => items.map(({ id }) => id);
+ 
++// Even a just-refreshed library can miss a restore in another tab.
++const removeArchived = (id: string, keepalive = false) =>
++  send(id, "DELETE", { suffix: "?archived_only=true", keepalive, mayBeGone: true });
++
+ // Deletes unconfirmed at page close: the browser can drop the last requests, leaving those pictures archived.
+ const UNFINISHED_KEY = "unsloth_create_unfinished_deletes";
+ 
+@@ -136,9 +140,7 @@ export async function finishDeletes() {
+     items.filter(({ archived }) => archived).map(({ id }) => id),
+   );
+   const doomed = unfinished.filter((id) => archive.has(id));
+-  const results = await settleEach(doomed, (id) =>
+-    send(id, "DELETE", { mayBeGone: true }),
+-  );
++  const results = await settleEach(doomed, (id) => removeArchived(id));
+   keepUnfinished(doomed.filter((_, i) => results[i].status === "rejected"));
+   if (doomed.length > 0) announce(doomed, true);
+ }
+@@ -164,8 +166,7 @@ export async function deleteFromWall(items: readonly LibraryItem[]) {
+             .map(({ id }) => id),
+         );
+         const doomed = gone.filter((id) => !kept.has(id));
+-        const remove = (id: string) =>
+-          send(id, "DELETE", { keepalive: leaving, mayBeGone: true });
++        const remove = (id: string) => removeArchived(id, leaving);
+         if (leaving) {
+           keepUnfinished([...readUnfinished(), ...doomed]);
+           await Promise.all(doomed.map(remove));
+diff --git a/studio/frontend/src/features/images/api.ts b/studio/frontend/src/features/images/api.ts
+index a2b3d78be78..06f38086c25 100644
+--- a/studio/frontend/src/features/images/api.ts
++++ b/studio/frontend/src/features/images/api.ts
+@@ -777,8 +777,16 @@ export async function setGalleryImageFlags(
+   );
+ }
+ 
+-export async function deleteGalleryImage(id: string, keepalive = false): Promise<void> {
+-  const res = await authFetch(`/api/inference/images/gallery/${id}`, { method: "DELETE", keepalive });
++export async function deleteGalleryImage(
++  id: string,
++  keepalive = false,
++  scope?: "archive",
++): Promise<void> {
++  const query = scope === "archive" ? "?archived_only=true" : "";
++  const res = await authFetch(
++    `/api/inference/images/gallery/${id}${query}`,
++    { method: "DELETE", keepalive },
++  );
+   if (!res.ok && res.status !== 404) throw new Error(await readFastApiError(res));
+ }
+ 
+diff --git a/studio/frontend/src/features/library/chats/chats-library.tsx b/studio/frontend/src/features/library/chats/chats-library.tsx
+index efbc0f29206..08294f763d4 100644
+--- a/studio/frontend/src/features/library/chats/chats-library.tsx
++++ b/studio/frontend/src/features/library/chats/chats-library.tsx
+@@ -28,6 +28,7 @@ import {
+   type SidebarItem,
+   archiveChatItems,
+   compareModelDisplayName,
++  deleteArchivedChatItems,
+   deleteChatItems,
+   deleteChatProject,
+   exportThreads,
+@@ -779,14 +780,17 @@ export function ChatsLibrary({
+     if (target.kind === "chats") {
+       await run(
+         async () => {
+-          await deleteChatItems(target.chats, activeChatId(), () => {}, {
+-            deleteFiles: target.deleteFiles,
+-          });
+-          const ids = target.chats.map((chat) => chat.id);
++          const args = { deleteFiles: target.deleteFiles };
++          let { chats } = target;
++          if (archived)
++            chats = await deleteArchivedChatItems(chats, activeChatId(), () => {}, args);
++          else await deleteChatItems(chats, activeChatId(), () => {}, args);
++          const ids = chats.map((chat) => chat.id);
+           setFavoriteChats(ids, false);
+           setPinned(ids, false);
++          toast.success(t("settings.data.library.deletedChats", { count: ids.length }));
+         },
+-        t("settings.data.library.deletedChats", { count: target.chats.length }),
++        null,
+         t("settings.data.library.deleteFailed"),
+       );
+       return;
+diff --git a/studio/frontend/src/features/settings/components/archived-chats-dialog.tsx b/studio/frontend/src/features/settings/components/archived-chats-dialog.tsx
+index 9ae81e9dee2..35121647d28 100644
+--- a/studio/frontend/src/features/settings/components/archived-chats-dialog.tsx
++++ b/studio/frontend/src/features/settings/components/archived-chats-dialog.tsx
+@@ -17,7 +17,7 @@ import {
+   type ProjectRecord,
+   listStoredChatProjects,
+   DeleteChatFilesSwitch,
+-  deleteChatItem,
++  deleteArchivedChatItems,
+   unarchiveChatItem,
+   useChatPreferencesStore,
+   useChatProjects,
+@@ -137,8 +137,8 @@ export function ArchivedChatsView() {
+   }
+ 
+   async function handleDelete(item: SidebarItem, deleteFiles: boolean) {
+-    await deleteChatItem(
+-      item,
++    const deleted = await deleteArchivedChatItems(
++      [item],
+       openChatId,
+       (view) => {
+         navigate({
+@@ -150,6 +150,7 @@ export function ArchivedChatsView() {
+       },
+       { deleteFiles },
+     );
++    return deleted.length > 0;
+   }
+ 
+   async function run(
+@@ -163,8 +164,8 @@ export function ArchivedChatsView() {
+     let completed = 0;
+     try {
+       for (const item of items) {
+-        if (action === "delete") await handleDelete(item, deleteFiles);
+-        else await unarchiveChatItem(item);
++        if (action === "restore") await unarchiveChatItem(item);
++        else if (!(await handleDelete(item, deleteFiles))) continue;
+         setRemoved((previous) => new Set([...previous, item.id]));
+         completed += 1;
+       }
+diff --git a/studio/frontend/src/features/settings/components/archived-media-dialog.tsx b/studio/frontend/src/features/settings/components/archived-media-dialog.tsx
+index febe3040274..da8458949c3 100644
+--- a/studio/frontend/src/features/settings/components/archived-media-dialog.tsx
++++ b/studio/frontend/src/features/settings/components/archived-media-dialog.tsx
+@@ -404,9 +404,9 @@ export function ArchivedMediaView({ kind }: { kind: ArchivedMediaKind }) {
+     mutations.current += 1;
+     pendingMutations.current += 1;
+     try {
+-      if (isImages) await deleteGalleryImage(row.id);
+-      else if (isAudio) await deleteAudioClip(row.id);
+-      else await deleteGalleryVideo(row.id);
++      if (isImages) await deleteGalleryImage(row.id, false, "archive");
++      else if (isAudio) await deleteAudioClip(row.id, "archive");
++      else await deleteGalleryVideo(row.id, false, "archive");
+       dropRow(row.id);
+       pendingMutations.current -= 1;
+       return true;
+diff --git a/studio/frontend/src/features/translate/history-api.ts b/studio/frontend/src/features/translate/history-api.ts
+index 4d2f10f072a..a09d37335ad 100644
+--- a/studio/frontend/src/features/translate/history-api.ts
++++ b/studio/frontend/src/features/translate/history-api.ts
+@@ -75,8 +75,12 @@ export const removeTranslateHistory = (id: string) =>
+     "Failed to delete the translation",
+   );
+ 
+-export const clearTranslateHistory = () =>
+-  entries(send("DELETE", URL), "Failed to clear the translation history");
++/** Only what this window lists: another one may have added entries since. */
++export const clearTranslateHistory = (ids: string[]) =>
++  entries(
++    send("DELETE", URL, { ids }),
++    "Failed to clear the translation history",
++  );
+ 
+ const PREFERENCES_URL = "/api/settings/client-preferences";
+ 
+diff --git a/studio/frontend/src/features/translate/translate-store.ts b/studio/frontend/src/features/translate/translate-store.ts
+index 4dd91e568a9..7f1f5b0a2c9 100644
+--- a/studio/frontend/src/features/translate/translate-store.ts
++++ b/studio/frontend/src/features/translate/translate-store.ts
+@@ -990,7 +990,8 @@ export const useTranslateStore = create<TranslateState>((set, get) => ({
+   clearHistory: () => {
+     // Unsent entries in this browser go too, or the next sync re-adds them.
+     if (historyAllowed()) removeStorage(LEGACY_HISTORY_KEY);
+-    mutateHistory(() => [], clearTranslateHistory);
++    const ids = useTranslateStore.getState().history.map(({ id }) => id);
++    mutateHistory(() => [], () => clearTranslateHistory(ids));
+   },
+ }));
+ 
+diff --git a/studio/frontend/src/features/video/api.ts b/studio/frontend/src/features/video/api.ts
+index 43e64c1a3e5..e55bb563977 100644
+--- a/studio/frontend/src/features/video/api.ts
++++ b/studio/frontend/src/features/video/api.ts
+@@ -502,8 +502,16 @@ export async function setGalleryVideoFlags(
+   );
+ }
+ 
+-export async function deleteGalleryVideo(id: string, keepalive = false): Promise<void> {
+-  const res = await authFetch(`/api/inference/video/gallery/${id}`, { method: "DELETE", keepalive });
++export async function deleteGalleryVideo(
++  id: string,
++  keepalive = false,
++  scope?: "archive",
++): Promise<void> {
++  const query = scope === "archive" ? "?archived_only=true" : "";
++  const res = await authFetch(
++    `/api/inference/video/gallery/${id}${query}`,
++    { method: "DELETE", keepalive },
++  );
+   if (!res.ok && res.status !== 404) throw new Error(await readFastApiError(res));
+ }
+ 
+diff --git a/studio/frontend/tests/archived-chats-delete-all.test.ts b/studio/frontend/tests/archived-chats-delete-all.test.ts
+new file mode 100644
+index 00000000000..e7a91be3043
+--- /dev/null
++++ b/studio/frontend/tests/archived-chats-delete-all.test.ts
+@@ -0,0 +1,33 @@
++// SPDX-License-Identifier: AGPL-3.0-only
++// Copyright 2026-present the Unsloth AI Inc. team. All rights reserved. See /studio/LICENSE.AGPL-3.0
++
++import assert from "node:assert/strict";
++import { register } from "node:module";
++import test from "node:test";
++
++register("./sidebar-items-resolver.mjs", import.meta.url);
++
++const { recorder, resetRecorder } = await import("./helpers/store-stubs/sidebar-items-deps.ts");
++const { deleteArchivedChatItems } = await import(
++  "../src/features/chat/hooks/use-chat-sidebar-items.ts"
++);
++
++const items = ["a", "b", "c"].map((id) => ({ type: "single", id, title: id }) as never);
++const sent = () => recorder.events.filter((event) => event.startsWith("delete:"));
++
++test("a chat that another window restored is kept and the rest is deleted", async () => {
++  resetRecorder([], ["b"]);
++  recorder.restored = new Set(["b"]);
++  const deleted = await deleteArchivedChatItems(items, undefined, () => {}, { deleteFiles: true });
++  assert.deepEqual(deleted.map(({ id }) => id), ["a", "c"]);
++  assert.deepEqual(
++    sent(),
++    ["a", "b", "c"].map((id) => `delete:${id}:{"deleteFiles":true,"archivedOnly":true}`),
++  );
++});
++
++test("any other failure stops Delete all", async () => {
++  resetRecorder([], ["b"]);
++  await assert.rejects(() => deleteArchivedChatItems(items, undefined, () => {}), /offline/);
++  assert.equal(sent().length, 2);
++});
+diff --git a/studio/frontend/tests/create-wall-actions.test.ts b/studio/frontend/tests/create-wall-actions.test.ts
+index 8c809442442..95352c072a2 100644
+--- a/studio/frontend/tests/create-wall-actions.test.ts
++++ b/studio/frontend/tests/create-wall-actions.test.ts
+@@ -95,7 +95,7 @@ test("a picture restored from the archive before its delete is due is kept", asy
+     assert.deepEqual(sent, ["PATCH a", "PATCH b"]);
+     mark(["image:a"], false);
+     await offers[0].commit(leaving);
+-    assert.deepEqual(sent.slice(2), ["DELETE b"]);
++    assert.deepEqual(sent.slice(2), ["DELETE b?archived_only=true"]);
+   }
+ });
+ 
+@@ -111,7 +111,7 @@ test("what a closing page could not delete is deleted on the next visit, unless
+   mark(["image:b"], false);
+   sent.length = 0;
+   await finishDeletes();
+-  assert.deepEqual(sent, ["DELETE c"]);
++  assert.deepEqual(sent, ["DELETE c?archived_only=true"]);
+   await finishDeletes();
+   assert.equal(sent.length, 1, "done once");
+ });
+diff --git a/studio/frontend/tests/helpers/store-stubs/sidebar-items-deps.ts b/studio/frontend/tests/helpers/store-stubs/sidebar-items-deps.ts
+index 3f97146f65b..5c2153136af 100644
+--- a/studio/frontend/tests/helpers/store-stubs/sidebar-items-deps.ts
++++ b/studio/frontend/tests/helpers/store-stubs/sidebar-items-deps.ts
+@@ -16,6 +16,7 @@ interface Recorder {
+   threads: StubThread[];
+   failOn: Set<string>;
+   slowOn: Set<string>;
++  restored: Set<string>;
+ }
+ 
+ export const recorder: Recorder = {
+@@ -25,6 +26,7 @@ export const recorder: Recorder = {
+   threads: [],
+   failOn: new Set(),
+   slowOn: new Set(),
++  restored: new Set(),
+ };
+ 
+ export function resetRecorder(
+@@ -38,6 +40,7 @@ export function resetRecorder(
+   recorder.threads = threads;
+   recorder.failOn = new Set(failOn);
+   recorder.slowOn = new Set(slowOn);
++  recorder.restored = new Set();
+ }
+ 
+ export const CHAT_HISTORY_UPDATED_EVENT = "unsloth:chat-history-updated";
+@@ -72,7 +75,13 @@ export async function updateStoredChatThread(
+ export async function listStoredChatThreadsWithMessages(): Promise<StubThread[]> {
+   return [];
+ }
+-export async function deleteStoredChatThreads(): Promise<void> {}
++export async function deleteStoredChatThreads(ids: string[], args: unknown): Promise<void> {
++  recorder.events.push(`delete:${ids}:${JSON.stringify(args)}`);
++  const failed = ids.find((id) => recorder.failOn.has(id));
++  if (failed) throw new Error(recorder.restored.has(failed) ? "chat_not_archived" : "offline");
++}
++export const isChatNotArchived = (error: unknown): boolean =>
++  (error as Error).message === "chat_not_archived";
+ export function isExpectedBackgroundChatStorageError(): boolean {
+   return false;
+ }
+diff --git a/studio/frontend/tests/image-gallery-delete.test.ts b/studio/frontend/tests/image-gallery-delete.test.ts
+index 26b91d57239..b9901afc5f2 100644
+--- a/studio/frontend/tests/image-gallery-delete.test.ts
++++ b/studio/frontend/tests/image-gallery-delete.test.ts
+@@ -17,10 +17,13 @@ test("gallery delete accepts an externally removed image but still reports real
+   }).outputText;
+ 
+   for (const status of [200, 404, 401, 403, 500]) {
++    const urls: string[] = [];
+     const context = {
+-      exports: {} as { deleteGalleryImage: (id: string) => Promise<void> },
++      exports: {} as {
++        deleteGalleryImage: (id: string, keepalive?: boolean, scope?: "archive") => Promise<void>;
++      },
+       authFetch: async (url: string, init: RequestInit) => {
+-        assert.equal(url, "/api/inference/images/gallery/missing-png");
++        urls.push(url);
+         assert.equal(init.method, "DELETE");
+         return new Response(null, { status });
+       },
+@@ -28,7 +31,10 @@ test("gallery delete accepts an externally removed image but still reports real
+     };
+     runInNewContext(code, context);
+     const deletion = context.exports.deleteGalleryImage("missing-png");
++    assert.deepEqual(urls, ["/api/inference/images/gallery/missing-png"]);
+     if (status === 200 || status === 404) {
++      await context.exports.deleteGalleryImage("picture", false, "archive");
++      assert.equal(urls[1], "/api/inference/images/gallery/picture?archived_only=true");
+       await assert.doesNotReject(deletion);
+     } else {
+       await assert.rejects(deletion, new RegExp(`HTTP ${status}`));
+diff --git a/studio/frontend/tests/transcript-gallery-clear-all.test.ts b/studio/frontend/tests/transcript-gallery-clear-all.test.ts
+index 87ab62db10f..4d85dc5b245 100644
+--- a/studio/frontend/tests/transcript-gallery-clear-all.test.ts
++++ b/studio/frontend/tests/transcript-gallery-clear-all.test.ts
+@@ -140,11 +140,14 @@ test("Delete all deletes the history only after the in-app confirmation", async
+       useCallback: (callback: unknown) => callback,
+       useLayoutEffect: (effect: () => void) => effect(),
+       useEffect: () => {},
+-      deleteTranscript: async (...args: unknown[]) => {
++      deleteTranscripts: async (...args: unknown[]) => {
+         deletes.push(args);
+       },
+       useCreateView: () => "",
+-      listTranscripts: async () => ({ transcripts: [], next_cursor: null }),
++      listTranscripts: async (_archived: boolean, before: string | null) => ({
++        transcripts: before === "older" ? [{ id: "b" }] : [],
++        next_cursor: null,
++      }),
+       toast: { error: (message: string) => assert.fail(message) },
+     });
+     const view = () => {
+@@ -156,6 +159,8 @@ test("Delete all deletes the history only after the in-app confirmation", async
+     state[0] = [
+       { id: "a", title: "First", created_at: "2026-10-27T00:00:00Z" },
+     ];
++    // More than one page: the ids of the pages not shown yet are asked for too.
++    state[1] = "older";
+ 
+     const list = find(
+       view(),
+@@ -186,7 +191,7 @@ test("Delete all deletes the history only after the in-app confirmation", async
+     );
+     (action[0].props.onClick as () => void)();
+     await new Promise((resolve) => setTimeout(resolve, 0));
+-    assert.deepEqual(deletes, [[]]);
++    assert.deepEqual(deletes, [[["a", "b"]]], "only the transcripts listed at the question");
+     assert.equal(nativeConfirms, 0);
+   } finally {
+     (globalThis as { window?: unknown }).window = previousWindow;
+diff --git a/studio/frontend/tests/translate-store.test.ts b/studio/frontend/tests/translate-store.test.ts
+index 871d3915da7..45382488734 100644
+--- a/studio/frontend/tests/translate-store.test.ts
++++ b/studio/frontend/tests/translate-store.test.ts
+@@ -72,7 +72,8 @@ const historyApi = {
+   importTranslateHistory: (added: Entry[]) =>
+     server.answer("import", (e) => [...e.filter((i) => !added.some((a) => a.id === i.id)), ...added]),
+   removeTranslateHistory: (id: string) => server.answer("remove", (e) => e.filter((i) => i.id !== id)),
+-  clearTranslateHistory: () => server.answer("clear", () => []),
++  clearTranslateHistory: (ids: string[]) =>
++    server.answer("clear", (e) => e.filter((i) => !ids.includes(i.id))),
+   loadTranslateModel: async () => {
+     const translate = structuredClone(shared.translate);
+     await shared.hook?.();
