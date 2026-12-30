@@ -1701,8 +1701,43 @@ index 9d48fb292b1..5ab90124eb0 100644
  
  
  FALLBACK_KEY = "c4" * 32
+diff --git a/studio/frontend/src/features/hub/download-manager/use-staged-download.ts b/studio/frontend/src/features/hub/download-manager/use-staged-download.ts
+index 0a163f6809e..ecb94272b46 100644
+--- a/studio/frontend/src/features/hub/download-manager/use-staged-download.ts
++++ b/studio/frontend/src/features/hub/download-manager/use-staged-download.ts
+@@ -92,7 +92,7 @@ export function useStagedDownload({
+   cancelOnUnmount?: boolean;
+   onReady: () => void;
+   /** Clear pending auto-load here, or a later completion may load it. */
+-  onCancelled?: () => void;
++  onCancelled?: (reason?: StagedFailure) => void;
+   /** Cross-tab session change; a new plan from onCancelled would carry the old queue. */
+   onReset?: () => void;
+ }) {
+@@ -239,7 +239,7 @@ export function useStagedDownload({
+           FAILURE_TOASTS[reason]?.();
+           queueRef.current = null;
+           setQueue(null);
+-          onCancelledRef.current?.();
++          onCancelledRef.current?.(reason);
+         },
+       });
+       run.current = { generation: generation.current, staged };
+diff --git a/studio/frontend/src/features/images/edit-bar/edit-download-host.tsx b/studio/frontend/src/features/images/edit-bar/edit-download-host.tsx
+index 3909189bed5..ccca2e792ee 100644
+--- a/studio/frontend/src/features/images/edit-bar/edit-download-host.tsx
++++ b/studio/frontend/src/features/images/edit-bar/edit-download-host.tsx
+@@ -12,7 +12,7 @@ export default function EditDownloadHost({ offer }: { offer: EditModelOffer }) {
+     scopeId: "diffusion",
+     cancelOnUnmount: true,
+     onReady: () => useEditDownload.getState().now?.onDisk(),
+-    onCancelled: end,
++    onCancelled: (reason) => (reason === "failed" ? useEditDownload.getState().now?.failed() : end()),
+     onReset: end,
+   });
+   const staged = useRef<EditModelOffer | null>(null);
 diff --git a/studio/frontend/src/features/images/edit-bar/edit-download.ts b/studio/frontend/src/features/images/edit-bar/edit-download.ts
-index fe0ba9ef9d4..bd38ddde417 100644
+index fe0ba9ef9d4..d2f90422276 100644
 --- a/studio/frontend/src/features/images/edit-bar/edit-download.ts
 +++ b/studio/frontend/src/features/images/edit-bar/edit-download.ts
 @@ -4,9 +4,17 @@
@@ -1724,8 +1759,16 @@ index fe0ba9ef9d4..bd38ddde417 100644
  export interface EditModelOffer {
    id: string;
    label: string;
+@@ -21,6 +29,7 @@ export interface EditDownload {
+   progress: { downloadedBytes: number; totalBytes: number } | null;
+   onDisk: () => void;
+   stop: () => void;
++  failed: () => void;
+   ready: Promise<LoadedEditModel>;
+ }
+ 
 diff --git a/studio/frontend/src/features/images/edit-bar/edit-job.ts b/studio/frontend/src/features/images/edit-bar/edit-job.ts
-index 9495627e110..45772f9bd2a 100644
+index 9495627e110..fbe342dfa85 100644
 --- a/studio/frontend/src/features/images/edit-bar/edit-job.ts
 +++ b/studio/frontend/src/features/images/edit-bar/edit-job.ts
 @@ -6,6 +6,7 @@ import { create } from "zustand";
@@ -1753,7 +1796,7 @@ index 9495627e110..45772f9bd2a 100644
  import type { Box } from "./edit-geometry";
  import { type UnfinishedEdit, forgetEdit, rememberEdit, unfinishedKey } from "./edit-unfinished";
  import { type EditModel, type LoadedEditModel, type ReadyEditModel, type EditSource, arrivingModel, editWorkflow, sourceFields } from "./edit-models";
-@@ -119,12 +121,27 @@ async function load(
+@@ -119,26 +121,43 @@ async function load(
    return { kind: "loaded", id: source.id, label: source.label, detail: source.detail, status };
  }
  
@@ -1786,6 +1829,23 @@ index 9495627e110..45772f9bd2a 100644
    let stopped = false;
    let onDisk = () => {};
    let stop = () => {};
++  let failed = () => {};
+   const ready = new Promise<void>((resolve, reject) => {
+     onDisk = resolve;
+     stop = () => {
+       stopped = true;
+       reject(new Stopped());
+     };
++    failed = () => reject(new Error(translate("translate.errors.downloadFailed")));
+   }).then(() => {
+     patchEditDownload({ phase: "loading" });
+     return load({ ...offer, body: { ...offer.body, local_files_only: true } }, () => stopped);
+   });
+-  const now = { offer, phase: "downloading", progress: null, onDisk, stop, ready } as const;
++  const now = { offer, phase: "downloading", progress: null, onDisk, stop, failed, ready } as const;
+   useEditDownload.setState({ now });
+   if (offer.entries.length === 0) onDisk();
+   void ready
 diff --git a/studio/frontend/src/features/images/edit-bar/edit-models.ts b/studio/frontend/src/features/images/edit-bar/edit-models.ts
 index 7da4925efc4..c6bd72ea695 100644
 --- a/studio/frontend/src/features/images/edit-bar/edit-models.ts
@@ -2170,7 +2230,7 @@ index 2c3d6235aa9..834118ded87 100644
      "./edit-models": {},
    });
 diff --git a/studio/frontend/tests/image-edit.test.ts b/studio/frontend/tests/image-edit.test.ts
-index 697793abcf7..5ad10881864 100644
+index 697793abcf7..1343797a359 100644
 --- a/studio/frontend/tests/image-edit.test.ts
 +++ b/studio/frontend/tests/image-edit.test.ts
 @@ -124,6 +124,7 @@ test("marks reach the model as notes, plain words untouched", () => {
@@ -2198,12 +2258,12 @@ index 697793abcf7..5ad10881864 100644
    );
    const job = editJob({
      "@/lib/toast": { toast: { success: () => {}, error: (...said: unknown[]) => calls.push(["error", ...said]) } },
-@@ -251,6 +253,63 @@ test("an edit sent while its model downloads runs once it loads, and stopping ne
+@@ -251,6 +253,71 @@ test("an edit sent while its model downloads runs once it loads, and stopping ne
    assert.equal(downloads.useEditDownload.getState().now, null);
  });
  
 +test("files a downloaded model still needs are fetched before its load, which makes room for it", async () => {
-+  type Now = { offer: { entries: { repoId: string }[] }; onDisk: () => void };
++  type Now = { offer: { entries: { repoId: string }[] }; onDisk: () => void; failed: () => void };
 +  const downloads = loadWithStubs<{ useEditDownload: zustand.StoreApi<{ now: Now | null }> }>(
 +    new URL("../src/features/images/edit-bar/edit-download.ts", import.meta.url),
 +    { zustand, "@/lib/diffusion-pipeline-load-target": loadTarget },
@@ -2251,6 +2311,14 @@ index 697793abcf7..5ad10881864 100644
 +  assert.equal(await stopped, false);
 +  assert.deepEqual(calls, [["plan", "u/klein"]], "stopped: nothing was unloaded, and nothing failed");
 +
++  calls.length = 0;
++  const failed = job.startEdit({ key: "k", tool: "describe", model, request: () => ({}) });
++  await new Promise((resolve) => setTimeout(resolve));
++  now()?.failed();
++  assert.equal(await failed, false);
++  assert.deepEqual(calls.map(([what]) => what), ["plan", "error"], "a failed download is said once, and nothing was unloaded");
++  assert.equal(now(), null);
++
 +  plan = { entries: [] };
 +  await send();
 +  assert.deepEqual(calls, [["plan", "u/klein"], ["load", undefined]]);
@@ -2262,7 +2330,7 @@ index 697793abcf7..5ad10881864 100644
  test("an edit never goes on in the next account after a sign-out", async () => {
    let epoch = 1;
    const calls: string[] = [];
-@@ -340,7 +399,7 @@ test("the loaded model edits, unless another one was picked while it was loaded"
+@@ -340,7 +407,7 @@ test("the loaded model edits, unless another one was picked while it was loaded"
  });
  
  const offerStubs = Object.fromEntries(
@@ -2271,7 +2339,7 @@ index 697793abcf7..5ad10881864 100644
  );
  
  test("an offered model says in one short line whether it fits, in every language", () => {
-@@ -513,6 +572,7 @@ test("a queued edit the server no longer knows is reported, and one lost answer
+@@ -513,6 +580,7 @@ test("a queued edit the server no longer knows is reported, and one lost answer
    const job = editJob({
      "@/lib/toast": { toast: { error: (...words: unknown[]) => said.push(words) } },
      "../api": {
