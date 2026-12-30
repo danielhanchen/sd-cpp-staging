@@ -1,0 +1,307 @@
+diff --git a/studio/backend/models/inference.py b/studio/backend/models/inference.py
+index 4e477a012f1..db43a129d38 100644
+--- a/studio/backend/models/inference.py
++++ b/studio/backend/models/inference.py
+@@ -2707,6 +2707,10 @@ class LlamaFlagCatalogResponse(BaseModel):
+ class InferenceStatusResponse(_InferenceRuntimeFields):
+     """Current inference backend status"""
+ 
++    model_ref: Optional[str] = Field(
++        None,
++        description = "Stands for the loaded model; POST audio/generate or audio/run with expect_model set to it never runs on another.",
++    )
+     kv_cache_context_total: Optional[int] = Field(
+         None, description = "GGUF KV capacity across all slots, in tokens. May include padding."
+     )
+diff --git a/studio/backend/routes/inference.py b/studio/backend/routes/inference.py
+index cded06de553..e3b14afca43 100644
+--- a/studio/backend/routes/inference.py
++++ b/studio/backend/routes/inference.py
+@@ -27466,6 +27466,8 @@ async def inference_status(
+ async def get_status(current_subject: str, model: Optional[str] = None):
+     slot = await _route_to_extra_slot(model, touch = False)
+     response = await _slot_status(current_subject)
++    if isinstance(response, InferenceStatusResponse):
++        response.model_ref = await asyncio.to_thread(_loaded_model_ref)
+     if isinstance(response, InferenceStatusResponse) and response.is_gguf:
+         (
+             response.resident_mib,
+@@ -27509,6 +27511,35 @@ async def get_status(current_subject: str, model: Optional[str] = None):
+     return response
+ 
+ 
++def _loaded_model_ref() -> Optional[str]:
++    """Opaque: a local model's identity is a path on this computer."""
++    llama = get_llama_cpp_backend()
++    if getattr(llama, "is_loaded", False):
++        fields = ("model_identifier", "hf_variant", "_gguf_path")
++        parts = ("gguf", *(getattr(llama, field, None) for field in fields))
++    else:
++        name = getattr(get_inference_backend(), "active_model_name", None)
++        if not name:
++            return None
++        parts = ("model", name)
++    return _hashlib.sha256(json.dumps(parts, default = str).encode()).hexdigest()[:16]
++
++
++# Set by the audio routes; read once the request's model, kept models included, is settled.
++_EXPECTED_AUDIO_MODEL: "contextvars.ContextVar[Optional[str]]" = contextvars.ContextVar(
++    "expected_audio_model", default = None
++)
++
++
++async def _require_expected_audio_model() -> None:
++    expected = _EXPECTED_AUDIO_MODEL.get()
++    if expected is None:
++        return
++    loaded = await asyncio.to_thread(_loaded_model_ref)
++    if loaded is not None and loaded != expected:
++        raise HTTPException(status_code = 409, detail = model_changed_msg("audio"))
++
++
+ def _llama_resident() -> "tuple[Optional[int], Optional[bool], Optional[dict[int, int]]]":
+     """Returns (MiB, on GPU or None if unknown, Vulkan MiB by ordinal for the Live monitor)."""
+     try:
+@@ -28221,6 +28252,7 @@ async def _generate_tts_wav(
+     )
+     if requested_model == _RELOAD_ONLY_MODEL:
+         await _route_to_kept_audio_model(workflow or "speak")
++    await _require_expected_audio_model()
+     # Recheck after loading: with nothing loaded, the earlier check passes everything.
+     _raise_if_prompt_leaves_no_speech_budget(text)
+ 
+@@ -28489,9 +28521,13 @@ async def generate_audio(
+     payload: AudioGenerateRequest,
+     request: Request,
+     current_subject: str = Depends(get_current_subject),
++    expect_model: Annotated[Optional[str], Query(max_length = 64)] = None,
+ ):
+     """Generate audio (TTS) from the latest user message, as base64 WAV.
+-    Works with both GGUF (llama-server) and Unsloth/transformers backends."""
++    Works with both GGUF (llama-server) and Unsloth/transformers backends.
++
++    ``expect_model`` (``model_ref`` of GET /status) refuses the request when another model would speak."""
++    _EXPECTED_AUDIO_MODEL.set(expect_model)
+     return await _padded_for_page(
+         request, _generate_audio(payload, request, current_subject), label = "Audio generation"
+     )
+@@ -29108,6 +29144,7 @@ async def _run_music_workflow(
+     )
+     if not body.model:
+         await _route_to_kept_audio_model("music")
++    await _require_expected_audio_model()
+     backend = await asyncio.to_thread(get_inference_backend)
+     if not backend.active_model_name:
+         raise HTTPException(
+@@ -29399,10 +29436,14 @@ async def run_audio_workflow(
+     body: AudioRunRequest,
+     request: Request,
+     current_subject: str = Depends(get_current_subject),
++    expect_model: Annotated[Optional[str], Query(max_length = 64)] = None,
+ ):
+     """Run one Audio page workflow (Clone, Speak in a saved voice, Edit, Convert, Music or
+     Separate); clips go to history. Audio is named by id and resolved here in the caller's account;
+-    the worker gets a prepared copy's path, never bytes."""
++    the worker gets a prepared copy's path, never bytes.
++
++    ``expect_model`` (``model_ref`` of GET /status) refuses the run when another model would make it."""
++    _EXPECTED_AUDIO_MODEL.set(expect_model)
+     if not request.url.path.startswith("/v1/"):
+         return await _padded_for_page(
+             request, _dispatch_audio_run(body, request, current_subject), label = "Audio run"
+@@ -29800,6 +29841,7 @@ async def _run_separation(
+     )
+     if not body.model:
+         await _route_to_kept_audio_model("separate")
++    await _require_expected_audio_model()
+     backend = await asyncio.to_thread(get_inference_backend)
+     model_info = (
+         backend.models.get(backend.active_model_name, {}) if backend.active_model_name else {}
+diff --git a/studio/backend/tests/test_audio_run_route.py b/studio/backend/tests/test_audio_run_route.py
+index 4e7eaa4b8ec..55d9f468cca 100644
+--- a/studio/backend/tests/test_audio_run_route.py
++++ b/studio/backend/tests/test_audio_run_route.py
+@@ -2467,3 +2467,62 @@ def test_speak_through_a_connection_saves_the_real_length_of_a_streamed_wav(stub
+     assert [c["duration_s"] for c in listed] == [1.0]
+     sidecar = run_as(OWNER, audio_gallery.gallery_dir) / f"{clip['id']}.json"
+     assert json.loads(sidecar.read_text(encoding = "utf-8"))["duration_s"] == 1.0
++
++
++def test_a_run_names_the_model_the_page_shows(stub):
++    shown = inference._loaded_model_ref()
++    body = {"inputs": {"reference": {"input_id": _input(ALICE)}, "reference_text": "hi"}}
++    post = lambda client, ref: client.post(
++        f"/api/inference/audio/run?expect_model={ref}",
++        json = {"workflow": "clone", "text": "Hello.", **body},
++    )
++    with _client(ALICE) as client:
++        assert post(client, shown).status_code == 200
++        other = stub["use"]("audio-cpp/audio.cpp-gguf/VoxCPM2-GGUF", _clone_info())
++        refused = post(client, shown)
++        assert refused.status_code == 409
++        assert "audio model changed" in refused.json()["detail"]
++        assert other.calls == []
++        assert _run(client, **body).status_code == 200
++        assert post(client, inference._loaded_model_ref()).status_code == 200
++
++
++def test_speech_names_the_model_the_page_shows(stub):
++    stub["use"]("org/one", _speak_info())
++    shown = inference._loaded_model_ref()
++    body = {"messages": [{"role": "user", "content": "Hello."}], "stream": False}
++    with _client(ALICE) as client:
++        url = f"/api/inference/audio/generate?expect_model={shown}"
++        assert client.post(url, json = body).status_code == 200
++        other = stub["use"]("org/two", _speak_info())
++        assert client.post(url, json = body).status_code == 409
++        assert other.calls == []
++        assert client.post("/api/inference/audio/generate", json = body).status_code == 200
++
++
++@pytest.mark.parametrize("workflow", ["music", "separate"])
++def test_music_and_separate_check_the_model_first(stub, workflow):
++    stub["use"]("org/one", _speak_info())
++    shown = inference._loaded_model_ref()
++    stub["use"]("org/two", _speak_info())
++    body = {"workflow": workflow, "text": "a song", "mode": "song"}
++    if workflow == "separate":
++        body = {"workflow": workflow, "inputs": {"source": {"input_id": _input(ALICE)}}}
++    with _client(ALICE) as client:
++        response = client.post(f"/api/inference/audio/run?expect_model={shown}", json = body)
++        assert response.status_code == 409, response.text
++        assert client.post("/api/inference/audio/run", json = body).status_code != 409
++
++
++def test_the_reference_tells_two_files_of_one_folder_apart_and_shows_no_path(monkeypatch):
++    class _Llama:
++        is_loaded = True
++        model_identifier = "/home/me/models"
++        hf_variant = None
++        _gguf_path = "/home/me/models/a.gguf"
++
++    monkeypatch.setattr(inference, "get_llama_cpp_backend", _Llama)
++    first = inference._loaded_model_ref()
++    monkeypatch.setattr(_Llama, "_gguf_path", "/home/me/models/b.gguf")
++    assert first != inference._loaded_model_ref()
++    assert "/" not in first and len(first) == 16
+diff --git a/studio/frontend/src/features/audio/api.ts b/studio/frontend/src/features/audio/api.ts
+index 3435935026b..8cc4684b15d 100644
+--- a/studio/frontend/src/features/audio/api.ts
++++ b/studio/frontend/src/features/audio/api.ts
+@@ -103,11 +103,15 @@ export async function searchAudioModels(query: string): Promise<AudioSearchRespo
+ // The speech model kept beside the chat model; null when it is the active one.
+ let audioSlotModel: string | null = null;
+ let audioSlotLabel: string | null = null;
++// The model the page shows. The server refuses a run when another window has loaded a different one.
++let audioModelShown: string | null = null;
+ 
+ export function setAudioSlotModel(
+   model: string | null,
+   label: string | null = model,
++  shown: string | null = null,
+ ): void {
++  audioModelShown = shown;
+   audioSlotModel = model;
+   audioSlotLabel = model ? label : null;
+ }
+@@ -124,12 +128,16 @@ function withAudioSlotModel<T extends object>(body: T): T {
+   return audioSlotModel ? { ...body, model: audioSlotModel } : body;
+ }
+ 
++function forShownModel(path: string): string {
++  return audioModelShown ? `${path}?expect_model=${encodeURIComponent(audioModelShown)}` : path;
++}
++
+ export async function generateAudio(
+   text: string,
+   options: GenerateAudioOptions = {},
+ ): Promise<GenerateAudioResponse> {
+   const { signal, ...sampling } = options;
+-  const response = await authFetch("/api/inference/audio/generate", {
++  const response = await authFetch(forShownModel("/api/inference/audio/generate"), {
+     method: "POST",
+     headers: { "Content-Type": "application/json", ...PADDED_REPLY_HEADER },
+     body: JSON.stringify(
+@@ -541,7 +549,7 @@ export async function runAudio(
+   request: AudioRunRequest,
+   signal?: AbortSignal,
+ ): Promise<AudioRunResponse> {
+-  const response = await authFetch("/api/inference/audio/run", {
++  const response = await authFetch(forShownModel("/api/inference/audio/run"), {
+     method: "POST",
+     headers: { "Content-Type": "application/json", ...PADDED_REPLY_HEADER },
+     body: JSON.stringify(withAudioSlotModel(buildAudioRunBody(request))),
+diff --git a/studio/frontend/src/features/audio/audio-page.tsx b/studio/frontend/src/features/audio/audio-page.tsx
+index 967ac747cbf..e0d3fc65fd4 100644
+--- a/studio/frontend/src/features/audio/audio-page.tsx
++++ b/studio/frontend/src/features/audio/audio-page.tsx
+@@ -58,6 +58,7 @@ import {
+   sttModelSize,
+ } from "@/features/settings/stores/stt-model-catalog";
+ import { usePersistedChoice } from "@/hooks/use-persisted-choice";
++import { useOnReturn } from "@/hooks/use-on-return";
+ import { useSteadyActions } from "@/hooks/use-steady-actions";
+ import {
+   subscribeModelDeleted,
+@@ -492,7 +493,7 @@ export function AudioPage({
+         selectedSpeaker.current,
+       );
+       if (generation !== ttsStatusRefreshGeneration.current) return;
+-      setAudioSlotModel(view.slotModel, view.slotLabel);
++      setAudioSlotModel(view.slotModel, view.slotLabel, view.status.model_ref ?? null);
+       setStatus(view.status);
+     } catch {
+       if (generation !== ttsStatusRefreshGeneration.current) return;
+@@ -502,6 +503,8 @@ export function AudioPage({
+     }
+   }, []);
+ 
++  useOnReturn(active && busy === null, refreshStatus);
++
+   const isMac = usePlatformStore((s) => s.deviceType) === "mac";
+   const trainBlocked = useTrainBlocked();
+   const trainNeedsPyTorch = useTrainNeedsPyTorch();
+diff --git a/studio/frontend/src/features/chat/types/api.ts b/studio/frontend/src/features/chat/types/api.ts
+index 9f9087eb9d6..89815a89d96 100644
+--- a/studio/frontend/src/features/chat/types/api.ts
++++ b/studio/frontend/src/features/chat/types/api.ts
+@@ -355,6 +355,7 @@ export interface UnloadModelRequest {
+ }
+ 
+ export interface InferenceStatusResponse {
++  model_ref?: string | null;
+   yours?: boolean;
+   load_in_4bit?: boolean | null;
+   engine_parallelism?: "tensor" | "pipeline" | "data";
+diff --git a/studio/frontend/tests/audio-run-api.test.ts b/studio/frontend/tests/audio-run-api.test.ts
+index 646dee60625..10514eb3d9d 100644
+--- a/studio/frontend/tests/audio-run-api.test.ts
++++ b/studio/frontend/tests/audio-run-api.test.ts
+@@ -275,3 +275,14 @@ test("an edit run sends the source by id and only the edit part's allowed keys",
+   const delivery = { mode: "delivery", speed: 1.5, pitch_steps: 3 };
+   assert.deepEqual(editOf(delivery), delivery);
+ });
++
++test("a run names the model the page shows, on both routes and never on a connection", () => {
++  assert.match(api, /authFetch\(forShownModel\("\/api\/inference\/audio\/generate"\)/);
++  assert.match(api, /authFetch\(forShownModel\("\/api\/inference\/audio\/run"\)/);
++  assert.equal(api.match(/forShownModel\("/g)?.length, 2);
++  const connection = api.slice(api.indexOf("export async function runSpeechOnConnection("));
++  assert.match(connection.slice(0, 900), /authFetch\("\/api\/inference\/audio\/run"/);
++  const page = readSrc("features/audio/audio-page.tsx");
++  assert.match(page, /setAudioSlotModel\(view\.slotModel, view\.slotLabel, view\.status\.model_ref \?\? null\);/);
++  assert.match(page, /useOnReturn\(active && busy === null, refreshStatus\);/);
++});
+diff --git a/studio/frontend/tests/read-aloud-beside-chat.test.ts b/studio/frontend/tests/read-aloud-beside-chat.test.ts
+index f28b35a3c21..f7b3624ff3b 100644
+--- a/studio/frontend/tests/read-aloud-beside-chat.test.ts
++++ b/studio/frontend/tests/read-aloud-beside-chat.test.ts
+@@ -113,7 +113,7 @@ test("Keep multiple models loaded is read from every status, not only after Sett
+ test("the Audio page shows and runs its own speech model, not the chat model", () => {
+   assert.match(
+     audioPage,
+-    /const view = await describeAudioSlot\(\s*next,\s*\(model\) =>\s*getInferenceStatus\(undefined, model\),\s*selectedSpeaker\.current,\s*\);[\s\S]*?setAudioSlotModel\(view\.slotModel, view\.slotLabel\);\s*setStatus\(view\.status\);/,
++    /const view = await describeAudioSlot\(\s*next,\s*\(model\) =>\s*getInferenceStatus\(undefined, model\),\s*selectedSpeaker\.current,\s*\);[\s\S]*?setAudioSlotModel\(view\.slotModel, view\.slotLabel, view\.status\.model_ref \?\? null\);\s*setStatus\(view\.status\);/,
+   );
+   // Requests naming no model reach the active one, here the chat model.
+   assert.match(
