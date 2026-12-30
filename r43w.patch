@@ -1,0 +1,336 @@
+diff --git a/studio/frontend/src/features/images/images-page.tsx b/studio/frontend/src/features/images/images-page.tsx
+index 47f995b5761..cf71288cf49 100644
+--- a/studio/frontend/src/features/images/images-page.tsx
++++ b/studio/frontend/src/features/images/images-page.tsx
+@@ -2692,8 +2692,11 @@ export function ImagesPage({
+       const applied = pickRecipe(recommended, lorasRef.current, sortedLorasRef.current);
+       setSteps(applied.steps);
+       setGuidance(applied.guidance);
+-      const nativeSize =
+-        published?.width && published.height
++      // Only settings saved for this model replace a size chosen by hand.
++      const keepsSize = sizeChosen.current && !(saved?.width && saved.height);
++      const nativeSize = keepsSize
++        ? null
++        : published?.width && published.height
+           ? { width: published.width, height: published.height }
+           : defaultSizeFor(recipeKey);
+       if (nativeSize) {
+@@ -3338,7 +3341,9 @@ export function ImagesPage({
+     const { base, size: restored, overLimit } = shown;
+     setHires(shown.hires);
+     setUpscaleModel(image.upscale_model ?? null);
+-    chooseSize();
++    if (quantRevert.current) quantRevert.current.canvas = undefined;
++    // Its own size, like its steps, does not follow to another model.
++    setPageSize({ width: restored.width, height: restored.height, fromLoad: true });
+     setWidth(restored.width);
+     setHeight(restored.height);
+     setBatchSize(image.batch_size ?? 1);
+@@ -3438,7 +3443,7 @@ export function ImagesPage({
+       toast.info(`This image was made with ${reloadModel}`, { description: recipeModelReloadNote(image, "image") });
+     }
+     return true;
+-  }, [connectedImageModels, dropArriving, externalModelId, handleInitChange, restoreInputs, showSnapback, setSupported, setExternalModelId, loadedConditioning, changeSamplerChoice, chooseSize, samplerOptions.length, sdCaps, setEnhanceOverride, setPromptFor, setShiftValue, showFastCfg, setWorkflow, sizeLimits, status, supported, detailerReady, cfgIntervalSupported, showPrecisionOf]);
++  }, [connectedImageModels, dropArriving, externalModelId, handleInitChange, restoreInputs, showSnapback, setSupported, setExternalModelId, loadedConditioning, changeSamplerChoice, setPageSize, samplerOptions.length, sdCaps, setEnhanceOverride, setPromptFor, setShiftValue, showFastCfg, setWorkflow, sizeLimits, status, supported, detailerReady, cfgIntervalSupported, showPrecisionOf]);
+ 
+   // Like dropping an image on ComfyUI: Unsloth's recipe first, else AUTOMATIC1111 / ComfyUI metadata.
+   const importFileRef = useRef<HTMLInputElement>(null);
+diff --git a/studio/frontend/src/features/video/video-page.tsx b/studio/frontend/src/features/video/video-page.tsx
+index bd02e4b880c..aa3e1d7826c 100644
+--- a/studio/frontend/src/features/video/video-page.tsx
++++ b/studio/frontend/src/features/video/video-page.tsx
+@@ -1372,6 +1372,9 @@ function VideoGenerator({
+   const [aspect, setAspect] = useState(() => matchAspect(...FALLBACK_RESOLUTION_PRESETS[0]!).key);
+   // A family's first-render size must not replace a chosen/restored one.
+   const resolutionChosen = useRef(false);
++  // The size chosen by hand on the last visit: the stored form does not say who set its size.
++  const [storedHandSize, storeHandSize] = usePersistedChoice("unsloth_video_hand_size", "");
++  const handSize = useRef<string | null>(storedHandSize);
+   const durationChosen = useRef(false);
+   const [sizePicked, setSizePicked] = useState(false);
+   const resolutionIntentRef = useRef(resolutionIntent);
+@@ -1760,12 +1763,11 @@ function VideoGenerator({
+   const shownSize = (sourceSized && matchedResolution) || videoSize;
+ 
+   const videoPresetParams = useMemo<VideoGenerationPresetParams>(() => {
+-    // MiniMax-H3: the picture's shape goes with the picture, the chosen size stays for the next clip.
+-    const resolution = (sourceSized && !keepsCanvas && matchedResolution) || videoSize;
++    // The picture's size goes with the picture: the next clip or visit starts from the form's own.
+     return {
+       negativePrompt,
+-      width: resolution[0],
+-      height: resolution[1],
++      width: videoSize[0],
++      height: videoSize[1],
+       durationSeconds: durationIntentSeconds,
+       steps,
+       guidance,
+@@ -1773,7 +1775,7 @@ function VideoGenerator({
+       audioFlowShift,
+       fps: pendingPresetFps ? pendingPresetFps.fps : status?.defaults != null && fpsOptions ? fps : null,
+     };
+-  }, [audioFlowShift, durationIntentSeconds, flowShift, fps, fpsOptions, guidance, pendingPresetFps, status?.defaults, keepsCanvas, matchedResolution, negativePrompt, sourceSized, videoSize, steps]);
++  }, [audioFlowShift, durationIntentSeconds, flowShift, fps, fpsOptions, guidance, pendingPresetFps, status?.defaults, negativePrompt, videoSize, steps]);
+   const defaultSteps = status?.defaults?.steps;
+   const defaultGuidance = status?.defaults?.guidance;
+   const distilledNote = guidanceNote(defaultGuidance, guidance);
+@@ -1859,6 +1861,8 @@ function VideoGenerator({
+       if (!statusKnown) setPendingPresetFps({ fps: rate });
+       else if (rate != null) setPickedFps(rate);
+       setResolutionIntent(size);
++      resolutionChosen.current = handSize.current === `${params.width}x${params.height}`;
++      handSize.current = null;
+       const matched = videoSizeAspect(size[0], size[1], sizeLimits, ASPECT_RATIOS);
+       setAspect(matched.key);
+       setPortrait(matched.portrait);
+@@ -1907,6 +1911,9 @@ function VideoGenerator({
+     normalizeParams: normalizeVideoPresetParams,
+     untouchedIsFresh: true,
+   });
++  useEffect(() => {
++    if (videoPresets.hydrated) storeHandSize(resolutionChosen.current ? `${videoSize[0]}x${videoSize[1]}` : "");
++  }, [sizePicked, storeHandSize, videoPresets.hydrated, videoSize]);
+   const claimVideoRecipe = videoPresets.claimRecipe;
+   const videoFormClaimId = videoPresets.formClaimId;
+   const formSettings = useRef<{ steps: number; guidance: number }>(VIDEO_DEFAULT_GEN);
+@@ -2011,6 +2018,7 @@ function VideoGenerator({
+     [],
+   );
+   const prevFamilyRef = useRef<string | null>(null);
++  const sizedFamily = useRef<string | null>(null);
+   const prevFpsRef = useRef(fps);
+   useEffect(() => {
+     const familyChanged = loadedFamily !== prevFamilyRef.current;
+@@ -2022,7 +2030,10 @@ function VideoGenerator({
+       videoPresets.storedRecipe,
+       pickRecipeSuperseded.current?.() ?? false,
+     ) && !restoredClipLanded(status);
+-    if (familyChanged && loadedFamily && applyFamilyDefault && !resolutionChosen.current) {
++    // Reapply and another precision load the same family again: its size stays as it is.
++    const newFamily = loadedFamily !== null && loadedFamily !== sizedFamily.current;
++    if (newFamily) sizedFamily.current = loadedFamily;
++    if (newFamily && applyFamilyDefault && !resolutionChosen.current) {
+       const firstSize: [number, number] | null | undefined =
+         residentWidth && residentHeight
+           ? [residentWidth, residentHeight]
+@@ -2277,7 +2288,8 @@ function VideoGenerator({
+       });
+       if (video.width && video.height) {
+         const size = fitVideoSize(video.width, video.height, sizeLimits);
+-        resolutionChosen.current = true;
++        // The clip's own size, like its steps and length, does not follow to another model.
++        resolutionChosen.current = false;
+         setResolutionIntent([video.width, video.height]);
+         const matched = videoSizeAspect(size[0], size[1], sizeLimits, ASPECT_RATIOS);
+         setAspect(matched.key);
+diff --git a/studio/frontend/tests/image-generation-canvas-defaults.test.ts b/studio/frontend/tests/image-generation-canvas-defaults.test.ts
+index 402b3483f65..dbd85247d7c 100644
+--- a/studio/frontend/tests/image-generation-canvas-defaults.test.ts
++++ b/studio/frontend/tests/image-generation-canvas-defaults.test.ts
+@@ -6,9 +6,11 @@ import { readFileSync } from "node:fs";
+ import test from "node:test";
+ import {
+   DEFAULT_RESOLUTION,
++  defaultSizeFor,
+   resolutionFor,
+   startSizeAfterPick,
+ } from "../src/features/images/image-generation-defaults.ts";
++import { handler } from "./helpers/page-code.ts";
+ 
+ const QWEN21 = "Qwen/Qwen-Image-2.1";
+ 
+@@ -182,5 +184,48 @@ test("a size the user picks counts as chosen even when the form already shows it
+     assert.notEqual(at, -1, start);
+     assert.match(source.slice(at + start.length, at + start.length + 40), /^\s*chooseSize\(\);/, start);
+   }
+-  assert.match(source, /chooseSize\(\);\s*setWidth\(restored\.width\);/);
++  // A restored picture's size is its own, not a choice for every model.
++  assert.match(source, /setPageSize\(\{ width: restored\.width, height: restored\.height, fromLoad: true \}\);\s*setWidth\(restored\.width\);/);
++});
++
++test("a picked model's own size replaces an automatic size, and only its saved settings replace one chosen by hand", () => {
++  const pick = (chosen: boolean, saved: { steps: number; guidance: number; width?: number; height?: number } | null) => {
++    const sizes: number[] = [];
++    const sizeChosen = { current: chosen };
++    handler<(repo: string, family?: string) => void>("features/images/images-page.tsx", "applyImageModelDefaults", {
++      modelSelectionAction: "load",
++      quantRevert: { current: null },
++      restoredRecipe: { current: null },
++      pickRecipeSuperseded: { current: null },
++      pickDefaults: { current: null },
++      pickAwaitsSize: { current: false },
++      heldLoraRecipe: { current: null },
++      loadedStartSize: { current: null },
++      pageSize: { current: null },
++      formSize: { current: { width: 1360, height: 768 } },
++      formSettings: { current: { steps: 4, guidance: 1, width: 1360, height: 768 } },
++      sizeChosen,
++      pickKeepsRestored: () => false,
++      explicitFamily: () => null,
++      recommendedSettingsFor: () => null,
++      savedSettingsFor: () => saved,
++      defaultsFor: () => ({ steps: 1, guidance: 0 }),
++      defaultSizeFor,
++      defaultsKeyFor: (repo: string) => repo,
++      loraPresetRecipe: () => null,
++      pickRecipe: (recipe: unknown) => recipe,
++      sameSettings: () => true,
++      matchAspect: () => ({ key: "1:1", portrait: false }),
++      chooseSize: () => (sizeChosen.current = true),
++      setWidth: (width: number) => sizes.push(width),
++      setHeight: (height: number) => sizes.push(height),
++    })("stabilityai/sdxl-turbo", "auto");
++    return sizes;
++  };
++  assert.deepEqual(pick(false, null), [512, 512]);
++  assert.deepEqual(pick(true, null), []);
++  assert.deepEqual(pick(true, { steps: 2, guidance: 0 }), []);
++  assert.deepEqual(pick(true, { steps: 2, guidance: 0, width: 640, height: 448 }), [640, 448]);
++  const restored = { width: 768, height: 512, fromLoad: true };
++  assert.deepEqual(startSizeAfterPick(restored, restored, null, DEFAULT_RESOLUTION), { width: 1024, height: 1024, fromLoad: false });
+ });
+diff --git a/studio/frontend/tests/video-keyframe-canvas.test.ts b/studio/frontend/tests/video-keyframe-canvas.test.ts
+index b2136506bdb..5c54a11cb08 100644
+--- a/studio/frontend/tests/video-keyframe-canvas.test.ts
++++ b/studio/frontend/tests/video-keyframe-canvas.test.ts
+@@ -262,7 +262,7 @@ test("the page applies the first-render size when the family loads, behind the m
+   assert.ok(start >= 0);
+   const effect = page.slice(start, page.indexOf("keptNumFrames(", start));
+   const gate = effect.indexOf(
+-    "if (familyChanged && loadedFamily && applyFamilyDefault && !resolutionChosen.current) {",
++    "if (newFamily && applyFamilyDefault && !resolutionChosen.current) {",
+   );
+   assert.ok(gate >= 0, "the clip-length gate, and never over a size the user chose");
+   const apply = effect.slice(gate);
+@@ -276,5 +276,6 @@ test("the page applies the first-render size when the family loads, behind the m
+   const applySize = page.slice(page.indexOf("const applySize = ("), page.indexOf("const applySize = (") + 400);
+   assert.match(applySize, /resolutionChosen\.current = true;/);
+   const restore = page.slice(page.indexOf("const restoreSettings = useCallback("));
+-  assert.match(restore.slice(0, restore.indexOf("setResolutionIntent(size)")), /resolutionChosen\.current = true;/);
++  const restored = restore.slice(0, restore.indexOf("setResolutionIntent([video.width, video.height])"));
++  assert.match(restored, /resolutionChosen\.current = false;/, "a clip's own size does not follow to another model");
+ });
+diff --git a/studio/frontend/tests/video-size-leaves-with-its-reason.test.ts b/studio/frontend/tests/video-size-leaves-with-its-reason.test.ts
+new file mode 100644
+index 00000000000..d26f04dd183
+--- /dev/null
++++ b/studio/frontend/tests/video-size-leaves-with-its-reason.test.ts
+@@ -0,0 +1,104 @@
++// SPDX-License-Identifier: AGPL-3.0-only
++// Copyright 2026-present the Unsloth AI Inc. team. All rights reserved. See /studio/LICENSE.AGPL-3.0
++
++import assert from "node:assert/strict";
++import test from "node:test";
++
++import { effect, handler } from "./helpers/page-code.ts";
++
++const PAGE = "features/video/video-page.tsx";
++type Size = [number, number];
++
++test("a picture's own size is not stored as the size of the form", () => {
++  for (const keepsCanvas of [true, false]) {
++    const stored = handler<() => { width: number; height: number }>(PAGE, "videoPresetParams", {
++      videoSize: [928, 928],
++      matchedResolution: [704, 1280],
++      sourceSized: true,
++      keepsCanvas,
++      pendingPresetFps: null,
++      status: null,
++      fpsOptions: null,
++    })();
++    assert.deepEqual([stored.width, stored.height], [928, 928]);
++  }
++});
++
++function openPage(remembered: string) {
++  const store = { hand: remembered };
++  const chosen = { current: false };
++  const handSize = { current: remembered as string | null };
++  const apply = handler<(params: object) => unknown>(PAGE, "applyVideoPresetParams", {
++    restoredClip: { current: null },
++    restoredSizeRef: { current: false },
++    durationChosen: { current: false },
++    resolutionChosen: chosen,
++    handSize,
++    heldVideoSize: (width: number, height: number) => [width, height],
++    presetFps: () => null,
++    presetDurationOptions: () => [],
++    closestDurationIndex: () => 0,
++    videoSizeAspect: () => ({ key: "1:1", portrait: false }),
++  });
++  const remember = (videoSize: Size, hydrated = true) =>
++    effect(PAGE, "storeHandSize(", {
++      videoPresets: { hydrated },
++      resolutionChosen: chosen,
++      videoSize,
++      storeHandSize: (size: string) => (store.hand = size),
++    })();
++  return { store, chosen, apply, remember };
++}
++
++test("a size chosen by hand is still the user's when the page opens again, an automatic one is not", () => {
++  const first = openPage("");
++  first.chosen.current = true;
++  first.remember([928, 928]);
++  assert.equal(first.store.hand, "928x928");
++
++  const again = openPage(first.store.hand);
++  again.remember([768, 512], false);
++  assert.equal(again.store.hand, "928x928", "nothing is written before the stored form is read");
++  again.apply({ width: 928, height: 928 });
++  again.remember([928, 928]);
++  assert.deepEqual([again.chosen.current, again.store.hand], [true, "928x928"]);
++  again.apply({ width: 928, height: 928 });
++  assert.equal(again.chosen.current, false, "a preset picked later sets the size itself");
++
++  const other = openPage("928x928");
++  other.apply({ width: 1280, height: 704 });
++  other.remember([1280, 704]);
++  assert.deepEqual([other.chosen.current, other.store.hand], [false, ""]);
++});
++
++test("a new model brings its size, the same one loaded again and a size chosen by hand keep theirs", () => {
++  const shown: Size[] = [];
++  const page: Record<string, unknown> = {
++    prevFamilyRef: { current: null },
++    prevFpsRef: { current: 24 },
++    sizedFamily: { current: null },
++    familySeeded: { current: true },
++    durationChosen: { current: true },
++    resolutionChosen: { current: false },
++    pickRecipeSuperseded: { current: null },
++    videoPresets: { storedRecipe: false },
++    shouldApplyModelDefaults: () => true,
++    restoredClipLanded: () => false,
++    fps: 24,
++    residentWidth: undefined,
++    familyFirstRenderResolution: () => [1280, 704],
++    showResolution: (size: Size) => shown.push(size),
++  };
++  const load = (loadedFamily: string | null) =>
++    effect(PAGE, "const familyChanged = loadedFamily", { ...page, loadedFamily, status: { defaults: {} } })();
++  load("minimax-h3");
++  load(null);
++  load("minimax-h3");
++  assert.equal(shown.length, 1, "Reapply keeps the size of a restored clip");
++  load(null);
++  load("wan2.2-ti2v-5b");
++  assert.equal(shown.length, 2);
++  (page.resolutionChosen as { current: boolean }).current = true;
++  load("ltx-2");
++  assert.equal(shown.length, 2);
++});
+diff --git a/studio/frontend/tests/video-start-frame-upload.test.ts b/studio/frontend/tests/video-start-frame-upload.test.ts
+index 4503e5a202e..c65207e22bc 100644
+--- a/studio/frontend/tests/video-start-frame-upload.test.ts
++++ b/studio/frontend/tests/video-start-frame-upload.test.ts
+@@ -110,7 +110,7 @@ test("a keyframe selects Match source only where it does not keep the canvas", (
+ });
+ 
+ test("a picture's own shape is not kept as the size of the next clip without a picture", () => {
+-  assert.match(page, /const resolution = \(sourceSized && !keepsCanvas && matchedResolution\) \|\| videoSize;/);
++  assert.match(page, /return \{\s*negativePrompt,\s*width: videoSize\[0\],\s*height: videoSize\[1\],/);
+   // A preset picked beside a picture gives the pixel count, not a stretched picture.
+   assert.match(page, /setMatchSource\(\(on\) => on && keepsCanvas\);/);
+ });
