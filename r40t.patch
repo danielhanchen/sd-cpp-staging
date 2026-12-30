@@ -1,0 +1,277 @@
+diff --git a/studio/frontend/src/features/generation-presets/use-media-generation-presets.ts b/studio/frontend/src/features/generation-presets/use-media-generation-presets.ts
+index 31be4dfda02..02eff974085 100644
+--- a/studio/frontend/src/features/generation-presets/use-media-generation-presets.ts
++++ b/studio/frontend/src/features/generation-presets/use-media-generation-presets.ts
+@@ -49,6 +49,8 @@ export interface MediaGenerationPresetsOptions<Params extends object> {
+   // false: reopening loads the active named preset, not unsaved edits.
+   restoreWorkingParams?: boolean;
+   untouchedIsFresh?: boolean;
++  // An unconfirmed pick can temporarily replace the recipe on the form.
++  deferRecipeSave?: () => boolean;
+ }
+ 
+ export function useMediaGenerationPresets<Params extends object>({
+@@ -59,6 +61,7 @@ export function useMediaGenerationPresets<Params extends object>({
+   normalizeParams,
+   restoreWorkingParams = true,
+   untouchedIsFresh = false,
++  deferRecipeSave,
+ }: MediaGenerationPresetsOptions<Params>) {
+   const paramsKey = useCallback(
+     (params: Params) =>
+@@ -267,8 +270,9 @@ export function useMediaGenerationPresets<Params extends object>({
+     [activePreset, currentParams],
+   );
+   useLayoutEffect(() => {
+-    latestSettingsRef.current = settings;
+-  }, [settings]);
++    // The unload flush must use the same snapshot as the timed save.
++    if (!deferRecipeSave?.()) latestSettingsRef.current = settings;
++  }, [deferRecipeSave, settings]);
+ 
+   // One write at a time, or an older snapshot could land last and win.
+   const queueWrite = useCallback((write: () => Promise<unknown>) => {
+@@ -278,7 +282,7 @@ export function useMediaGenerationPresets<Params extends object>({
+   }, []);
+ 
+   useEffect(() => {
+-    if (!presetsReady) {
++    if (!presetsReady || deferRecipeSave?.()) {
+       return;
+     }
+     const timer = window.setTimeout(() => {
+@@ -289,7 +293,7 @@ export function useMediaGenerationPresets<Params extends object>({
+       );
+     }, 400);
+     return () => window.clearTimeout(timer);
+-  }, [kind, presetsReady, queueWrite, settings]);
++  }, [deferRecipeSave, kind, presetsReady, queueWrite, settings]);
+ 
+   useEffect(() => {
+     if (!presetsReady) {
+diff --git a/studio/frontend/src/features/images/images-page.tsx b/studio/frontend/src/features/images/images-page.tsx
+index 8e58c3f55d7..54c2ff8ac56 100644
+--- a/studio/frontend/src/features/images/images-page.tsx
++++ b/studio/frontend/src/features/images/images-page.tsx
+@@ -1749,6 +1749,15 @@ type PickRevert = {
+   releaseRecipeClaim?: () => void;
+   appliedSteps?: number;
+   appliedGuidance?: number;
++  canvas?: {
++    width: number;
++    height: number;
++    aspect: string;
++    portrait: boolean;
++    page: PageSize | null;
++    chosen: boolean;
++    applied: { width: number; height: number };
++  };
+ };
+ 
+ type LoadAdvanced = Pick<
+@@ -1883,14 +1892,18 @@ export function ImagesPage({
+   const pickDefaults = useRef<{ steps: number; guidance: number } | null>(null);
+   const pickAwaitsSize = useRef(false);
+   const pageSize = useRef<PageSize | null>({ ...DEFAULT_RESOLUTION, fromLoad: false });
+-  const formSize = useRef({ width, height });
+-  useEffect(() => {
+-    formSize.current = { width, height };
++  const quantRevert = useRef<PickRevert | null>(null);
++  const formSize = useRef({ width, height, aspect, portrait });
++  useLayoutEffect(() => {
++    formSize.current = { width, height, aspect, portrait };
+     if (!sameSize(pageSize.current, formSize.current)) pageSize.current = null;
+-  }, [width, height]);
++    const pick = quantRevert.current;
++    if (pick?.canvas && !sameSize(pick.canvas.applied, formSize.current)) pick.canvas = undefined;
++  }, [width, height, aspect, portrait]);
+   // Picking the shown size changes no state, so the effect above misses it.
+   const sizeChosen = useRef(false);
+   const chooseSize = useCallback(() => {
++    if (quantRevert.current) quantRevert.current.canvas = undefined;
+     pageSize.current = null;
+     sizeChosen.current = true;
+   }, []);
+@@ -1911,6 +1924,14 @@ export function ImagesPage({
+     if (!pickRecipeSuperseded.current?.()) {
+       setSteps((cur) => (cur === r.appliedSteps ? r.steps : cur));
+       setGuidance((cur) => (cur === r.appliedGuidance ? r.guidance : cur));
++      if (r.canvas) {
++        pageSize.current = r.canvas.page;
++        sizeChosen.current = r.canvas.chosen;
++        setWidth(r.canvas.width);
++        setHeight(r.canvas.height);
++        setAspect(r.canvas.aspect);
++        setPortrait(r.canvas.portrait);
++      }
+     }
+     pickRecipeSuperseded.current = null;
+     dismissModelSettings("image");
+@@ -2314,7 +2335,6 @@ export function ImagesPage({
+   // What the load POST unloaded to make room, shown on the "Model loaded" toast it ends with.
+   const pendingEvicted = useRef<EvictedSlot[]>([]);
+   const lastLoadSig = useRef<string | null>(null);
+-  const quantRevert = useRef<PickRevert | null>(null);
+   // Keeps Generate off, since busy is not set while a pick plans or downloads.
+   const [pickInFlight, setPickInFlight] = useState(false);
+   // Staging does not set `busy`, so a second pick can overwrite quantRevert meanwhile.
+@@ -2492,7 +2512,14 @@ export function ImagesPage({
+     setCount(params.runs);
+     return params;
+   }, [setPageSize]);
++  // Until the load starts, the form's recipe is only on trial: a closed page comes back with the one before it.
++  const planningPick = pickInFlight && busy !== "loading";
++  const deferRecipeSave = useCallback(
++    () => planningPick && !pickRecipeSuperseded.current?.(),
++    [planningPick],
++  );
+   const imagePresets = useMediaGenerationPresets({
++    deferRecipeSave,
+     kind: "image",
+     defaultParams: imageDefaultRecipe,
+     currentParams: imagePresetParams,
+@@ -2559,8 +2586,15 @@ export function ImagesPage({
+           ? { width: published.width, height: published.height }
+           : defaultSizeFor(recipeKey);
+       if (nativeSize) {
++        // Re-picks share one rollback to the size before the first pick.
++        const beforeSize = revert?.canvas ?? {
++          ...formSize.current,
++          page: pageSize.current,
++          chosen: sizeChosen.current,
++        };
+         if (saved?.width && saved.height) chooseSize();
+         else setPageSize({ ...nativeSize, fromLoad: false });
++        if (revert) revert.canvas = { ...beforeSize, applied: nativeSize };
+         setWidth(nativeSize.width);
+         setHeight(nativeSize.height);
+         const matched = matchAspect(nativeSize.width, nativeSize.height);
+diff --git a/studio/frontend/src/features/video/video-page.tsx b/studio/frontend/src/features/video/video-page.tsx
+index e2018c82c2f..cfec02cc158 100644
+--- a/studio/frontend/src/features/video/video-page.tsx
++++ b/studio/frontend/src/features/video/video-page.tsx
+@@ -1123,6 +1123,7 @@ type PickRevert = {
+   appliedGuidance?: number;
+   modelSeeded?: boolean;
+   familySeeded?: boolean;
++  size?: { former: [number, number]; applied: [number, number]; showFormer: () => void };
+ };
+ type VideoLoadAdvanced = Pick<
+   VideoLoadRequest,
+@@ -1302,6 +1303,8 @@ function VideoGenerator({
+     if (!pickRecipeSuperseded.current?.()) {
+       setSteps((cur) => (cur === r.appliedSteps ? r.steps : cur));
+       setGuidance((cur) => (cur === r.appliedGuidance ? r.guidance : cur));
++      const [width, height] = resolutionIntentRef.current;
++      if (r.size && width === r.size.applied[0] && height === r.size.applied[1]) r.size.showFormer();
+     }
+     if (r.modelSeeded != null) modelSeeded.current = r.modelSeeded;
+     if (r.familySeeded != null) familySeeded.current = r.familySeeded;
+@@ -1866,7 +1869,13 @@ function VideoGenerator({
+     },
+     [presetDurationOptions, presetFps, sizeLimits],
+   );
++  // Until the load starts, the form's recipe is only on trial: a closed page comes back with the one before it.
++  const deferRecipeSave = useCallback(
++    () => quantRevert.current !== null && busy !== "loading" && !pickRecipeSuperseded.current?.(),
++    [busy],
++  );
+   const videoPresets = useMediaGenerationPresets({
++    deferRecipeSave,
+     kind: "video",
+     defaultParams: videoDefaultRecipe,
+     currentParams: videoPresetParams,
+@@ -1921,7 +1930,13 @@ function VideoGenerator({
+       setGuidance(recommended.guidance);
+       const savedSize: [number, number] | null =
+         saved?.width && saved.height ? [saved.width, saved.height] : null;
+-      if (savedSize) showResolution(savedSize);
++      if (savedSize) {
++        if (revert) {
++          const former = revert.size?.former ?? resolutionIntentRef.current;
++          revert.size = { former, applied: savedSize, showFormer: () => showResolution(former) };
++        }
++        showResolution(savedSize);
++      }
+       if (revert) {
+         revert.appliedSteps = recommended.steps;
+         revert.appliedGuidance = recommended.guidance;
+diff --git a/studio/frontend/tests/image-generation-canvas-defaults.test.ts b/studio/frontend/tests/image-generation-canvas-defaults.test.ts
+index 31bfff116bb..402b3483f65 100644
+--- a/studio/frontend/tests/image-generation-canvas-defaults.test.ts
++++ b/studio/frontend/tests/image-generation-canvas-defaults.test.ts
+@@ -156,6 +156,19 @@ test("a load that names no size changes nothing, except to undo an earlier CPU s
+   }
+ });
+ 
++test("cancelling a model pick restores the previous canvas, but never over a new size choice", () => {
++  const source = readFileSync(new URL("../src/features/images/images-page.tsx", import.meta.url), "utf8");
++  const pick = source.slice(source.indexOf("const applyImageModelDefaults ="), source.indexOf("const [loadToast]"));
++  assert.match(pick, /revert\?\.canvas \?\? \{/);
++  assert.ok(pick.indexOf("revert.canvas =") > pick.indexOf("if (nativeSize)"));
++  const rollback = source.slice(source.indexOf("const revertPick ="), source.indexOf("const [pendingModelDefaults"));
++  assert.match(rollback, /if \(!pickRecipeSuperseded[\s\S]+if \(r.canvas\)/);
++  for (const field of ["width", "height", "aspect", "portrait"]) {
++    assert.ok(rollback.includes(`(r.canvas.${field})`), field);
++  }
++  assert.match(source, /const chooseSize = useCallback[^}]*quantRevert.current.canvas = undefined/);
++});
++
+ test("a size the user picks counts as chosen even when the form already shows it", () => {
+   const source = readFileSync(new URL("../src/features/images/images-page.tsx", import.meta.url), "utf8");
+   const choices = [
+diff --git a/studio/frontend/tests/media-generation-preset-claims.test.ts b/studio/frontend/tests/media-generation-preset-claims.test.ts
+index 1e658620e86..6a5c22c2f0f 100644
+--- a/studio/frontend/tests/media-generation-preset-claims.test.ts
++++ b/studio/frontend/tests/media-generation-preset-claims.test.ts
+@@ -68,6 +68,27 @@ for (const [page, source] of [
+   });
+ }
+ 
++test("closing Images at download consent keeps the recipe of the model Generate recalls", () => {
++  assert.match(IMAGES, /const planningPick = pickInFlight && busy !== "loading";/);
++  assert.match(IMAGES, /planningPick && !pickRecipeSuperseded\.current\?\.\(\)/);
++  assert.match(IMAGES, /useMediaGenerationPresets\(\{\s*deferRecipeSave,/);
++  assert.match(VIDEO, /useMediaGenerationPresets\(\{\s*deferRecipeSave,/);
++  const video = VIDEO.match(/const deferRecipeSave = useCallback\(\s*(\(\) => [^\n]*),\s*\[busy\]/)?.[1];
++  assert.ok(video);
++  const deferred = (picked: object | null, busy: string | null, superseded: boolean) =>
++    new Function("quantRevert", "busy", "pickRecipeSuperseded", `return (${video})()`)(
++      { current: picked }, busy, { current: () => superseded },
++    );
++  assert.equal(deferred({}, null, false), true);
++  assert.equal(deferred({}, "loading", false), false, "a started load saves its settings");
++  assert.equal(deferred({}, null, true), false, "a preset chosen after the pick is the user's own");
++  assert.equal(deferred(null, null, false), false);
++  // Both the 400 ms timer and the beforeunload flush write currentParams.
++  assert.match(HOOK, /if \(!deferRecipeSave\?\.\(\)\) latestSettingsRef\.current = settings;/);
++  assert.match(HOOK, /if \(!presetsReady \|\| deferRecipeSave\?\.\(\)\) \{\s*return;\s*\}\s*const timer/);
++  assert.match(HOOK, /\[deferRecipeSave, kind, presetsReady, queueWrite, settings\]/);
++});
++
+ test("the form claim counter is readable, so a pick can tell it was superseded", () => {
+   assert.match(HOOK, /const formClaimId = useCallback\(\(\) => formClaim\.current, \[\]\);/);
+   assert.match(HOOK, /^\s+formClaimId,$/m, "and returned from the hook");
+diff --git a/studio/frontend/tests/restored-recipe-keeps-steps.test.ts b/studio/frontend/tests/restored-recipe-keeps-steps.test.ts
+index c835db11cb3..b3eeb45079c 100644
+--- a/studio/frontend/tests/restored-recipe-keeps-steps.test.ts
++++ b/studio/frontend/tests/restored-recipe-keeps-steps.test.ts
+@@ -587,3 +587,18 @@ test("Video: a failed load of another model keeps the restored precision", () =>
+   assert.deepEqual(sent(loadOptions("Wan-AI/wan", { kind: "pipeline", displayRepoId: clip.model })), ["int8", "fp8"]);
+   assert.deepEqual(sent(loadOptions("Lightricks/ltx", { kind: "pipeline" })), [undefined, undefined]);
+ });
++
++test("Video: a cancelled pick gives back the size too, unless another one was chosen meanwhile", () => {
++  for (const chosen of [null, [960, 544]]) {
++    const { form, pick } = video();
++    const page = openPage("features/video/video-page.tsx", /^revertPick$/, {}, form);
++    form.savedSettingsFor = () => ({ steps: 8, guidance: 1, width: 1280, height: 704 });
++    form.showResolution = (size: number[]) => void (form.resolutionIntentRef.current = size);
++    pick("org/one");
++    pick("org/two");
++    assert.deepEqual([form.steps, form.guidance, ...form.resolutionIntentRef.current], [8, 1, 1280, 704]);
++    if (chosen) form.resolutionIntentRef.current = chosen;
++    page.revertPick(form.quantRevert.current);
++    assert.deepEqual([form.steps, form.guidance, ...form.resolutionIntentRef.current], [30, 3, ...(chosen ?? [832, 480])]);
++  }
++});
