@@ -84,10 +84,10 @@ index 0c3e28f0d0f..91610635631 100644
          return any(self._released_transformer_cached(repo) for repo in dict.fromkeys(repos) if repo)
 diff --git a/studio/backend/core/inference/files_not_here.py b/studio/backend/core/inference/files_not_here.py
 new file mode 100644
-index 00000000000..67b74da34ff
+index 00000000000..07169d5c54a
 --- /dev/null
 +++ b/studio/backend/core/inference/files_not_here.py
-@@ -0,0 +1,113 @@
+@@ -0,0 +1,126 @@
 +# SPDX-License-Identifier: AGPL-3.0-only
 +# Copyright 2026-present the Unsloth AI Inc. team. All rights reserved. See /studio/LICENSE.AGPL-3.0
 +
@@ -174,10 +174,10 @@ index 00000000000..67b74da34ff
 +    model: str,
 +    lacks: Callable[[], bool],
 +    plan: Callable[[], dict],
-+    may_download: bool = False,
++    ask: Optional[Callable[[], Any]] = None,
 +) -> None:
-+    """``plan`` asks the Hub for the size, and a plan without a missing file overrules ``lacks``.
-+    A load that ``may_download`` is refused only while the Hub does not answer."""
++    """``plan`` gives the size, and a plan without a missing file overrules ``lacks``.
++    ``ask``, one question to the Hub, is given for a load that may download: refused only if nobody answers."""
 +    try:
 +        if not lacks():
 +            return
@@ -185,22 +185,35 @@ index 00000000000..67b74da34ff
 +        logger.debug("media.files_not_here: skipped (%r)", exc)
 +        return
 +    size: Optional[int] = None
-+    unanswered = False
 +    try:
 +        planned = plan()
-+        unanswered = bool(planned.get("plan_failed"))
-+        if not unanswered:
++        if not planned.get("plan_failed"):
 +            entries = planned.get("entries") or []
 +            size = sum(int(entry.get("bytes") or 0) for entry in entries)
 +            if not entries:
 +                return
 +    except Exception as exc:  # noqa: BLE001 -- offline: refused without a size
 +        logger.info("media.files_not_here: no size for %s (%s)", model, type(exc).__name__)
-+        unanswered = hub_reachability.hub_unanswered(exc)
-+    if may_download and not unanswered:
++    if ask is not None and (size is not None or not _unanswered(ask)):
 +        return
 +    logger.info("media.files_not_here: %s is refused before anything is unloaded", model)
-+    raise FilesNotHereError(kind, model, size, unreachable = may_download)
++    raise FilesNotHereError(kind, model, size, unreachable = ask is not None)
++
++
++def _unanswered(ask: Callable[[], Any]) -> bool:
++    try:
++        ask()
++        return False
++    except Exception as exc:  # noqa: BLE001 -- 401, 403 and 404 are answers
++        return hub_reachability.hub_unanswered(exc)
++
++
++def hub_question(repo_id: str, hf_token: Optional[str]) -> Callable[[], Any]:
++    def ask() -> Any:
++        from huggingface_hub import HfApi
++        return hub_reachability.model_info(HfApi(token = hf_token or None), repo_id)
++
++    return ask
 diff --git a/studio/backend/core/inference/media_load_ids.py b/studio/backend/core/inference/media_load_ids.py
 index 4edceb5efc9..6ebf1550b8a 100644
 --- a/studio/backend/core/inference/media_load_ids.py
@@ -300,7 +313,7 @@ index aa0629e2849..51ab3545c54 100644
          self,
          fam: Any,
 diff --git a/studio/backend/routes/inference.py b/studio/backend/routes/inference.py
-index bb509acf6a7..947ae2c5c97 100644
+index bb509acf6a7..792f870fd7d 100644
 --- a/studio/backend/routes/inference.py
 +++ b/studio/backend/routes/inference.py
 @@ -59587,6 +59587,42 @@ async def media_load_cards(
@@ -390,7 +403,7 @@ index bb509acf6a7..947ae2c5c97 100644
  
      backend = get_diffusion_backend()
      try:
-@@ -60259,6 +60270,40 @@ async def load_diffusion_model_gated(
+@@ -60259,6 +60270,42 @@ async def load_diffusion_model_gated(
              preflighted = engine_for(pending_name)
              await asyncio.to_thread(_preflight, preflighted)
  
@@ -425,13 +438,15 @@ index bb509acf6a7..947ae2c5c97 100644
 +                request.display_repo_id or request.model_path,
 +                _lacks_files,
 +                lambda: _plan_image_files(request, backend, kind, gpu_ordinal),
-+                may_download = allow_network and not hub_reachability.offline_mode(),
++                ask = files_not_here.hub_question(request.model_path, request.hf_token)
++                if allow_network and not hub_reachability.offline_mode()
++                else None,
 +            )
 +
          from utils.multi_model_settings import get_multi_model_mode
  
          # Read outside the arbiter lock.
-@@ -60598,6 +60643,8 @@ async def load_diffusion_model_gated(
+@@ -60598,6 +60645,8 @@ async def load_diffusion_model_gated(
          raise account_access.gpu_busy_error() from exc
      except MultiModelAlwaysRefusal as exc:
          raise exc.as_http_exception() from exc
@@ -441,7 +456,7 @@ index bb509acf6a7..947ae2c5c97 100644
          raise HTTPException(status_code = 409, detail = str(exc))
  
 diff --git a/studio/backend/routes/video.py b/studio/backend/routes/video.py
-index a4e2ebefc11..cf5018a8457 100644
+index a4e2ebefc11..b3ee76bd833 100644
 --- a/studio/backend/routes/video.py
 +++ b/studio/backend/routes/video.py
 @@ -189,6 +189,39 @@ def _loras_active(loras: Any) -> bool:
@@ -528,7 +543,7 @@ index a4e2ebefc11..cf5018a8457 100644
  
      backend = get_video_backend()
      try:
-@@ -599,6 +616,37 @@ async def load_video_model_gated(
+@@ -599,6 +616,39 @@ async def load_video_model_gated(
              request.hf_token,
              not user_initiated,
          )
@@ -559,14 +574,16 @@ index a4e2ebefc11..cf5018a8457 100644
 +            request.display_repo_id or request.model_path,
 +            _lacks_files,
 +            lambda: _plan_video_files(request, backend, kind, gpu_ordinal),
-+            may_download = user_initiated
++            ask = files_not_here.hub_question(request.model_path, request.hf_token)
++            if user_initiated
 +            and not request.local_files_only
-+            and not hub_reachability.offline_mode(),
++            and not hub_reachability.offline_mode()
++            else None,
 +        )
          # CPU loads take no GPU from chat; they only release stale VIDEO ownership, owner-guarded.
          device = await asyncio.to_thread(
              lambda: video_sd_cpp.host_device()
-@@ -613,8 +661,6 @@ async def load_video_model_gated(
+@@ -613,8 +663,6 @@ async def load_video_model_gated(
              if await asyncio.to_thread(native_engine_on_gpu_beside_cpu_torch):
                  device = "gpu"
  
@@ -575,7 +592,7 @@ index a4e2ebefc11..cf5018a8457 100644
          same_key = (
              await asyncio.to_thread(load_key, asked, gpu_ordinal, backend, fam)
              if user_initiated
-@@ -814,6 +860,8 @@ async def load_video_model_gated(
+@@ -814,6 +862,8 @@ async def load_video_model_gated(
          raise HTTPException(status_code = 400, detail = redact_native_paths(str(exc)))
      except account_access.GpuBusyForAnotherAccountError as exc:
          raise account_access.gpu_busy_error() from exc
@@ -586,10 +603,10 @@ index a4e2ebefc11..cf5018a8457 100644
      except RuntimeError as exc:
 diff --git a/studio/backend/tests/test_media_files_not_here.py b/studio/backend/tests/test_media_files_not_here.py
 new file mode 100644
-index 00000000000..ad100cba667
+index 00000000000..2ddf23aad72
 --- /dev/null
 +++ b/studio/backend/tests/test_media_files_not_here.py
-@@ -0,0 +1,284 @@
+@@ -0,0 +1,308 @@
 +# SPDX-License-Identifier: AGPL-3.0-only
 +# Copyright 2026-present the Unsloth AI Inc. team. All rights reserved. See /studio/LICENSE.AGPL-3.0
 +
@@ -839,21 +856,45 @@ index 00000000000..ad100cba667
 +        self.response = type("Response", (), {"status_code": status})()
 +
 +
-+@pytest.mark.parametrize(
-+    "plan", [{"entries": [], "plan_failed": True}, _Answer(503), ConnectionError("no network")]
-+)
-+def test_a_load_that_may_download_is_refused_while_the_hub_does_not_answer(route, plan):
++def _hub_says(monkeypatch, answer):
++    from core.inference import hub_reachability
++
++    asked: list = []
++
++    def model_info(api, repo_id, **_kw):
++        asked.append(repo_id)
++        if isinstance(answer, Exception):
++            raise answer
++
++    monkeypatch.setattr(hub_reachability, "model_info", model_info)
++    return asked
++
++
++FAILED_PLANS = [{"entries": [], "plan_failed": True}, ValueError("no plan")]
++
++
++@pytest.mark.parametrize("plan", FAILED_PLANS)
++@pytest.mark.parametrize("answer", [_Answer(503), _Answer(429), ConnectionError("no network")])
++def test_a_load_that_may_download_is_refused_while_the_hub_does_not_answer(
++    route, monkeypatch, plan, answer
++):
 +    load, evicted = route
-+    answer, backend = load(plan = plan, local_files_only = False)
-+    assert answer.status_code == 409 and "does not answer" in answer.json()["detail"]
++    asked = _hub_says(monkeypatch, answer)
++    reply, backend = load(plan = plan, local_files_only = False)
++    assert reply.status_code == 409 and "does not answer" in reply.json()["detail"]
 +    assert evicted == [] and not getattr(backend, "last_load_kwargs", None)
++    assert len(asked) == 1
 +
 +
-+@pytest.mark.parametrize("plan", [_Answer(404), ValueError("no such file")])
-+def test_another_failure_of_the_size_question_leaves_a_downloading_load_as_it_was(route, plan):
++@pytest.mark.parametrize("plan", FAILED_PLANS)
++@pytest.mark.parametrize("answer", [None, _Answer(404), _Answer(403)])
++def test_another_failure_of_the_plan_leaves_a_downloading_load_as_it_was(
++    route, monkeypatch, plan, answer
++):
 +    load, _evicted = route
-+    answer, backend = load(plan = plan, local_files_only = False)
-+    assert answer.status_code == 200, answer.text
++    _hub_says(monkeypatch, answer)
++    reply, backend = load(plan = plan, local_files_only = False)
++    assert reply.status_code == 200, reply.text
 +    assert backend.last_load_kwargs
 +
 +
@@ -1035,6 +1076,19 @@ index f11bc457f30..23dd5b562da 100644
  });
  
  test("an upgrade seeds the map from the last-model slot, so picking that model keeps its paths", () => {
+diff --git a/studio/frontend/tests/image-engine-choice.test.ts b/studio/frontend/tests/image-engine-choice.test.ts
+index 803a58b2989..d819dc559ec 100644
+--- a/studio/frontend/tests/image-engine-choice.test.ts
++++ b/studio/frontend/tests/image-engine-choice.test.ts
+@@ -153,7 +153,7 @@ test("the native reload targets the resident GGUF, not a stale page load another
+ 
+ test("a refused load reseeds the Engine select from the resident build", () => {
+   const source = readSrc("features/images/images-page.tsx");
+-  assert.match(source, /setEngineSeed\(""\);[\s\S]{0,80}dismissLoadToast\(\);\s*(?:\/\/[^\n]*\n\s*const cancelledHere = [^\n]*\n\s*)?(?:if \((?:!cancelledHere && )?!offerLoadAnywayFor\(err\)\) )?reportLoadFailure\(err, "Failed to start load"\)/);
++  assert.match(source, /setEngineSeed\(""\);[\s\S]{0,80}dismissLoadToast\(\);\s*(?:if \(reload && snapshot[\s\S]{0,1000}?return false;\s*\}\s*)?(?:\/\/[^\n]*\n\s*const cancelledHere = [^\n]*\n\s*)?(?:if \((?:!cancelledHere && )?!offerLoadAnywayFor\(err\)\) )?reportLoadFailure\(err, "Failed to start load"\)/);
+ });
+ 
+ test("a staged pick snapshots its resolved engine for both the plan and the load", () => {
 diff --git a/studio/frontend/tests/images-download-consent.test.ts b/studio/frontend/tests/images-download-consent.test.ts
 index 2c83fb60b60..206a72a461b 100644
 --- a/studio/frontend/tests/images-download-consent.test.ts
