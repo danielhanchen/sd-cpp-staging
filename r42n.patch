@@ -1,0 +1,2229 @@
+diff --git a/studio/backend/core/inference/video_encode.py b/studio/backend/core/inference/video_encode.py
+index a41777d16a..af57e0c71d 100644
+--- a/studio/backend/core/inference/video_encode.py
++++ b/studio/backend/core/inference/video_encode.py
+@@ -8,7 +8,8 @@ from __future__ import annotations
+ import functools
+ import os
+ import platform
+-from typing import Any
++from fractions import Fraction
++from typing import Any, Union
+ 
+ from utils.audio_resampler import AudioResampler, free_resampler
+ 
+@@ -69,7 +70,7 @@ def _tag_bt709(target: Any) -> None:
+ 
+ def add_x264_stream(
+     container: Any,
+-    fps: int,
++    fps: Union[int, Fraction],
+     width: int,
+     height: int,
+     *,
+@@ -79,7 +80,8 @@ def add_x264_stream(
+     options = dict(x264_options())
+     if reference:
+         options["crf"] = str(REFERENCE_X264_CRF)
+-    stream = container.add_stream("libx264", rate = int(fps), options = options or None)
++    rate = fps if isinstance(fps, Fraction) else int(fps)
++    stream = container.add_stream("libx264", rate = rate, options = options or None)
+     stream.width = int(width)
+     stream.height = int(height)
+     stream.pix_fmt = "yuv420p"
+diff --git a/studio/backend/core/inference/video_gallery.py b/studio/backend/core/inference/video_gallery.py
+index 5ee27f3fdf..2f4ce1a5f3 100644
+--- a/studio/backend/core/inference/video_gallery.py
++++ b/studio/backend/core/inference/video_gallery.py
+@@ -44,6 +44,8 @@ logger = get_logger(__name__)
+ _ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,128}$")
+ _JOB_OUTCOME_KEY = "_worker_outcome"
+ _job_lock = threading.Lock()
++# New clip id -> the clip it continues, until save() writes it down.
++_continued: dict[str, str] = {}
+ _THUMBNAIL_WIDTH = 192
+ # A frame PNG is decoded and encoded whole, so refuse anything past 8K square.
+ _FRAME_MAX_PIXELS = 8192 * 8192
+@@ -171,6 +173,13 @@ def _write_mp4(dest: Path, mp4: Union[bytes, Path], meta: dict[str, Any]) -> Non
+         shutil.copyfileobj(src, out, 1024 * 1024)
+ 
+ 
++def note_continued(video_id: str, before: Optional[str]) -> None:
++    if before:
++        while len(_continued) >= 1024:  # renders that failed or were stopped
++            _continued.pop(next(iter(_continued)), None)
++        _continued[video_id] = before
++
++
+ def save(
+     mp4_bytes: Union[bytes, Path],
+     meta: dict[str, Any],
+@@ -180,6 +189,8 @@ def save(
+         video_id = uuid.uuid4().hex
+     elif not _ID_RE.match(video_id):
+         raise ValueError("Invalid video id.")
++    if before := _continued.pop(video_id, None):
++        meta = {**meta, "continued_from": before}
+     directory = gallery_dir()
+     mp4_path = directory / f"{video_id}.mp4"
+     mp4_tmp = directory / f".{video_id}.mp4.tmp"
+diff --git a/studio/backend/core/inference/video_join.py b/studio/backend/core/inference/video_join.py
+new file mode 100644
+index 0000000000..07bf4164c5
+--- /dev/null
++++ b/studio/backend/core/inference/video_join.py
+@@ -0,0 +1,460 @@
++# SPDX-License-Identifier: AGPL-3.0-only
++# Copyright 2026-present the Unsloth AI Inc. team. All rights reserved. See /studio/LICENSE.AGPL-3.0
++
++"""Clips that match keep their encoded pictures; the others are encoded again to fit the first one.
++
++The sound is always written anew as one track: every AAC file starts with about 1000 samples of
++encoder delay, so copied sound would drift a little further with each clip."""
++
++from __future__ import annotations
++
++import errno
++import os
++import tempfile
++import threading
++import time
++from collections.abc import Callable
++from dataclasses import dataclass
++from fractions import Fraction
++from pathlib import Path
++from typing import Any, Optional
++
++from core.inference import video_gallery
++from core.inference.video_color import hdr_transfer, sdr_image, tagged_rgb_kwargs
++from core.inference.video_encode import add_x264_stream, x264_frame, x264_reformatter
++from core.inference.video_frames import pixel_aspect, square_pixels
++from utils.audio_resampler import AudioResampler, freed_encoders
++from utils.cpu_threads import _usable_cpus
++from utils.media_tracks import picture_track, readable
++
++MAX_CLIPS = 200
++_SOUND_CHUNK = 1024
++_SOUND_BIT_RATE = 192_000
++_encoding = threading.Lock()
++
++
++class JoinError(ValueError):
++    """The message is written for the person who joins the clips."""
++
++
++class JoinStopped(Exception):
++    pass
++
++
++@dataclass
++class Clip:
++    id: str
++    path: Path
++    record: dict[str, Any]
++    width: int
++    height: int
++    rate: Fraction
++    seconds: Fraction
++    frames: int
++    turn: int
++    layout: Optional[tuple]
++    sound: Optional[tuple[int, int]]
++    # The next clip was continued from this one, so it starts with this clip's last frame.
++    drop_last: bool = False
++
++
++def _threads() -> int:
++    """Half of the processor at most: a picture or clip may render meanwhile."""
++    return min(8, max(1, _usable_cpus() // 2))
++
++
++def _sound_of(container: Any) -> Any:
++    return next((track for track in container.streams.audio if readable(track)), None)
++
++
++def _read(clip_id: str, number: int) -> Clip:
++    import av
++
++    from core.training.diffusion_h3_clips import display_rotation_degrees
++
++    path, record = video_gallery.owned_video_path(clip_id), video_gallery.get_record(clip_id)
++    if path is None or record is None:
++        raise JoinError(
++            f"Clip {number} is no longer in your videos. Remove it and join the others."
++        )
++    try:
++        with av.open(str(path), container_options = {"protocol_whitelist": "file"}) as src:
++            video = src.streams.video[picture_track(src)]
++            codec, sound = video.codec_context, _sound_of(src)
++            rate = Fraction(video.average_rate or video.guessed_rate or 0)
++            seconds = (
++                Fraction(video.duration) * video.time_base
++                if video.duration
++                else Fraction(src.duration or 0, 1_000_000)
++            )
++            frames = video.frames or round(seconds * rate)
++            if record.get("frame_rate"):
++                # A joined clip counts its hidden frames too, see _Copy.
++                rate, frames = Fraction(record["frame_rate"]), record["num_frames"]
++            if not (codec.width and codec.height and rate and frames and seconds):
++                raise ValueError("no picture")
++            turn = display_rotation_degrees(next(src.decode(video)), video)
++            width, height = codec.width, codec.height
++            aspect = pixel_aspect(video)
++            # A clip that a cloud service cut short with an edit list has more frames than it shows.
++            steady = abs(frames / rate - seconds) * rate < Fraction(1, 2)
++            layout = None
++            copyable = steady and not turn and aspect == 1.0 and codec.name in ("h264", "hevc")
++            if copyable and codec.extradata:
++                layout = (codec.name, codec.pix_fmt, bytes(codec.extradata))
++            if turn in (90, 270):
++                width, height = height, width
++            return Clip(
++                clip_id,
++                path,
++                record,
++                width,
++                height,
++                rate,
++                seconds,
++                frames,
++                turn,
++                layout,
++                (sound.codec_context.sample_rate, sound.codec_context.channels) if sound else None,
++            )
++    except (av.error.FFmpegError, StopIteration, IndexError, ValueError) as exc:
++        raise JoinError(f"Clip {number} cannot be read.") from exc
++
++
++def chain(clip_id: str) -> list[str]:
++    """The clip after every clip it was continued from, oldest first."""
++    found = [clip_id]
++    while len(found) < MAX_CLIPS:
++        record = video_gallery.get_record(found[0])
++        before = record and record.get("continued_from")
++        if not before or before in found or video_gallery.owned_video_path(before) is None:
++            break
++        found.insert(0, before)
++    return found
++
++
++def read_clips(clip_ids: list[str]) -> list[Clip]:
++    if len(clip_ids) < 2:
++        raise JoinError("Choose at least two clips to join.")
++    clips = [_read(clip_id, number) for number, clip_id in enumerate(clip_ids, 1)]
++    for clip, following in zip(clips, clips[1:]):
++        ends = (clip.id, *(clip.record.get("joined_from") or ())[-1:])
++        clip.drop_last = clip.frames > 1 and following.record.get("continued_from") in ends
++    return clips
++
++
++def _copies(clips: list[Clip]) -> bool:
++    first = clips[0]
++    return first.layout is not None and all(
++        (c.layout, c.width, c.height, c.rate)
++        == (first.layout, first.width, first.height, first.rate)
++        for c in clips
++    )
++
++
++def _shape(clip: Clip) -> str:
++    return f"{clip.width} x {clip.height} at {round(float(clip.rate), 2):g} frames per second"
++
++
++def _frames(clip: Clip, rate: Fraction) -> int:
++    return max(1, round(clip.seconds * rate) - clip.drop_last)
++
++
++def plan(clips: list[Clip]) -> dict[str, Any]:
++    first, copies = clips[0], _copies(clips)
++    frames = sum(_frames(clip, first.rate) for clip in clips)
++    note = None
++    if not copies:
++        odd = [
++            (number, clip)
++            for number, clip in enumerate(clips, 1)
++            if (clip.width, clip.height, clip.rate) != (first.width, first.height, first.rate)
++        ]
++        if len(odd) == 1:
++            note = (
++                f"Clip {odd[0][0]} is {_shape(odd[0][1])}. It is fitted to clip 1: {_shape(first)}."
++            )
++        elif odd:
++            *most, last = [str(number) for number, _ in odd]
++            named = f"Clips {', '.join(most)} and {last}"
++            note = (
++                f"{named if len(odd) < 6 else f'{len(odd)} of the clips'} have another size or "
++                f"frame rate. They are fitted to clip 1: {_shape(first)}."
++            )
++        else:
++            note = "These clips were saved in different ways, so the pictures are encoded again."
++    return {
++        "clip_ids": [clip.id for clip in clips],
++        "width": first.width,
++        "height": first.height,
++        "fps": max(1, round(first.rate)),
++        "num_frames": frames,
++        "duration_s": round(float(frames / first.rate), 3),
++        "has_audio": any(clip.sound for clip in clips),
++        "encodes": not copies,
++        "note": note,
++    }
++
++
++class _Sound:
++    """One AAC track that is exactly as long as the pictures, with silence where a clip has none."""
++
++    def __init__(self, av: Any, out: Any, clips: list[Clip]) -> None:
++        sounds = [clip.sound for clip in clips if clip.sound]
++        self.av, self.out = av, out
++        self.rate = min(48_000, max(rate for rate, _ in sounds))
++        self.layout = "stereo" if any(channels > 1 for _, channels in sounds) else "mono"
++        self.stream = out.add_stream("aac", rate = self.rate, layout = self.layout)
++        self.stream.codec_context.bit_rate = _SOUND_BIT_RATE
++        self.fifo = av.audio.fifo.AudioFifo()
++        self.written = self.start = self.end = 0
++        self.resampler: Any = None
++
++    def begin(self, start: Fraction, end: Fraction) -> None:
++        self.start, self.end = round(start * self.rate), round(end * self.rate)
++        self.resampler = AudioResampler(self.av, format = "fltp", layout = self.layout, rate = self.rate)
++        self.first = True
++
++    def add(self, frame: Any) -> None:
++        if self.first and frame is not None:
++            self.first = False
++            late = max(0, round((frame.time or 0) * self.rate))
++            self._silence(min(self.end, self.start + late))
++        for piece in self.resampler.resample(frame):
++            self._write(piece.to_ndarray())
++
++    def finish(self) -> None:
++        if not self.first:
++            self.add(None)
++        self._silence(self.end)
++
++    def _silence(self, until: int) -> None:
++        import numpy as np
++        channels = 2 if self.layout == "stereo" else 1
++        while self.written < until:
++            count = min(self.rate, until - self.written)
++            self._write(np.zeros((channels, count), dtype = np.float32))
++
++    def _write(self, samples: Any) -> None:
++        import numpy as np
++
++        samples = samples[:, : max(0, self.end - self.written)]
++        if not samples.shape[1]:
++            return
++        frame = self.av.AudioFrame.from_ndarray(
++            np.ascontiguousarray(samples), format = "fltp", layout = self.layout
++        )
++        frame.sample_rate, frame.pts = self.rate, self.written
++        frame.time_base = Fraction(1, self.rate)
++        self.written += samples.shape[1]
++        self.fifo.write(frame)
++        self._encode()
++
++    def _encode(self, last: bool = False) -> None:
++        while (frame := self.fifo.read(_SOUND_CHUNK, partial = last)) is not None:
++            for packet in self.stream.encode(frame):
++                self.out.mux(packet)
++
++    def close(self) -> None:
++        self._encode(last = True)
++        for packet in self.stream.encode():
++            self.out.mux(packet)
++
++
++class _Copy:
++    def __init__(self, av: Any, out: Any, template: Any, clips: list[Clip]) -> None:
++        add = getattr(out, "add_stream_from_template", None)
++        self.out = out
++        self.stream = add(template) if add else out.add_stream(template = template)
++        self.stream.time_base = template.time_base
++        # Safari plays HEVC only as hvc1.
++        self.stream.codec_context.codec_tag = template.codec_context.codec_tag
++        self.dts: Optional[int] = None
++
++    def begin(self, clip: Clip, stream: Any, start: Fraction, first_frame: int) -> None:
++        base = stream.time_base
++        self.shift = round(start / base) - (stream.start_time or 0)
++        # Cutting the last frame off would mean encoding the clip again: later pictures are stored
++        # before it. So it is shown for one tick of the clock, under 0.1 ms.
++        self.hidden_from = None
++        if clip.drop_last:
++            end = round((start + (clip.frames - 1) / clip.rate) / base)
++            self.hidden_from = end - 1
++
++    def add(self, packet: Any) -> None:
++        if packet.dts is None or not packet.size:
++            return
++        pts, dts = packet.pts + self.shift, packet.dts + self.shift
++        if self.hidden_from is not None and pts > self.hidden_from:
++            pts = self.hidden_from
++        if self.dts is not None:
++            dts = max(dts, self.dts + 1)
++        self.dts = dts
++        packet.pts, packet.dts, packet.stream = max(pts, dts), dts, self.stream
++        self.out.mux(packet)
++
++    def finish(self) -> None:
++        pass
++
++    def close(self) -> None:
++        pass
++
++
++class _Encode:
++    def __init__(self, av: Any, out: Any, template: Any, clips: list[Clip]) -> None:
++        self.av, self.out, self.clips = av, out, clips
++        self.rate = clips[0].rate
++        self.size = (clips[0].width // 2 * 2, clips[0].height // 2 * 2)
++        self.stream = add_x264_stream(out, self.rate, *self.size, reference = True)
++        self.stream.codec_context.thread_count = _threads()
++        self.reformatter = x264_reformatter(av, reference = True)
++        self.count = 0
++
++    def begin(self, clip: Clip, stream: Any, start: Fraction, first_frame: int) -> None:
++        stream.codec_context.thread_type = "AUTO"
++        stream.codec_context.thread_count = _threads()
++        self.clip, self.source, self.first = clip, stream, first_frame
++        self.end = first_frame + _frames(clip, self.rate)
++        self.held: Any = None
++        self.origin: Optional[Fraction] = None
++
++    def add(self, packet: Any) -> None:
++        for frame in packet.decode():
++            if self.origin is None:
++                self.origin = frame.pts * frame.time_base
++            shown = (frame.pts * frame.time_base - self.origin) * self.rate + self.first
++            # Half a frame of slack: clocks of 1/1000 s cannot say 1/24 s exactly.
++            self._show(shown - Fraction(1, 2))
++            self.held = frame
++
++    def finish(self) -> None:
++        if self.held is None:
++            raise JoinError("A clip has no picture that can be read.")
++        self._show(Fraction(self.end))
++        self.held = None
++
++    def _show(self, until: Fraction) -> None:
++        picture = None
++        while self.held is not None and self.count < min(until, self.end):
++            if picture is None:
++                picture = self._fitted(self.held)
++            frame = x264_frame(self.av, picture, reference = True, reformatter = self.reformatter)
++            frame.pts, frame.time_base = self.count, 1 / self.rate
++            self.count += 1
++            for packet in self.stream.encode(frame):
++                self.out.mux(packet)
++
++    def _fitted(self, frame: Any) -> Any:
++        import numpy as np
++        from PIL import Image, ImageOps
++
++        from core.training.diffusion_h3_clips import apply_display_rotation
++
++        image = square_pixels(frame.to_image(**tagged_rgb_kwargs(frame)), self.source)
++        image = apply_display_rotation(image, self.clip.turn, Image)
++        if hdr_transfer(self.source):
++            image = sdr_image(image, self.source)
++        if image.size != self.size:
++            image = ImageOps.pad(image, self.size, Image.LANCZOS)
++        return np.asarray(image)
++
++    def close(self) -> None:
++        for packet in self.stream.encode():
++            self.out.mux(packet)
++
++
++def _write(
++    clips: list[Clip], dest: Path, progress: Callable[[float], None], stopped: Callable[[], bool]
++) -> None:
++    import av
++
++    rate = clips[0].rate
++    total = sum(clip.path.stat().st_size for clip in clips)
++    seen = first_frame = 0
++    with (
++        av.open(str(clips[0].path)) as template,
++        freed_encoders(av.open(str(dest), "w", format = "mp4")) as out,
++    ):
++        writer = _Copy if _copies(clips) else _Encode
++        pictures = writer(av, out, template.streams.video[picture_track(template)], clips)
++        sound = _Sound(av, out, clips) if any(clip.sound for clip in clips) else None
++        for clip in clips:
++            start = first_frame / rate
++            end_frame = first_frame + _frames(clip, rate)
++            with av.open(str(clip.path)) as src:
++                video = src.streams.video[picture_track(src)]
++                track = _sound_of(src) if sound else None
++                pictures.begin(clip, video, start, first_frame)
++                if sound:
++                    sound.begin(start, end_frame / rate)
++                for packet in src.demux(*[s for s in (video, track) if s is not None]):
++                    if stopped():
++                        raise JoinStopped
++                    seen += packet.size
++                    if packet.stream.index == video.index:
++                        pictures.add(packet)
++                    else:
++                        for frame in packet.decode():
++                            sound.add(frame)
++                    progress(min(1.0, seen / total))
++                pictures.finish()
++                if sound:
++                    sound.finish()
++            first_frame = end_frame
++        pictures.close()
++        if sound:
++            sound.close()
++
++
++def join(
++    clips: list[Clip],
++    progress: Callable[[float], None] = lambda done: None,
++    stopped: Callable[[], bool] = lambda: False,
++) -> dict[str, Any]:
++    """Saves the joined clip as a new video; the parts stay."""
++    import av
++
++    facts = plan(clips)
++    models = {clip.record.get("model") for clip in clips}
++    meta = {
++        "prompt": f"Joined from {len(clips)} clips",
++        "negative_prompt": None,
++        **{key: facts[key] for key in ("width", "height", "num_frames", "fps", "duration_s")},
++        "steps": None,
++        "guidance": None,
++        "seed": None,
++        "has_audio": facts["has_audio"],
++        "model": models.pop() if len(models) == 1 else None,
++        "joined_from": facts["clip_ids"],
++        "continued_from": clips[0].record.get("continued_from"),
++        "frame_rate": str(clips[0].rate),
++    }
++    held = False
++    path: Optional[Path] = None
++    try:
++        # One at a time, see _threads.
++        while facts["encodes"] and not (held := _encoding.acquire(timeout = 0.5)):
++            if stopped():
++                raise JoinStopped
++        # Beside the clips: the system's temp folder is memory on many Linux systems.
++        fd, name = tempfile.mkstemp(prefix = ".join-", suffix = ".tmp", dir = video_gallery.gallery_dir())
++        os.close(fd)
++        path = Path(name)
++        _write(clips, path, progress, stopped)
++        if stopped():
++            raise JoinStopped
++        meta["created_at"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
++        return video_gallery.save(path, meta)
++    except FileNotFoundError as exc:
++        raise JoinError("One of the clips was deleted while they were joined.") from exc
++    except OSError as exc:
++        if exc.errno == errno.ENOSPC:
++            raise JoinError("There is not enough free disk space for the joined clip.") from exc
++        raise
++    except av.error.FFmpegError as exc:
++        raise JoinError("One of the clips is damaged and cannot be joined.") from exc
++    finally:
++        if held:
++            _encoding.release()
++        if path is not None:
++            path.unlink(missing_ok = True)
+diff --git a/studio/backend/core/library.py b/studio/backend/core/library.py
+index 9fa331636c..4d3d4fb8ca 100644
+--- a/studio/backend/core/library.py
++++ b/studio/backend/core/library.py
+@@ -574,6 +574,8 @@ def _media_details(record: dict) -> dict:
+         "edited": source is not None,
+         "workflow": record.get("workflow"),
+         "sourceId": (source or {}).get("id"),
++        "continuedFrom": record.get("continued_from"),
++        "joined": bool(record.get("joined_from")),
+     }
+ 
+ 
+diff --git a/studio/backend/models/inference.py b/studio/backend/models/inference.py
+index 9b7f4d2105..e9cfc3018d 100644
+--- a/studio/backend/models/inference.py
++++ b/studio/backend/models/inference.py
+@@ -9066,6 +9066,13 @@ class VideoGenerateRequest(BaseModel):
+         "clip from its final frames; first keeps its opening frames and generates on from there.",
+     )
+ 
++    continued_from: Optional[str] = Field(
++        None,
++        pattern = r"^[A-Za-z0-9_-]{1,128}$",
++        description = "Id of the saved clip whose last frame is first_frame. Only kept with the new "
++        "clip, so that both can be joined later.",
++    )
++
+     # Separate lists preserve the model's image, video, then audio packing order.
+     reference_images: Optional[list[str]] = Field(
+         None,
+@@ -9243,6 +9250,12 @@ class GalleryVideo(BaseModel):
+         description = "Adapters baked into the denoiser at load time (VideoLoadRequest.loras); empty when "
+         "the load baked none or the clip predates the field",
+     )
++    continued_from: Optional[str] = Field(
++        None, description = "Id of the clip whose last frame this one starts with"
++    )
++    joined_from: Optional[list[str]] = Field(
++        None, description = "Ids of the clips this one was joined from, in order"
++    )
+     created_at: str = Field(..., description = "Creation time (ISO 8601 timestamp)")
+     # Library state, not recipe: stored beside the clip, so older sidecars simply read as unset.
+     archived: bool = Field(False, description = "Moved to the archived shelf, hidden from the strip")
+diff --git a/studio/backend/routes/video.py b/studio/backend/routes/video.py
+index 59933a2595..d3733f811a 100644
+--- a/studio/backend/routes/video.py
++++ b/studio/backend/routes/video.py
+@@ -39,6 +39,7 @@ from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
+ from fastapi.encoders import jsonable_encoder
+ from pydantic import ConfigDict, Field, ValidationError, model_validator
+ from starlette.datastructures import UploadFile
++from starlette.responses import StreamingResponse
+ 
+ from auth.authentication import (
+     authenticated_via_api_key,
+@@ -1220,7 +1221,7 @@ async def generate_video(
+     local render, and the same routes follow and stop it by its ``video_id``.
+ 
+     ``expect_model`` (``model_ref`` of GET /video/status) refuses the clip when another model is loaded."""
+-    from core.inference import hosted_video_jobs
++    from core.inference import hosted_video_jobs, video_gallery
+ 
+     if request.generator:
+         from auth.authentication import security
+@@ -1245,11 +1246,14 @@ async def generate_video(
+                 if request.request_id
+                 else uuid.uuid4().hex
+             )
++            video_gallery.note_continued(video_id, request.continued_from)
+             return await _generate_with_connection(request, video_id)
+         pinned = None
+         if expect_model is not None:
+             pinned = await asyncio.to_thread(_require_expected_video_model, expect_model)
+-        return await _generate_here(request, current_subject, hf_token, uuid.uuid4().hex, pinned)
++        video_id = uuid.uuid4().hex
++        video_gallery.note_continued(video_id, request.continued_from)
++        return await _generate_here(request, current_subject, hf_token, video_id, pinned)
+ 
+     if request.request_id:
+         return await _answered_once(request.request_id, start, hosted = bool(request.generator))
+@@ -2104,6 +2108,86 @@ async def read_video_settings(
+     return VideoFileSettings(settings = settings, source = source)
+ 
+ 
++class VideoJoinRequest(BaseModel):
++    model_config = ConfigDict(extra = "forbid")
++
++    clip_ids: list[Annotated[str, Field(pattern = r"^[A-Za-z0-9_-]{1,128}$")]] = Field(
++        ..., min_length = 1, max_length = 200, description = "Saved clips in the order they play"
++    )
++    with_previous: bool = Field(
++        False,
++        description = "Put the clips that the first one was continued from in front of it",
++    )
++    check: bool = Field(
++        False, description = "Only say what the joined clip would be; nothing is written"
++    )
++    progress: bool = Field(
++        False,
++        description = "Answer with one JSON object per line: progress from 0 to 1, then the video or "
++        "an error. Closing the connection stops the join.",
++    )
++
++
++@router.post("/video/gallery/join")
++async def join_gallery_videos(
++    body: VideoJoinRequest, current_subject: str = Depends(get_current_subject)
++):
++    """One new clip from many, in order; the parts stay. Clips of the same size, frame rate and
++    encoding keep their exact pictures, others are fitted to the first one."""
++    try:
++        from core.inference import video_join
++        await asyncio.to_thread(__import__, "av")
++    except ImportError:
++        raise HTTPException(
++            status_code = 501, detail = "Joining clips needs the 'av' package (PyAV)."
++        ) from None
++
++    def _clips() -> list:
++        ids = body.clip_ids
++        return video_join.read_clips(
++            [*video_join.chain(ids[0]), *ids[1:]] if body.with_previous else ids
++        )
++
++    try:
++        clips = await asyncio.to_thread(_clips)
++        if body.check:
++            return await asyncio.to_thread(video_join.plan, clips)
++        if not body.progress:
++            return GalleryVideo(**await asyncio.to_thread(video_join.join, clips))
++    except video_join.JoinError as exc:
++        raise HTTPException(status_code = 400, detail = str(exc)) from None
++
++    stop, done = threading.Event(), [0.0]
++    # Started here: the answer's body runs after this request's account is gone.
++    task = asyncio.create_task(
++        asyncio.to_thread(
++            video_join.join, clips, lambda part: done.__setitem__(0, part), stop.is_set
++        )
++    )
++
++    # A stopped join ends with an error that nobody reads.
++    task.add_done_callback(lambda ended: ended.cancelled() or ended.exception())
++
++    async def _lines():
++        try:
++            while not task.done():
++                yield json.dumps({"progress": round(done[0], 3)}) + "\n"
++                await asyncio.wait({task}, timeout = 0.5)
++            record = GalleryVideo(**task.result())
++            yield json.dumps({"video": jsonable_encoder(record)}) + "\n"
++        except video_join.JoinError as exc:
++            yield json.dumps({"error": str(exc)}) + "\n"
++        except Exception as exc:  # noqa: BLE001 -- the answer has begun, so no status is left
++            logger.error("video_gallery.join_failed: %s", exc)
++            yield json.dumps({"error": "The clips could not be joined."}) + "\n"
++        finally:
++            stop.set()
++
++    return StreamingResponse(
++        _lines(), media_type = "application/x-ndjson", headers = {"X-Accel-Buffering": "no"}
++    )
++
++
+ def _forget_terminal_video(video_id: Optional[str]) -> None:
+     """Stops a reload showing a card for a deleted file; best-effort."""
+     from core.inference import hosted_video_jobs
+diff --git a/studio/backend/tests/test_library_routes.py b/studio/backend/tests/test_library_routes.py
+index 4bd00ae4dd..dc8b8c7023 100644
+--- a/studio/backend/tests/test_library_routes.py
++++ b/studio/backend/tests/test_library_routes.py
+@@ -773,6 +773,8 @@ def test_generated_audio_and_video_are_listed_and_deleted(client, monkeypatch):
+         "edited": False,
+         "workflow": None,
+         "sourceId": None,
++        "continuedFrom": None,
++        "joined": False,
+     }
+     assert (item["archived"], items[f"video:{shelved}"]["archived"]) == (False, True)
+     assert _delete(client, f"audio:{audio}") == 200
+diff --git a/studio/backend/tests/test_video_join.py b/studio/backend/tests/test_video_join.py
+new file mode 100644
+index 0000000000..2b7440acd5
+--- /dev/null
++++ b/studio/backend/tests/test_video_join.py
+@@ -0,0 +1,334 @@
++# SPDX-License-Identifier: AGPL-3.0-only
++# Copyright 2026-present the Unsloth AI Inc. team. All rights reserved. See /studio/LICENSE.AGPL-3.0
++
++from __future__ import annotations
++
++import errno
++import hashlib
++import json
++import threading
++from fractions import Fraction
++
++import pytest
++
++from core.inference import video_gallery
++from utils.account_context import run_as
++
++from .test_account_media_isolation import ALICE, BOB, _client, isolated  # noqa: F401
++
++av = pytest.importorskip("av")
++torch = pytest.importorskip("torch")
++np = pytest.importorskip("numpy")
++
++URL = "/api/inference/video/gallery/join"
++RATE = 48_000
++
++
++def _meta(name, width, height, frames, fps, **more):
++    return {
++        "prompt": name,
++        "width": width,
++        "height": height,
++        "num_frames": frames,
++        "fps": round(fps),
++        "duration_s": float(frames / fps),
++        "steps": 1,
++        "guidance": 1.0,
++        "seed": 7,
++        "model": "test/none",
++        "created_at": "2026-01-01T00:00:00Z",
++        **more,
++    }
++
++
++def _clip(
++    tmp_path,
++    name,
++    *,
++    frames = 33,
++    size = (64, 48),
++    fps = 24,
++    sound = True,
++    reference = False,
++    **meta,
++):
++    """Written by the encoder that local renders use, with a click half a second in."""
++    pytest.importorskip("diffusers")
++    from core.inference.video_encode import encode_x264
++
++    width, height = size
++    ramp = np.arange(width)[None, None, :, None] * 2 + np.arange(frames)[:, None, None, None] * 5
++    pictures = np.broadcast_to(ramp + sum(map(ord, name)), (frames, height, width, 3)) % 256
++    wave = None
++    if sound:
++        wave = torch.zeros(2, round(frames / fps * RATE))
++        wave[:, RATE // 2 : RATE // 2 + 48] = 0.9
++    raw = tmp_path / f"{name}.mp4"
++    assert encode_x264(
++        torch.from_numpy(pictures.astype(np.uint8)),
++        fps,
++        str(raw),
++        wave,
++        RATE if sound else None,
++        reference = reference,
++    )
++    record = _meta(name, width, height, frames, fps, has_audio = sound, **meta)
++    run_as(ALICE, video_gallery.save, raw, record, name)
++    return name
++
++
++def _cloud(
++    tmp_path,
++    name,
++    *,
++    codec = "libx264",
++    pix_fmt = "yuv420p",
++    rate = Fraction(24),
++    turn = 0,
++):
++    raw = tmp_path / f"{name}.mp4"
++    with av.open(str(raw), "w") as out:
++        stream = out.add_stream(codec, rate = rate)
++        stream.width, stream.height, stream.pix_fmt = 64, 48, pix_fmt
++        if pix_fmt.endswith("10le"):
++            context = stream.codec_context
++            context.color_trc, context.color_primaries, context.colorspace = 16, 9, 9
++        for i in range(24):
++            grey = np.full((48, 64, 3), i * 8, np.uint8)
++            frame = av.VideoFrame.from_ndarray(grey, format = "rgb24").reformat(format = pix_fmt)
++            for packet in stream.encode(frame):
++                out.mux(packet)
++        for packet in stream.encode():
++            out.mux(packet)
++    record = _meta(name, 64, 48, 24, rate, steps = None, guidance = None, seed = None)
++    run_as(ALICE, video_gallery.save, raw, record, name)
++    return name
++
++
++def _path(video_id):
++    return run_as(ALICE, video_gallery.owned_video_path, video_id)
++
++
++def _frames(video_id):
++    with av.open(str(_path(video_id))) as clip:
++        stream = clip.streams.video[0]
++        return [
++            (float(f.time), hashlib.md5(bytes(f.planes[0])).hexdigest())
++            for f in clip.decode(stream)
++        ], float(stream.duration * stream.time_base)
++
++
++def _clicks(video_id):
++    with av.open(str(_path(video_id))) as clip:
++        frames = list(clip.decode(clip.streams.audio[0]))
++    loud = np.abs(np.concatenate([f.to_ndarray() for f in frames], 1)[0]) > 0.3
++    times = np.flatnonzero(loud) / RATE + float(frames[0].time)
++    return [float(t) for t, before in zip(times, [-1, *times]) if t - before > 0.1]
++
++
++def _join(ids, **body):
++    with _client(ALICE) as client:
++        return client.post(URL, json = {"clip_ids": ids, **body})
++
++
++def test_matching_clips_keep_their_exact_pictures(tmp_path):
++    ids = [_clip(tmp_path, name) for name in ("a", "b", "c")]
++    plan = _join(ids, check = True).json()
++    assert (plan["encodes"], plan["note"], plan["num_frames"]) == (False, None, 99)
++    assert run_as(ALICE, lambda: len(video_gallery.list_videos())) == 3
++
++    joined = _join(ids).json()
++    assert joined["prompt"] == "Joined from 3 clips"
++    assert joined["joined_from"] == ids
++    assert (joined["num_frames"], joined["fps"], joined["duration_s"]) == (99, 24, 4.125)
++    shown, seconds = _frames(joined["id"])
++    assert [h for _, h in shown] == [h for name in ids for _, h in _frames(name)[0]]
++    assert seconds == pytest.approx(99 / 24, abs = 1e-3)
++    assert run_as(ALICE, lambda: len(video_gallery.list_videos())) == 4
++    assert not list(_path("a").parent.glob(".join-*"))
++
++
++def test_sound_does_not_drift_over_ten_continued_clips(tmp_path):
++    ids = [
++        _clip(tmp_path, f"k{i}", **({"continued_from": f"k{i - 1}"} if i else {}))
++        for i in range(10)
++    ]
++    # The menu of the last clip sends only that clip.
++    plan = _join(["k9"], with_previous = True, check = True).json()
++    assert (plan["clip_ids"], plan["num_frames"]) == (ids, 10 * 32 + 1)
++    joined = _join(["k9"], with_previous = True).json()
++    shown, seconds = _frames(joined["id"])
++    assert seconds == pytest.approx(321 / 24, abs = 1e-3)
++    # Nothing is encoded again: the doubled frame is there, but for one tick of the clock.
++    gaps = [b - a for (a, _), (b, _) in zip(shown, shown[1:])]
++    assert len(shown) == 330 and sum(0 < gap < 1e-3 for gap in gaps) == 9
++    assert _clicks(joined["id"]) == pytest.approx([0.5 + i * 32 / 24 for i in range(10)], abs = 1e-3)
++
++
++def test_a_joined_clip_joins_again_without_encoding(tmp_path):
++    _clip(tmp_path, "a")
++    for before, name in (("a", "b"), ("b", "c"), ("c", "d")):
++        _clip(tmp_path, name, continued_from = before)
++    first = _join(["a", "b", "c"]).json()["id"]
++    plan = _join([first, "d"], check = True).json()
++    assert (plan["encodes"], plan["num_frames"], plan["fps"]) == (False, 4 * 32 + 1, 24)
++    assert _frames(_join([first, "d"]).json()["id"])[1] == pytest.approx(129 / 24, abs = 1e-3)
++
++
++def test_a_different_clip_is_named_and_fitted_to_the_first(tmp_path):
++    _clip(tmp_path, "wide")
++    _clip(tmp_path, "tall", frames = 17, size = (48, 64), fps = 16, sound = False)
++    plan = _join(["wide", "tall"], check = True).json()
++    assert plan["note"] == (
++        "Clip 2 is 48 x 64 at 16 frames per second. "
++        "It is fitted to clip 1: 64 x 48 at 24 frames per second."
++    )
++    joined = _join(["wide", "tall"]).json()
++    frames = 33 + round(17 / 16 * 24)
++    shown, seconds = _frames(joined["id"])
++    assert (joined["width"], joined["height"], len(shown)) == (64, 48, frames)
++    assert seconds == pytest.approx(frames / 24, abs = 1e-3)
++    assert _clicks(joined["id"]) == pytest.approx([0.5], abs = 1e-3)
++
++
++def test_other_encoder_settings_at_the_same_size_are_encoded_again(tmp_path):
++    ids = [_clip(tmp_path, "a"), _clip(tmp_path, "b", reference = True)]
++    plan = _join(ids, check = True).json()
++    assert plan["encodes"] and "saved in different ways" in plan["note"]
++    assert len(_frames(_join(ids).json()["id"])[0]) == 66
++
++
++def test_silent_clips_stay_silent(tmp_path):
++    ids = [_clip(tmp_path, name, sound = False) for name in ("a", "b")]
++    joined = _join(ids).json()
++    assert joined["has_audio"] is False
++    with av.open(str(_path(joined["id"]))) as clip:
++        assert not clip.streams.audio
++
++
++@pytest.mark.parametrize("rate", [Fraction(24_000, 1001), Fraction(30)])
++def test_cloud_clips_keep_their_frame_rate(tmp_path, rate):
++    ids = [_cloud(tmp_path, name, rate = rate) for name in ("a", "b")]
++    joined = _join(ids).json()
++    shown, seconds = _frames(joined["id"])
++    assert len(shown) == 48 and seconds == pytest.approx(float(48 / rate), abs = 1e-3)
++    assert _join([joined["id"], "a"], check = True).json()["encodes"] is False
++
++
++def test_hdr_clips_stay_hdr_together_and_become_sdr_beside_others(tmp_path):
++    try:
++        av.codec.Codec("libx265", "w")
++    except Exception:
++        pytest.skip("this PyAV build has no HEVC encoder")
++    hdr = [_cloud(tmp_path, name, codec = "libx265", pix_fmt = "yuv420p10le") for name in "ab"]
++    _clip(tmp_path, "plain", frames = 24)
++    for ids, expected in ((hdr, ("yuv420p10le", 16)), (["plain", "a"], ("yuv420p", 13))):
++        with av.open(str(_path(_join(ids).json()["id"]))) as clip:
++            context = clip.streams.video[0].codec_context
++            assert (context.pix_fmt, int(context.color_trc)) == expected
++
++
++def test_refusals_name_the_clip(tmp_path):
++    _clip(tmp_path, "a", sound = False)
++    assert "at least two" in _join(["a"]).json()["detail"]
++    gone = _join(["a", "gone"])
++    assert (gone.status_code, "Clip 2 is no longer" in gone.json()["detail"]) == (400, True)
++    assert _join([]).status_code == 422
++    assert _join(["../a", "a"]).status_code == 422
++    # A clip that is still being written has no recipe yet.
++    folder = _path("a").parent
++    (folder / "half.mp4").write_bytes(_path("a").read_bytes()[:900])
++    assert "Clip 2 is no longer" in _join(["a", "half"]).json()["detail"]
++    with _client(BOB) as client:
++        other = client.post(URL, json = {"clip_ids": ["a", "a"]})
++    assert (other.status_code, "no longer in your videos" in other.json()["detail"]) == (400, True)
++
++
++def test_archived_clips_can_be_joined_and_the_result_is_not_archived(tmp_path):
++    ids = [_clip(tmp_path, name, sound = False) for name in ("a", "b")]
++    run_as(ALICE, lambda: video_gallery.set_flags("a", archived = True))
++    joined = _join(ids).json()
++    assert joined["joined_from"] == ids and joined["archived"] is False
++    assert run_as(ALICE, video_gallery.get_record, "a")["archived"] is True
++
++
++def test_a_chain_cannot_reach_another_account(tmp_path):
++    _clip(tmp_path, "a", sound = False)
++    raw = _path("a")
++    record = _meta("mine", 64, 48, 33, 24, continued_from = "a")
++    run_as(BOB, video_gallery.save, raw.read_bytes(), record, "mine")
++    with _client(BOB) as client:
++        plan = client.post(URL, json = {"clip_ids": ["mine"], "with_previous": True, "check": True})
++    assert (plan.status_code, "at least two" in plan.json()["detail"]) == (400, True)
++
++
++def test_the_hidden_frame_does_not_reach_an_export_or_the_next_clip(tmp_path):
++    from core.inference.video_cosmos3 import decode_continuation_clip
++    from core.inference.video_minimax_h3 import decode_h3_reference_video
++    from core.inference.video_restyle import frames_from_video
++
++    ids = [
++        _clip(tmp_path, f"k{i}", **({"continued_from": f"k{i - 1}"} if i else {})) for i in range(3)
++    ]
++    path = _path(_join(ids).json()["id"])
++    blob = path.read_bytes()
++    assert len(frames_from_video(blob, limit = 400, fps = 24)) == 97
++    assert len(decode_h3_reference_video(blob)[0]) == 97
++    assert len(decode_continuation_clip(blob, keep = "last", fps = 24, count = 5)) == 5
++    assert video_gallery.frame_png(path, "last") == video_gallery.frame_png(_path("k2"), "last")
++    exported = run_as(ALICE, video_gallery.transcode_to_file, path.stem, "webm")
++    try:
++        with av.open(str(exported)) as clip:
++            times = [frame.time for frame in clip.decode(video = 0)]
++    finally:
++        exported.unlink()
++    assert times[-1] == pytest.approx(96 / 24, abs = 2e-3) and times == sorted(times)
++
++
++def test_a_chain_stops_at_a_deleted_clip(tmp_path):
++    _clip(tmp_path, "b", sound = False, continued_from = "deleted")
++    _clip(tmp_path, "c", sound = False, continued_from = "b")
++    assert _join(["c"], with_previous = True, check = True).json()["clip_ids"] == ["b", "c"]
++
++
++def test_progress_lines_end_with_the_video_or_the_reason(tmp_path, monkeypatch):
++    ids = [_clip(tmp_path, "a", sound = False), _clip(tmp_path, "b", sound = False, fps = 16)]
++    lines = [json.loads(line) for line in _join(ids, progress = True).text.splitlines()]
++    assert all(0 <= line["progress"] <= 1 for line in lines[:-1])
++    assert lines[-1]["video"]["joined_from"] == ids
++
++    def full(*_a, **_k):
++        raise OSError(errno.ENOSPC, "No space left on device")
++
++    monkeypatch.setattr(video_gallery, "save", full)
++    last = json.loads(_join(ids, progress = True).text.splitlines()[-1])
++    assert "not enough free disk space" in last["error"]
++    assert not list(_path("a").parent.glob(".join-*"))
++
++
++def test_stop_leaves_nothing_behind(tmp_path):
++    from core.inference import video_join
++
++    ids = [_clip(tmp_path, "a", sound = False), _clip(tmp_path, "b", sound = False, fps = 16)]
++    stop = threading.Event()
++
++    def run():
++        with pytest.raises(video_join.JoinStopped):
++            video_join.join(video_join.read_clips(ids), lambda done: stop.set(), stop.is_set)
++        return len(video_gallery.list_videos())
++
++    assert run_as(ALICE, run) == 2
++    assert not list(_path("a").parent.glob(".*join-*"))
++    assert not video_join._encoding.locked()
++
++
++def test_a_continued_clip_remembers_its_parent(tmp_path):
++    raw = _path(_clip(tmp_path, "a", sound = False))
++
++    def save():
++        video_gallery.note_continued("next", "a")
++        first = video_gallery.save(raw, _meta("next", 64, 48, 33, 24), "next")
++        again = video_gallery.save(raw, _meta("other", 64, 48, 33, 24), "other")
++        return first.get("continued_from"), again.get("continued_from")
++
++    assert run_as(ALICE, save) == ("a", None)
+diff --git a/studio/frontend/src/app/routes/__root.tsx b/studio/frontend/src/app/routes/__root.tsx
+index 691540bdc4..095382dc86 100644
+--- a/studio/frontend/src/app/routes/__root.tsx
++++ b/studio/frontend/src/app/routes/__root.tsx
+@@ -15,6 +15,7 @@ import {
+ import { AppSidebar } from "@/components/app-sidebar";
+ import { CommandPalette } from "@/components/command-palette";
+ import { HolidaySnow } from "@/features/holiday";
++import { useJoinClips } from "@/features/video/join-clips";
+ import { NowPlayingMount } from "@/features/library/now-playing-mount";
+ import { useEditDownload } from "@/features/images/edit-bar/edit-download";
+ import { hasUnfinishedEdits } from "@/features/images/edit-bar/edit-unfinished";
+@@ -282,6 +283,19 @@ function EditDownloadMount() {
+   ) : null;
+ }
+ 
++const JoinClipsDialog = lazy(() => import("@/features/video/join-clips-dialog"));
++
++function JoinClipsMount() {
++  const asked = useJoinClips((state) => state.asked);
++  return asked ? (
++    <LazyImportBoundary fallback={null}>
++      <Suspense fallback={null}>
++        <JoinClipsDialog key={asked.clipIds.join()} asked={asked} />
++      </Suspense>
++    </LazyImportBoundary>
++  ) : null;
++}
++
+ const ImagesPage = lazy(() =>
+   loadImagesPage().then((m) => ({ default: m.ImagesPage })),
+ );
+@@ -951,6 +965,7 @@ function RootLayout() {
+         </LazyImportBoundary>
+       )}
+       {!isAuthFlowRoute && <EditDownloadMount />}
++      {!isAuthFlowRoute && <JoinClipsMount />}
+     </>
+   );
+ 
+diff --git a/studio/frontend/src/components/gallery-strip-parts.tsx b/studio/frontend/src/components/gallery-strip-parts.tsx
+index 9610a324b7..4f03abecc1 100644
+--- a/studio/frontend/src/components/gallery-strip-parts.tsx
++++ b/studio/frontend/src/components/gallery-strip-parts.tsx
+@@ -6,6 +6,7 @@ import {
+   Cancel01Icon,
+   CheckListIcon,
+   Download01Icon,
++  FilmRoll01Icon,
+   FilterMailIcon,
+   Tick02Icon,
+   ViewIcon,
+@@ -253,6 +254,7 @@ export function StripSelectionBar({
+   onSelectNone,
+   onFavorite,
+   onDownload,
++  onJoin,
+   onArchive,
+   onDelete,
+   onClose,
+@@ -267,6 +269,7 @@ export function StripSelectionBar({
+   onSelectNone: () => void;
+   onFavorite: (() => void) | null;
+   onDownload: () => void;
++  onJoin?: () => void;
+   onArchive: (() => void) | null;
+   onDelete: () => void;
+   onClose: () => void;
+@@ -297,6 +300,7 @@ export function StripSelectionBar({
+         onClick={() => onFavorite?.()}
+       />
+       <BarButton icon={Download01Icon} label="Download" disabled={off} onClick={onDownload} />
++      {onJoin && <BarButton icon={FilmRoll01Icon} label="Join clips" disabled={off} onClick={onJoin} />}
+       <BarButton icon={ArchiveIcon} label="Archive" disabled={off || !onArchive} onClick={() => onArchive?.()} />
+       <BarButton icon={TrashIcon} label="Delete" disabled={off} onClick={onDelete} destructive={true} />
+       <Button
+diff --git a/studio/frontend/src/features/create/media-wall.tsx b/studio/frontend/src/features/create/media-wall.tsx
+index e213339e64..0b8332e8d3 100644
+--- a/studio/frontend/src/features/create/media-wall.tsx
++++ b/studio/frontend/src/features/create/media-wall.tsx
+@@ -57,6 +57,7 @@ import { LibraryRecordPlay } from "@/features/library/components/library-record"
+ import { useLibraryThumbnail } from "@/features/library/hooks";
+ import { useLibraryStore } from "@/features/library/store";
+ import { useSettingsDialogStore } from "@/features/settings";
++import { canJoin, joinItems } from "@/features/video/join-clips";
+ import { useT } from "@/i18n";
+ import { useGalleryKeys } from "@/hooks/use-gallery-keys";
+ import { GALLERY_ITEM_DRAG_TYPE } from "@/hooks/use-strip-reorder";
+@@ -1623,6 +1624,14 @@ export function MediaWall({
+                 );
+             }}
+             onDownload={() => void (download ?? downloadLibraryItems)(pickedItems, pickedExamples)}
++            onJoin={
++              pickedExamples.length === 0 && canJoin(pickedItems)
++                ? () => {
++                    joinItems(pickedItems);
++                    setPicked(NO_SELECTION);
++                  }
++                : undefined
++            }
+             onArchive={
+               pickedItems.length > 0
+                 ? () =>
+diff --git a/studio/frontend/src/features/create/saved-prompts.ts b/studio/frontend/src/features/create/saved-prompts.ts
+index 1e5c6bbe63..fb2ac83d4f 100644
+--- a/studio/frontend/src/features/create/saved-prompts.ts
++++ b/studio/frontend/src/features/create/saved-prompts.ts
+@@ -142,7 +142,7 @@ export function useSavedPrompt(text: string) {
+ }
+ 
+ export function promptKindOf(item: LibraryItem): PromptKind | null {
+-  if (!item.media?.prompt?.trim()) return null;
++  if (!item.media?.prompt?.trim() || item.media.joined) return null;
+   const media = wallMedia(item.id);
+   if (media !== "audio") return media;
+   const tool = audioWorkflow(item)?.id;
+diff --git a/studio/frontend/src/features/create/wall-items.ts b/studio/frontend/src/features/create/wall-items.ts
+index 355132dcfc..7be53701d9 100644
+--- a/studio/frontend/src/features/create/wall-items.ts
++++ b/studio/frontend/src/features/create/wall-items.ts
+@@ -87,6 +87,7 @@ export function pastPromptItems(
+         wallMedia(item.id) === kind &&
+         item.source === "generated" &&
+         !item.archived &&
++        !item.media?.joined &&
+         Boolean(item.media?.prompt?.trim()),
+     )
+     .sort((a, b) => b.createdAt - a.createdAt)
+diff --git a/studio/frontend/src/features/library/api.ts b/studio/frontend/src/features/library/api.ts
+index 068213f238..134e170e22 100644
+--- a/studio/frontend/src/features/library/api.ts
++++ b/studio/frontend/src/features/library/api.ts
+@@ -53,6 +53,8 @@ export interface LibraryMedia {
+   edited?: boolean;
+   workflow?: string | null;
+   sourceId?: string | null;
++  continuedFrom?: string | null;
++  joined?: boolean;
+ }
+ 
+ export interface LibraryAudio {
+diff --git a/studio/frontend/src/features/library/components/library-actions.tsx b/studio/frontend/src/features/library/components/library-actions.tsx
+index 4c01deab64..8c0535a436 100644
+--- a/studio/frontend/src/features/library/components/library-actions.tsx
++++ b/studio/frontend/src/features/library/components/library-actions.tsx
+@@ -11,6 +11,7 @@ import {
+   DropdownMenuSubTrigger,
+   DropdownMenuTrigger,
+ } from "@/components/ui/dropdown-menu";
++import { JoinBeforeMenuItem } from "@/features/video/join-clips-menu-item";
+ import { useT } from "@/i18n";
+ import { cn } from "@/lib/utils";
+ import {
+@@ -128,6 +129,7 @@ export const LibraryActionsMenu = memo(function LibraryActionsMenu({
+             </DropdownMenuItem>
+           </>
+         )}
++        {item && <JoinBeforeMenuItem item={item} label={t("library.menu.joinBefore")} />}
+         {origin && (
+           <DropdownMenuItem onSelect={origin.open}>
+             <HugeiconsIcon icon={ArrowTurnBackwardIcon} strokeWidth={1.75} className={ICON} />
+diff --git a/studio/frontend/src/features/library/library-page.tsx b/studio/frontend/src/features/library/library-page.tsx
+index 96be0be8e3..bc27db10e3 100644
+--- a/studio/frontend/src/features/library/library-page.tsx
++++ b/studio/frontend/src/features/library/library-page.tsx
+@@ -26,6 +26,7 @@ import { cn } from "@/lib/utils";
+ import { toast } from "@/lib/toast";
+ import {
+   Cancel01Icon,
++  FilmRoll01Icon,
+   FlimSlateIcon,
+   Download01Icon,
+   ImageIcon,
+@@ -67,6 +68,7 @@ import { CardSelectionProvider } from "./components/card-selection";
+ import { removeExamples } from "@/features/create/example-marks";
+ import { LibraryExamples, exampleSelectKey, useLibraryExamples } from "@/features/create/library-examples";
+ import { FolderGrid, ItemCard, Masonry, cardRatio } from "./components/library-cards";
++import { canJoin, joinItems } from "@/features/video/join-clips";
+ import { ConfirmDestructiveDialog } from "@/components/confirm-destructive-dialog";
+ import { NameDialog } from "./components/library-dialogs";
+ import { LibraryList } from "./components/library-list";
+@@ -1065,6 +1067,10 @@ function LibraryView({
+     setSelection(new Set());
+   };
+   const selectedExamples = examples.filter(({ id }) => selection.has(exampleSelectKey(id)));
++  const bulkJoin = () => {
++    joinItems(selectedFiles());
++    setSelection(new Set());
++  };
+   const bulkDownload = () => {
+     const files = selectedFiles();
+     setSelection(new Set());
+@@ -1201,6 +1207,16 @@ function LibraryView({
+               <HugeiconsIcon icon={Download01Icon} strokeWidth={1.75} className="size-4" />
+               {t("library.menu.download")}
+             </button>
++            {selectedExamples.length === 0 && canJoin(selectedFiles()) && (
++              <button
++                type="button"
++                onClick={bulkJoin}
++                className={cn(BAR_PILL, "btn-fill transition-colors")}
++              >
++                <HugeiconsIcon icon={FilmRoll01Icon} strokeWidth={1.75} className="size-4" />
++                {t("library.selection.joinClips")}
++              </button>
++            )}
+             <button
+               type="button"
+               disabled={deletableSelection().length === 0 && selectedExamples.length === 0}
+diff --git a/studio/frontend/src/features/video/api.ts b/studio/frontend/src/features/video/api.ts
+index 73b6152f3f..bf0c061e17 100644
+--- a/studio/frontend/src/features/video/api.ts
++++ b/studio/frontend/src/features/video/api.ts
+@@ -226,6 +226,7 @@ export interface VideoGenerateRequest {
+   audio_flow_shift?: number;
+   continuation_video?: string;
+   continuation_keep?: VideoContinuationKeep;
++  continued_from?: string;
+ }
+ 
+ export type VideoContinuationKeep = "last" | "first";
+@@ -260,6 +261,7 @@ export interface GalleryVideo {
+   memory_mode?: string | null;
+   offload_policy?: string | null;
+   baked_loras?: string[];
++  joined_from?: string[] | null;
+   created_at: string;
+   archived?: boolean;
+   order_at?: number | null;
+diff --git a/studio/frontend/src/features/video/join-clips-dialog.tsx b/studio/frontend/src/features/video/join-clips-dialog.tsx
+new file mode 100644
+index 0000000000..7eb6d6fe5c
+--- /dev/null
++++ b/studio/frontend/src/features/video/join-clips-dialog.tsx
+@@ -0,0 +1,164 @@
++// SPDX-License-Identifier: AGPL-3.0-only
++// Copyright 2026-present the Unsloth AI Inc. team. All rights reserved. See /studio/LICENSE.AGPL-3.0
++
++import { Cancel01Icon, FilmRoll01Icon } from "@hugeicons/core-free-icons";
++import { HugeiconsIcon } from "@hugeicons/react";
++import { useEffect, useRef, useState } from "react";
++
++import { StripDropLine } from "@/components/gallery-strip-reorder";
++import { Button } from "@/components/ui/button";
++import {
++  Dialog,
++  DialogContent,
++  DialogDescription,
++  DialogFooter,
++  DialogHeader,
++  DialogTitle,
++} from "@/components/ui/dialog";
++import { Progress } from "@/components/ui/progress";
++import type { LibraryItem } from "@/features/library";
++import { useLibraryThumbnail } from "@/features/library/hooks";
++import { useLibraryStore } from "@/features/library/store";
++import { useStripReorder } from "@/hooks/use-strip-reorder";
++import { notifyGalleryChanged } from "@/lib/gallery-flags";
++import { toast } from "@/lib/toast";
++import { cn } from "@/lib/utils";
++import { type JoinAsk, type JoinPlan, joinClips, planJoin, useJoinClips } from "./join-clips";
++import { movedAfter } from "./join-clips-order";
++
++const close = () => useJoinClips.setState({ asked: null });
++const reason = (error: unknown) => (error instanceof Error ? error.message : "The clips could not be joined.");
++
++function Thumbnail({ item }: { item: LibraryItem }) {
++  const { url } = useLibraryThumbnail(item, true);
++  return url ? <img src={url} alt="" draggable={false} className="size-full object-cover" /> : null;
++}
++
++export default function JoinClipsDialog({ asked }: { asked: JoinAsk }) {
++  const items = useLibraryStore((s) => s.items);
++  const [ask, setAsk] = useState(asked);
++  const [answer, setAnswer] = useState<{ ask: JoinAsk; plan?: JoinPlan; error?: string } | null>(null);
++  const [part, setPart] = useState<number | null>(null);
++  const running = useRef<AbortController | null>(null);
++  const joining = part !== null;
++  const { plan, error } = answer?.ask === ask ? answer : { plan: undefined, error: undefined };
++  // Until the server has answered, the clips before the first one are not known.
++  const clipIds = ask.withPrevious ? [] : ask.clipIds;
++
++  useEffect(() => () => running.current?.abort(), []);
++  useEffect(() => {
++    if (!ask.withPrevious && ask.clipIds.length < 2) return;
++    const asking = new AbortController();
++    planJoin(ask, asking.signal).then(
++      (found) => {
++        if (asking.signal.aborted) return;
++        if (ask.withPrevious) setAsk({ clipIds: found.clip_ids, withPrevious: false });
++        else setAnswer({ ask, plan: found });
++      },
++      (failure) => !asking.signal.aborted && setAnswer({ ask, error: reason(failure) }),
++    );
++    return () => asking.abort();
++  }, [ask]);
++
++  const order = (next: string[]) => setAsk({ clipIds: next, withPrevious: false });
++  const { stripProps, tileProps, cue, draggingId } = useStripReorder(
++    joining ? null : (id, afterId) => order(movedAfter(clipIds, id, afterId)),
++  );
++
++  const join = async () => {
++    const stop = new AbortController();
++    running.current = stop;
++    setPart(0);
++    try {
++      const video = await joinClips(clipIds, setPart, stop.signal);
++      notifyGalleryChanged("videos");
++      toast.success(video.prompt, { description: "It is the newest video in your gallery. The clips stay." });
++      close();
++    } catch (failure) {
++      if (!stop.signal.aborted) setAnswer({ ask, error: reason(failure) });
++    } finally {
++      setPart(null);
++    }
++  };
++
++  return (
++    <Dialog open={true} onOpenChange={(open) => !open && !joining && close()}>
++      <DialogContent className="sm:max-w-2xl" data-testid="join-clips">
++        <DialogHeader>
++          <DialogTitle>Join clips</DialogTitle>
++          <DialogDescription>They play from left to right. Drag a clip to move it.</DialogDescription>
++        </DialogHeader>
++        <div
++          {...stripProps}
++          role="list"
++          aria-label="Clips in order"
++          className="flex min-h-24 min-w-0 gap-2.5 overflow-x-auto p-1.5"
++        >
++          {clipIds.map((id, index) => {
++            const item = items.find((one) => one.id === `video:${id}`);
++            const name = `Clip ${index + 1}${item ? `: ${item.media?.prompt || item.name}` : ""}`;
++            return (
++              <div
++                key={id}
++                {...(joining ? {} : tileProps(id))}
++                role="listitem"
++                // biome-ignore lint/a11y/noNoninteractiveTabindex: Alt and the arrow keys move the clip
++                tabIndex={0}
++                aria-label={name}
++                aria-keyshortcuts="Alt+ArrowLeft Alt+ArrowRight"
++                title={name}
++                className={cn(
++                  "relative h-24 w-36 shrink-0 rounded-lg bg-muted outline-none focus-visible:ring-2 focus-visible:ring-ring",
++                  joining ? "opacity-60" : "cursor-grab",
++                  draggingId === id && "opacity-40",
++                )}
++              >
++                <div className="size-full overflow-hidden rounded-lg">{item && <Thumbnail item={item} />}</div>
++                <span className="absolute bottom-1.5 left-1.5 rounded-full bg-black/60 px-2 py-0.5 text-xs font-medium text-white tabular-nums">
++                  {index + 1}
++                </span>
++                {!joining && (
++                  <button
++                    type="button"
++                    aria-label={`Remove clip ${index + 1}`}
++                    onClick={() => order(clipIds.filter((other) => other !== id))}
++                    className="absolute top-1.5 right-1.5 grid size-6 cursor-pointer place-items-center rounded-full bg-black/60 text-white outline-none hover:bg-black/80 focus-visible:ring-2 focus-visible:ring-white"
++                  >
++                    <HugeiconsIcon icon={Cancel01Icon} strokeWidth={2} className="size-3.5" />
++                  </button>
++                )}
++                {cue?.id === id && <StripDropLine edge={cue.edge} />}
++              </div>
++            );
++          })}
++        </div>
++        <div aria-live="polite" className="min-h-10 text-sm">
++          {error ? (
++            <p className="text-destructive">{error}</p>
++          ) : plan ? (
++            <>
++              <p className="tabular-nums">
++                {clipIds.length} clips, {plan.duration_s.toFixed(1)} s, {plan.width} × {plan.height} at {plan.fps} fps
++              </p>
++              {plan.note && <p className="text-muted-foreground">{plan.note}</p>}
++            </>
++          ) : (
++            <p className="text-muted-foreground">
++              {ask.withPrevious || clipIds.length > 1 ? "Reading the clips…" : "Joining needs at least two clips."}
++            </p>
++          )}
++        </div>
++        {joining && <Progress value={part * 100} aria-label="Joining clips" />}
++        <DialogFooter>
++          <Button variant="ghost" onClick={() => (joining ? running.current?.abort() : close())}>
++            {joining ? "Stop" : "Cancel"}
++          </Button>
++          <Button variant="dark" disabled={!plan || joining} onClick={() => void join()}>
++            <HugeiconsIcon icon={FilmRoll01Icon} strokeWidth={1.75} className="size-4" />
++            {joining ? "Joining…" : "Join clips"}
++          </Button>
++        </DialogFooter>
++      </DialogContent>
++    </Dialog>
++  );
++}
+diff --git a/studio/frontend/src/features/video/join-clips-menu-item.tsx b/studio/frontend/src/features/video/join-clips-menu-item.tsx
+new file mode 100644
+index 0000000000..6d2184910c
+--- /dev/null
++++ b/studio/frontend/src/features/video/join-clips-menu-item.tsx
+@@ -0,0 +1,21 @@
++// SPDX-License-Identifier: AGPL-3.0-only
++// Copyright 2026-present the Unsloth AI Inc. team. All rights reserved. See /studio/LICENSE.AGPL-3.0
++
++import { FilmRoll01Icon } from "@hugeicons/core-free-icons";
++import { HugeiconsIcon } from "@hugeicons/react";
++
++import { DropdownMenuItem } from "@/components/ui/dropdown-menu";
++import type { LibraryItem } from "@/features/library";
++import { useLibraryStore } from "@/features/library/store";
++import { joinWithPrevious } from "./join-clips";
++
++export function JoinBeforeMenuItem({ item, label }: { item: LibraryItem; label: string }) {
++  const before = item.media?.continuedFrom;
++  const there = useLibraryStore((s) => Boolean(before) && s.items.some(({ id }) => id === `video:${before}`));
++  return there ? (
++    <DropdownMenuItem onClick={() => joinWithPrevious(item)}>
++      <HugeiconsIcon icon={FilmRoll01Icon} strokeWidth={1.75} className="size-icon" />
++      {label}
++    </DropdownMenuItem>
++  ) : null;
++}
+diff --git a/studio/frontend/src/features/video/join-clips-order.ts b/studio/frontend/src/features/video/join-clips-order.ts
+new file mode 100644
+index 0000000000..49935dc4ce
+--- /dev/null
++++ b/studio/frontend/src/features/video/join-clips-order.ts
+@@ -0,0 +1,18 @@
++// SPDX-License-Identifier: AGPL-3.0-only
++// Copyright 2026-present the Unsloth AI Inc. team. All rights reserved. See /studio/LICENSE.AGPL-3.0
++
++const PREFIX = "video:";
++
++/** The saved clips among the items, oldest first: the order in which a story is made. */
++export const asClipIds = (items: readonly { id: string; createdAt: number }[]): string[] =>
++  items
++    .filter(({ id }) => id.startsWith(PREFIX))
++    .sort((a, b) => a.createdAt - b.createdAt)
++    .map(({ id }) => id.slice(PREFIX.length));
++
++/** A null afterId means the front. */
++export function movedAfter(ids: readonly string[], id: string, afterId: string | null): string[] {
++  const rest = ids.filter((other) => other !== id);
++  rest.splice(afterId === null ? 0 : rest.indexOf(afterId) + 1, 0, id);
++  return rest;
++}
+diff --git a/studio/frontend/src/features/video/join-clips.ts b/studio/frontend/src/features/video/join-clips.ts
+new file mode 100644
+index 0000000000..b9a3563d28
+--- /dev/null
++++ b/studio/frontend/src/features/video/join-clips.ts
+@@ -0,0 +1,80 @@
++// SPDX-License-Identifier: AGPL-3.0-only
++// Copyright 2026-present the Unsloth AI Inc. team. All rights reserved. See /studio/LICENSE.AGPL-3.0
++
++import { create } from "zustand";
++
++import { authFetch } from "@/features/auth";
++import type { LibraryItem } from "@/features/library";
++import { readFastApiError } from "@/lib/format-fastapi-error";
++import type { GalleryVideo } from "./api.ts";
++import { asClipIds } from "./join-clips-order.ts";
++
++export interface JoinAsk {
++  clipIds: string[];
++  /** Puts the clips that the first one was continued from in front of it. */
++  withPrevious: boolean;
++}
++
++export interface JoinPlan {
++  clip_ids: string[];
++  width: number;
++  height: number;
++  fps: number;
++  duration_s: number;
++  encodes: boolean;
++  note: string | null;
++}
++
++export const useJoinClips = create<{ asked: JoinAsk | null }>(() => ({ asked: null }));
++
++export const canJoin = (items: readonly LibraryItem[]) => {
++  const ids = asClipIds(items);
++  return ids.length > 1 && ids.length === items.length;
++};
++
++export const joinItems = (items: readonly LibraryItem[]) =>
++  useJoinClips.setState({ asked: { clipIds: asClipIds(items), withPrevious: false } });
++
++export const joinWithPrevious = (item: LibraryItem) =>
++  useJoinClips.setState({ asked: { clipIds: asClipIds([item]), withPrevious: true } });
++
++async function post(body: object, signal: AbortSignal): Promise<Response> {
++  const response = await authFetch("/api/inference/video/gallery/join", {
++    method: "POST",
++    headers: { "Content-Type": "application/json" },
++    body: JSON.stringify(body),
++    signal,
++  });
++  if (!response.ok) throw new Error(await readFastApiError(response));
++  return response;
++}
++
++export async function planJoin({ clipIds, withPrevious }: JoinAsk, signal: AbortSignal): Promise<JoinPlan> {
++  const body = { clip_ids: clipIds, with_previous: withPrevious, check: true };
++  return (await post(body, signal)).json();
++}
++
++/** Aborting the signal closes the connection, which stops the join. */
++export async function joinClips(
++  clipIds: string[],
++  onProgress: (part: number) => void,
++  signal: AbortSignal,
++): Promise<GalleryVideo> {
++  const reader = (await post({ clip_ids: clipIds, progress: true }, signal)).body?.getReader();
++  const decoder = new TextDecoder();
++  let text = "";
++  for (;;) {
++    const read = await reader?.read();
++    if (!read || read.done) break;
++    text += decoder.decode(read.value, { stream: true });
++    const lines = text.split("\n");
++    text = lines.pop() ?? "";
++    for (const line of lines) {
++      const { progress, video, error } = JSON.parse(line);
++      if (error) throw new Error(error);
++      if (video) return video;
++      onProgress(progress);
++    }
++  }
++  throw new Error("Studio stopped answering before the clips were joined.");
++}
+diff --git a/studio/frontend/src/features/video/video-page.tsx b/studio/frontend/src/features/video/video-page.tsx
+index 8a83f8d37f..161ae54f93 100644
+--- a/studio/frontend/src/features/video/video-page.tsx
++++ b/studio/frontend/src/features/video/video-page.tsx
+@@ -168,6 +168,7 @@ import {
+ } from "./clip-order";
+ import { isSecondClick } from "@/lib/second-click";
+ import { LoadedModelDetails } from "./loaded-model-details";
++import { JoinBeforeMenuItem } from "./join-clips-menu-item";
+ import { NativeVideoNotice } from "./native-video-notice";
+ import { useConnectedVideoModels } from "./use-connected-video-models";
+ import { CloudVideoPicker, ConnectedVideoChips, ConnectedVideoFields, VideoRunOn, askForCloudVideo } from "./video-run-on";
+@@ -1055,11 +1056,13 @@ function RecipePopover({
+           ) : null}
+           {video.seed != null ? <RecipeRow label="Seed" value={String(video.seed)} mono /> : null}
+         </div>
+-        <div className="shrink-0 border-t border-border/60 px-3 py-2.5">
+-          <Button size="sm" className="w-full gap-1.5" onClick={() => onRestore(video)}>
+-            Restore these settings
+-          </Button>
+-        </div>
++        {!video.joined_from && (
++          <div className="shrink-0 border-t border-border/60 px-3 py-2.5">
++            <Button size="sm" className="w-full gap-1.5" onClick={() => onRestore(video)}>
++              Restore these settings
++            </Button>
++          </div>
++        )}
+       </PopoverContent>
+     </Popover>
+   );
+@@ -1664,6 +1667,7 @@ function VideoGenerator({
+   }, [canPickReferenceSize]);
+ 
+   const [heldStart, setHeldStart] = useState<VideoStart | null>(null);
++  const continued = useRef<VideoStart | null>(null);
+   const offeredStart = useVideoStartHandoffStore((s) => s.pending);
+   const [startFrom, setStartFrom] = useState<"animate" | "continue">("animate");
+   const [picking, setPicking] = useState<"animate" | "continue" | null>(null);
+@@ -1682,6 +1686,7 @@ function VideoGenerator({
+   useEffect(() => {
+     if (!heldStart || !supportsFirstFrame) return;
+     setFirstFrame(heldStart.dataUrl);
++    continued.current = heldStart;
+     dropContinuationClip("a start frame replaces it");
+     setRestoreGeneration((n) => n + 1);
+     setHeldStart(null);
+@@ -1693,7 +1698,10 @@ function VideoGenerator({
+       try {
+         const dataUrl = await galleryVideoFrame(video.id, "last");
+         if (claimed !== continueRequest.current || !isMounted.current) return;
+-        holdStart({ dataUrl, prompt: video.prompt }, "continue");
++        holdStart(
++          { dataUrl, prompt: video.joined_from ? undefined : video.prompt, clipId: video.id },
++          "continue",
++        );
+         toast.success("The clip's last frame is the start of the next one", {
+           description: "Describe what happens next, then generate.",
+         });
+@@ -4029,6 +4037,7 @@ function VideoGenerator({
+               ? audioFlowShift
+               : undefined,
+           ...continuationRequest(supportsContinuation, stagedClip?.dataUrl, continuationKeep),
++          continued_from: continued.current?.dataUrl === firstFrame ? continued.current?.clipId : undefined,
+           live_preview: livePreview,
+         };
+     const seeds = runSeeds(resolvedSeed, runs);
+@@ -4928,6 +4937,7 @@ function VideoGenerator({
+                     <HugeiconsIcon icon={ArrowRight02Icon} strokeWidth={1.75} className="size-icon" />
+                     Continue this clip
+                   </DropdownMenuItem>
++                  <JoinBeforeMenuItem item={item} label="Join with the clip before it" />
+                 </>
+               )}
+               more={(item) => (
+@@ -4959,10 +4969,13 @@ function VideoGenerator({
+               }
+               menuItems={(item) =>
+                 wallMedia(item.id) === "video" ? (
+-                  <DropdownMenuItem onClick={() => withVideo(item, continueClip)}>
+-                    <HugeiconsIcon icon={ArrowRight02Icon} strokeWidth={1.75} className="size-icon" />
+-                    Continue this clip
+-                  </DropdownMenuItem>
++                  <>
++                    <DropdownMenuItem onClick={() => withVideo(item, continueClip)}>
++                      <HugeiconsIcon icon={ArrowRight02Icon} strokeWidth={1.75} className="size-icon" />
++                      Continue this clip
++                    </DropdownMenuItem>
++                    <JoinBeforeMenuItem item={item} label="Join with the clip before it" />
++                  </>
+                 ) : null
+               }
+               empty={
+diff --git a/studio/frontend/src/i18n/locales/ar.ts b/studio/frontend/src/i18n/locales/ar.ts
+index 8a6f9cd5e8..e44367d136 100644
+--- a/studio/frontend/src/i18n/locales/ar.ts
++++ b/studio/frontend/src/i18n/locales/ar.ts
+@@ -7332,6 +7332,7 @@ export const ar = {
+     selectItem: "تحديد {name}",
+     selection: {
+       startChat: "بدء محادثة",
++      joinClips: "دمج المقاطع",
+       move: "نقل",
+       selectAll: "تحديد الكل",
+       countOfTotal: "{count} من {total} محددة",
+@@ -7343,6 +7344,7 @@ export const ar = {
+       chatWithModel: "الدردشة مع هذا النموذج",
+       editImage: "تعديل الصورة",
+       makeVideo: "إنشاء فيديو",
++      joinBefore: "دمج مع المقطع السابق",
+       addToFavorites: "إضافة إلى المفضلة",
+       regenerateTitle: "إعادة إنشاء العنوان",
+       removeFromFavorites: "إزالة من المفضلة",
+diff --git a/studio/frontend/src/i18n/locales/cs.ts b/studio/frontend/src/i18n/locales/cs.ts
+index c11955bb8b..231c9c9e40 100644
+--- a/studio/frontend/src/i18n/locales/cs.ts
++++ b/studio/frontend/src/i18n/locales/cs.ts
+@@ -7723,6 +7723,7 @@ export const cs = {
+     selectItem: "Vybrat: {name}",
+     selection: {
+       startChat: "Zahájit chat",
++      joinClips: "Spojit klipy",
+       move: "Přesunout",
+       selectAll: "Vybrat vše",
+       countOfTotal: "Vybráno {count} z {total}",
+@@ -7734,6 +7735,7 @@ export const cs = {
+       chatWithModel: "Chatovat s tímto modelem",
+       editImage: "Upravit obrázek",
+       makeVideo: "Vytvořit video",
++      joinBefore: "Spojit s předchozím klipem",
+       addToFavorites: "Přidat do oblíbených",
+       regenerateTitle: "Znovu vygenerovat název",
+       removeFromFavorites: "Odebrat z oblíbených",
+diff --git a/studio/frontend/src/i18n/locales/de.ts b/studio/frontend/src/i18n/locales/de.ts
+index 443661a1f4..67ef8662dd 100644
+--- a/studio/frontend/src/i18n/locales/de.ts
++++ b/studio/frontend/src/i18n/locales/de.ts
+@@ -7417,6 +7417,7 @@ export const de = {
+     selectItem: "{name} auswählen",
+     selection: {
+       startChat: "Chat starten",
++      joinClips: "Clips verbinden",
+       move: "Verschieben",
+       selectAll: "Alle auswählen",
+       countOfTotal: "{count} von {total} ausgewählt",
+@@ -7428,6 +7429,7 @@ export const de = {
+       chatWithModel: "Mit diesem Modell chatten",
+       editImage: "Bild bearbeiten",
+       makeVideo: "Video erstellen",
++      joinBefore: "Mit dem Clip davor verbinden",
+       addToFavorites: "Zu Favoriten hinzufügen",
+       regenerateTitle: "Titel neu generieren",
+       removeFromFavorites: "Aus Favoriten entfernen",
+diff --git a/studio/frontend/src/i18n/locales/en.ts b/studio/frontend/src/i18n/locales/en.ts
+index 809e78e85c..ba6717a08c 100644
+--- a/studio/frontend/src/i18n/locales/en.ts
++++ b/studio/frontend/src/i18n/locales/en.ts
+@@ -7380,6 +7380,7 @@ export const en = {
+     selectItem: "Select {name}",
+     selection: {
+       startChat: "Start chat",
++      joinClips: "Join clips",
+       move: "Move",
+       // The bar's count, with the select all link beside it; {total} is everything currently shown.
+       selectAll: "Select all",
+@@ -7392,6 +7393,7 @@ export const en = {
+       chatWithModel: "Chat with this model",
+       editImage: "Edit image",
+       makeVideo: "Make a video",
++      joinBefore: "Join with the clip before it",
+       addToFavorites: "Add to Favorites",
+       regenerateTitle: "Regenerate title",
+       removeFromFavorites: "Remove from Favorites",
+diff --git a/studio/frontend/src/i18n/locales/es-419.ts b/studio/frontend/src/i18n/locales/es-419.ts
+index 07263d0a9b..e4c05057cc 100644
+--- a/studio/frontend/src/i18n/locales/es-419.ts
++++ b/studio/frontend/src/i18n/locales/es-419.ts
+@@ -7787,6 +7787,7 @@ export const es419 = {
+     selectItem: "Seleccionar {name}",
+     selection: {
+       startChat: "Iniciar chat",
++      joinClips: "Unir clips",
+       move: "Mover",
+       selectAll: "Seleccionar todo",
+       countOfTotal: "{count} de {total} seleccionados",
+@@ -7798,6 +7799,7 @@ export const es419 = {
+       chatWithModel: "Chatear con este modelo",
+       editImage: "Editar imagen",
+       makeVideo: "Crear un video",
++      joinBefore: "Unir con el clip anterior",
+       addToFavorites: "Agregar a Favoritos",
+       regenerateTitle: "Regenerar título",
+       removeFromFavorites: "Quitar de Favoritos",
+diff --git a/studio/frontend/src/i18n/locales/es.ts b/studio/frontend/src/i18n/locales/es.ts
+index 8f15ec5861..2dd25d39a6 100644
+--- a/studio/frontend/src/i18n/locales/es.ts
++++ b/studio/frontend/src/i18n/locales/es.ts
+@@ -7414,6 +7414,7 @@ export const es = {
+     selectItem: "Seleccionar {name}",
+     selection: {
+       startChat: "Iniciar chat",
++      joinClips: "Unir clips",
+       move: "Mover",
+       selectAll: "Seleccionar todo",
+       countOfTotal: "{count} de {total} seleccionados",
+@@ -7425,6 +7426,7 @@ export const es = {
+       chatWithModel: "Chatear con este modelo",
+       editImage: "Editar imagen",
+       makeVideo: "Crear un vídeo",
++      joinBefore: "Unir con el clip anterior",
+       addToFavorites: "Añadir a Favoritos",
+       regenerateTitle: "Regenerar título",
+       removeFromFavorites: "Quitar de Favoritos",
+diff --git a/studio/frontend/src/i18n/locales/fa.ts b/studio/frontend/src/i18n/locales/fa.ts
+index a3e53dc5ed..a97957249b 100644
+--- a/studio/frontend/src/i18n/locales/fa.ts
++++ b/studio/frontend/src/i18n/locales/fa.ts
+@@ -7675,6 +7675,7 @@ export const fa = {
+     selectItem: "انتخاب {name}",
+     selection: {
+       startChat: "شروع گفتگو",
++      joinClips: "پیوستن کلیپ‌ها",
+       move: "انتقال",
+       selectAll: "انتخاب همه",
+       countOfTotal: "{count} از {total} انتخاب شده",
+@@ -7686,6 +7687,7 @@ export const fa = {
+       chatWithModel: "گفتگو با این مدل",
+       editImage: "ویرایش تصویر",
+       makeVideo: "ساخت ویدیو",
++      joinBefore: "پیوستن به کلیپ قبلی",
+       addToFavorites: "افزودن به موردعلاقه‌ها",
+       regenerateTitle: "تولید دوبارهٔ عنوان",
+       removeFromFavorites: "برداشتن از موردعلاقه‌ها",
+diff --git a/studio/frontend/src/i18n/locales/fr.ts b/studio/frontend/src/i18n/locales/fr.ts
+index 1d856237b4..350fa851da 100644
+--- a/studio/frontend/src/i18n/locales/fr.ts
++++ b/studio/frontend/src/i18n/locales/fr.ts
+@@ -7429,6 +7429,7 @@ export const fr = {
+     selectItem: "Sélectionner {name}",
+     selection: {
+       startChat: "Démarrer une discussion",
++      joinClips: "Assembler les clips",
+       move: "Déplacer",
+       selectAll: "Tout sélectionner",
+       countOfTotal: "{count} sur {total} sélectionnés",
+@@ -7440,6 +7441,7 @@ export const fr = {
+       chatWithModel: "Discuter avec ce modèle",
+       editImage: "Modifier l'image",
+       makeVideo: "Créer une vidéo",
++      joinBefore: "Assembler avec le clip précédent",
+       addToFavorites: "Ajouter aux favoris",
+       regenerateTitle: "Régénérer le titre",
+       removeFromFavorites: "Retirer des favoris",
+diff --git a/studio/frontend/src/i18n/locales/he.ts b/studio/frontend/src/i18n/locales/he.ts
+index dda5864149..1ba7bd1635 100644
+--- a/studio/frontend/src/i18n/locales/he.ts
++++ b/studio/frontend/src/i18n/locales/he.ts
+@@ -7408,6 +7408,7 @@ export const he = {
+     selectItem: "בחר את {name}",
+     selection: {
+       startChat: "התחל צ'אט",
++      joinClips: "חיבור קליפים",
+       move: "העברה",
+       selectAll: "בחר הכל",
+       countOfTotal: "{count} מתוך {total} נבחרו",
+@@ -7419,6 +7420,7 @@ export const he = {
+       chatWithModel: "שוחח עם מודל זה",
+       editImage: "עריכת תמונה",
+       makeVideo: "יצירת סרטון",
++      joinBefore: "חיבור עם הקליפ שלפניו",
+       addToFavorites: "הוסף למועדפים",
+       regenerateTitle: "יצירת כותרת מחדש",
+       removeFromFavorites: "הסר מהמועדפים",
+diff --git a/studio/frontend/src/i18n/locales/hi.ts b/studio/frontend/src/i18n/locales/hi.ts
+index 34222e2850..33665d4076 100644
+--- a/studio/frontend/src/i18n/locales/hi.ts
++++ b/studio/frontend/src/i18n/locales/hi.ts
+@@ -7347,6 +7347,7 @@ export const hi = {
+     selectItem: "{name} चुनें",
+     selection: {
+       startChat: "चैट शुरू करें",
++      joinClips: "क्लिप जोड़ें",
+       move: "ले जाएँ",
+       selectAll: "सभी चुनें",
+       countOfTotal: "{total} में से {count} चुने गए",
+@@ -7358,6 +7359,7 @@ export const hi = {
+       chatWithModel: "इस मॉडल से चैट करें",
+       editImage: "छवि संपादित करें",
+       makeVideo: "वीडियो बनाएँ",
++      joinBefore: "पिछली क्लिप के साथ जोड़ें",
+       addToFavorites: "पसंदीदा में जोड़ें",
+       regenerateTitle: "शीर्षक फिर से बनाएं",
+       removeFromFavorites: "पसंदीदा से हटाएँ",
+diff --git a/studio/frontend/src/i18n/locales/id.ts b/studio/frontend/src/i18n/locales/id.ts
+index 9a62752d70..bcba8b8d0d 100644
+--- a/studio/frontend/src/i18n/locales/id.ts
++++ b/studio/frontend/src/i18n/locales/id.ts
+@@ -7701,6 +7701,7 @@ export const id = {
+     selectItem: "Pilih {name}",
+     selection: {
+       startChat: "Mulai chat",
++      joinClips: "Gabungkan klip",
+       move: "Pindahkan",
+       selectAll: "Pilih semua",
+       countOfTotal: "{count} dari {total} dipilih",
+@@ -7712,6 +7713,7 @@ export const id = {
+       chatWithModel: "Chat dengan model ini",
+       editImage: "Edit gambar",
+       makeVideo: "Buat video",
++      joinBefore: "Gabungkan dengan klip sebelumnya",
+       addToFavorites: "Tambahkan ke Favorit",
+       regenerateTitle: "Buat ulang judul",
+       removeFromFavorites: "Hapus dari Favorit",
+diff --git a/studio/frontend/src/i18n/locales/it.ts b/studio/frontend/src/i18n/locales/it.ts
+index c77aa3caf9..6ed921d732 100644
+--- a/studio/frontend/src/i18n/locales/it.ts
++++ b/studio/frontend/src/i18n/locales/it.ts
+@@ -7408,6 +7408,7 @@ export const it = {
+     selectItem: "Seleziona {name}",
+     selection: {
+       startChat: "Avvia chat",
++      joinClips: "Unisci clip",
+       move: "Sposta",
+       selectAll: "Seleziona tutto",
+       countOfTotal: "{count} di {total} selezionate",
+@@ -7419,6 +7420,7 @@ export const it = {
+       chatWithModel: "Chatta con questo modello",
+       editImage: "Modifica immagine",
+       makeVideo: "Crea un video",
++      joinBefore: "Unisci alla clip precedente",
+       addToFavorites: "Aggiungi ai preferiti",
+       regenerateTitle: "Rigenera titolo",
+       removeFromFavorites: "Rimuovi dai preferiti",
+diff --git a/studio/frontend/src/i18n/locales/ja.ts b/studio/frontend/src/i18n/locales/ja.ts
+index 5c8e94f546..4e4b7a4e5d 100644
+--- a/studio/frontend/src/i18n/locales/ja.ts
++++ b/studio/frontend/src/i18n/locales/ja.ts
+@@ -7261,6 +7261,7 @@ export const ja = {
+     selectItem: "{name} を選択",
+     selection: {
+       startChat: "チャットを開始",
++      joinClips: "クリップを結合",
+       move: "移動",
+       selectAll: "すべて選択",
+       countOfTotal: "{total} 件中 {count} 件選択中",
+@@ -7272,6 +7273,7 @@ export const ja = {
+       chatWithModel: "このモデルとチャット",
+       editImage: "画像を編集",
+       makeVideo: "動画を作成",
++      joinBefore: "前のクリップと結合",
+       addToFavorites: "お気に入りに追加",
+       regenerateTitle: "タイトルを再生成",
+       removeFromFavorites: "お気に入りから削除",
+diff --git a/studio/frontend/src/i18n/locales/ko.ts b/studio/frontend/src/i18n/locales/ko.ts
+index 2098722991..89bfdd1b79 100644
+--- a/studio/frontend/src/i18n/locales/ko.ts
++++ b/studio/frontend/src/i18n/locales/ko.ts
+@@ -7298,6 +7298,7 @@ export const ko = {
+     selectItem: "{name} 선택",
+     selection: {
+       startChat: "채팅 시작",
++      joinClips: "클립 합치기",
+       move: "이동",
+       selectAll: "모두 선택",
+       countOfTotal: "{total}개 중 {count}개 선택됨",
+@@ -7309,6 +7310,7 @@ export const ko = {
+       chatWithModel: "이 모델과 채팅",
+       editImage: "이미지 편집",
+       makeVideo: "동영상 만들기",
++      joinBefore: "이전 클립과 합치기",
+       addToFavorites: "즐겨찾기에 추가",
+       regenerateTitle: "제목 다시 생성",
+       removeFromFavorites: "즐겨찾기에서 제거",
+diff --git a/studio/frontend/src/i18n/locales/nl.ts b/studio/frontend/src/i18n/locales/nl.ts
+index e5945e4d5a..0c17c5de73 100644
+--- a/studio/frontend/src/i18n/locales/nl.ts
++++ b/studio/frontend/src/i18n/locales/nl.ts
+@@ -7752,6 +7752,7 @@ export const nl = {
+     selectItem: "{name} selecteren",
+     selection: {
+       startChat: "Chat starten",
++      joinClips: "Clips samenvoegen",
+       move: "Verplaatsen",
+       selectAll: "Alles selecteren",
+       countOfTotal: "{count} van {total} geselecteerd",
+@@ -7763,6 +7764,7 @@ export const nl = {
+       chatWithModel: "Chatten met dit model",
+       editImage: "Afbeelding bewerken",
+       makeVideo: "Video maken",
++      joinBefore: "Samenvoegen met de vorige clip",
+       addToFavorites: "Toevoegen aan favorieten",
+       regenerateTitle: "Titel opnieuw genereren",
+       removeFromFavorites: "Verwijderen uit favorieten",
+diff --git a/studio/frontend/src/i18n/locales/pl.ts b/studio/frontend/src/i18n/locales/pl.ts
+index ed3d3a24d5..56dc4b087b 100644
+--- a/studio/frontend/src/i18n/locales/pl.ts
++++ b/studio/frontend/src/i18n/locales/pl.ts
+@@ -7754,6 +7754,7 @@ export const pl = {
+     selectItem: "Zaznacz {name}",
+     selection: {
+       startChat: "Rozpocznij czat",
++      joinClips: "Połącz klipy",
+       move: "Przenieś",
+       selectAll: "Zaznacz wszystko",
+       countOfTotal: "Zaznaczono {count} z {total}",
+@@ -7765,6 +7766,7 @@ export const pl = {
+       chatWithModel: "Rozmawiaj z tym modelem",
+       editImage: "Edytuj obraz",
+       makeVideo: "Utwórz wideo",
++      joinBefore: "Połącz z poprzednim klipem",
+       addToFavorites: "Dodaj do ulubionych",
+       regenerateTitle: "Wygeneruj tytuł ponownie",
+       removeFromFavorites: "Usuń z ulubionych",
+diff --git a/studio/frontend/src/i18n/locales/pt-br.ts b/studio/frontend/src/i18n/locales/pt-br.ts
+index 11a73cdd15..65aca43ce4 100644
+--- a/studio/frontend/src/i18n/locales/pt-br.ts
++++ b/studio/frontend/src/i18n/locales/pt-br.ts
+@@ -7368,6 +7368,7 @@ export const ptBR = {
+     selectItem: "Selecionar {name}",
+     selection: {
+       startChat: "Iniciar chat",
++      joinClips: "Juntar clipes",
+       move: "Mover",
+       selectAll: "Selecionar tudo",
+       countOfTotal: "{count} de {total} selecionadas",
+@@ -7379,6 +7380,7 @@ export const ptBR = {
+       chatWithModel: "Conversar com este modelo",
+       editImage: "Editar imagem",
+       makeVideo: "Criar um vídeo",
++      joinBefore: "Juntar com o clipe anterior",
+       addToFavorites: "Adicionar aos Favoritos",
+       regenerateTitle: "Regenerar título",
+       removeFromFavorites: "Remover dos Favoritos",
+diff --git a/studio/frontend/src/i18n/locales/ru.ts b/studio/frontend/src/i18n/locales/ru.ts
+index 23a7f8f074..097f675db7 100644
+--- a/studio/frontend/src/i18n/locales/ru.ts
++++ b/studio/frontend/src/i18n/locales/ru.ts
+@@ -7365,6 +7365,7 @@ export const ru = {
+     selectItem: "Выбрать «{name}»",
+     selection: {
+       startChat: "Начать чат",
++      joinClips: "Объединить клипы",
+       move: "Переместить",
+       selectAll: "Выбрать все",
+       countOfTotal: "Выбрано: {count} из {total}",
+@@ -7376,6 +7377,7 @@ export const ru = {
+       chatWithModel: "Чат с этой моделью",
+       editImage: "Редактировать изображение",
+       makeVideo: "Создать видео",
++      joinBefore: "Объединить с предыдущим клипом",
+       addToFavorites: "Добавить в избранное",
+       regenerateTitle: "Создать название заново",
+       removeFromFavorites: "Удалить из избранного",
+diff --git a/studio/frontend/src/i18n/locales/sv.ts b/studio/frontend/src/i18n/locales/sv.ts
+index 44683f3df9..20470cee95 100644
+--- a/studio/frontend/src/i18n/locales/sv.ts
++++ b/studio/frontend/src/i18n/locales/sv.ts
+@@ -7559,6 +7559,7 @@ export const sv = {
+     selectItem: "Välj {name}",
+     selection: {
+       startChat: "Starta chatt",
++      joinClips: "Slå ihop klipp",
+       move: "Flytta",
+       selectAll: "Markera alla",
+       countOfTotal: "{count} av {total} markerade",
+@@ -7570,6 +7571,7 @@ export const sv = {
+       chatWithModel: "Chatta med den här modellen",
+       editImage: "Redigera bild",
+       makeVideo: "Skapa en video",
++      joinBefore: "Slå ihop med föregående klipp",
+       addToFavorites: "Lägg till i Favoriter",
+       regenerateTitle: "Generera om titel",
+       removeFromFavorites: "Ta bort från Favoriter",
+diff --git a/studio/frontend/src/i18n/locales/th.ts b/studio/frontend/src/i18n/locales/th.ts
+index 94bcbfca06..db952daf2f 100644
+--- a/studio/frontend/src/i18n/locales/th.ts
++++ b/studio/frontend/src/i18n/locales/th.ts
+@@ -7444,6 +7444,7 @@ export const th = {
+     selectItem: "เลือก {name}",
+     selection: {
+       startChat: "เริ่มแชท",
++      joinClips: "รวมคลิป",
+       move: "ย้าย",
+       selectAll: "เลือกทั้งหมด",
+       countOfTotal: "เลือกแล้ว {count} จาก {total}",
+@@ -7455,6 +7456,7 @@ export const th = {
+       chatWithModel: "แชทกับโมเดลนี้",
+       editImage: "แก้ไขรูปภาพ",
+       makeVideo: "สร้างวิดีโอ",
++      joinBefore: "รวมกับคลิปก่อนหน้า",
+       addToFavorites: "เพิ่มในรายการโปรด",
+       regenerateTitle: "สร้างชื่อใหม่",
+       removeFromFavorites: "นำออกจากรายการโปรด",
+diff --git a/studio/frontend/src/i18n/locales/tr.ts b/studio/frontend/src/i18n/locales/tr.ts
+index 9d911cf633..2a99ff03a8 100644
+--- a/studio/frontend/src/i18n/locales/tr.ts
++++ b/studio/frontend/src/i18n/locales/tr.ts
+@@ -7698,6 +7698,7 @@ export const tr = {
+     selectItem: "Seç: {name}",
+     selection: {
+       startChat: "Sohbet başlat",
++      joinClips: "Klipleri birleştir",
+       move: "Taşı",
+       selectAll: "Tümünü seç",
+       countOfTotal: "{total} öğeden {count} tanesi seçildi",
+@@ -7709,6 +7710,7 @@ export const tr = {
+       chatWithModel: "Bu modelle sohbet et",
+       editImage: "Görseli düzenle",
+       makeVideo: "Video oluştur",
++      joinBefore: "Önceki kliple birleştir",
+       addToFavorites: "Sık Kullanılanlara ekle",
+       regenerateTitle: "Başlığı yeniden oluştur",
+       removeFromFavorites: "Sık Kullanılanlardan kaldır",
+diff --git a/studio/frontend/src/i18n/locales/uk.ts b/studio/frontend/src/i18n/locales/uk.ts
+index 31c2a0a525..6baeabcfde 100644
+--- a/studio/frontend/src/i18n/locales/uk.ts
++++ b/studio/frontend/src/i18n/locales/uk.ts
+@@ -7743,6 +7743,7 @@ export const uk = {
+     selectItem: "Вибрати: {name}",
+     selection: {
+       startChat: "Почати чат",
++      joinClips: "Об’єднати кліпи",
+       move: "Перемістити",
+       selectAll: "Вибрати все",
+       countOfTotal: "Вибрано: {count} із {total}",
+@@ -7754,6 +7755,7 @@ export const uk = {
+       chatWithModel: "Почати чат із цією моделлю",
+       editImage: "Редагувати зображення",
+       makeVideo: "Створити відео",
++      joinBefore: "Об’єднати з попереднім кліпом",
+       addToFavorites: "Додати до вибраного",
+       regenerateTitle: "Згенерувати назву повторно",
+       removeFromFavorites: "Вилучити з вибраного",
+diff --git a/studio/frontend/src/i18n/locales/vi.ts b/studio/frontend/src/i18n/locales/vi.ts
+index d0d7cb69c7..a9ed37d5ec 100644
+--- a/studio/frontend/src/i18n/locales/vi.ts
++++ b/studio/frontend/src/i18n/locales/vi.ts
+@@ -7693,6 +7693,7 @@ export const vi = {
+     selectItem: "Chọn {name}",
+     selection: {
+       startChat: "Bắt đầu trò chuyện",
++      joinClips: "Ghép clip",
+       move: "Di chuyển",
+       selectAll: "Chọn tất cả",
+       countOfTotal: "Đã chọn {count} trên {total}",
+@@ -7704,6 +7705,7 @@ export const vi = {
+       chatWithModel: "Trò chuyện với mô hình này",
+       editImage: "Sửa hình ảnh",
+       makeVideo: "Tạo video",
++      joinBefore: "Ghép với clip trước đó",
+       addToFavorites: "Thêm vào Yêu thích",
+       regenerateTitle: "Tạo lại tiêu đề",
+       removeFromFavorites: "Xóa khỏi Yêu thích",
+diff --git a/studio/frontend/src/i18n/locales/zh-CN.ts b/studio/frontend/src/i18n/locales/zh-CN.ts
+index 213709cd31..2a1d6cc294 100644
+--- a/studio/frontend/src/i18n/locales/zh-CN.ts
++++ b/studio/frontend/src/i18n/locales/zh-CN.ts
+@@ -7207,6 +7207,7 @@ export const zhCN = {
+     selectItem: "选择 {name}",
+     selection: {
+       startChat: "开始聊天",
++      joinClips: "拼接片段",
+       move: "移动",
+       selectAll: "全选",
+       countOfTotal: "已选择 {count} 个，共 {total} 个",
+@@ -7218,6 +7219,7 @@ export const zhCN = {
+       chatWithModel: "与此模型聊天",
+       editImage: "编辑图片",
+       makeVideo: "制作视频",
++      joinBefore: "与前一个片段拼接",
+       addToFavorites: "加入收藏",
+       regenerateTitle: "重新生成标题",
+       removeFromFavorites: "取消收藏",
+diff --git a/studio/frontend/src/i18n/locales/zh-TW.ts b/studio/frontend/src/i18n/locales/zh-TW.ts
+index f76c76209a..c883206eb2 100644
+--- a/studio/frontend/src/i18n/locales/zh-TW.ts
++++ b/studio/frontend/src/i18n/locales/zh-TW.ts
+@@ -7380,6 +7380,7 @@ export const zhTW = {
+     selectItem: "選取 {name}",
+     selection: {
+       startChat: "開始聊天",
++      joinClips: "合併片段",
+       move: "移動",
+       selectAll: "全選",
+       countOfTotal: "已選取 {count} 個（共 {total} 個）",
+@@ -7391,6 +7392,7 @@ export const zhTW = {
+       chatWithModel: "與此模型聊天",
+       editImage: "編輯圖片",
+       makeVideo: "製作影片",
++      joinBefore: "與前一個片段合併",
+       addToFavorites: "加入我的最愛",
+       regenerateTitle: "重新產生標題",
+       removeFromFavorites: "從我的最愛移除",
+diff --git a/studio/frontend/src/stores/video-start-handoff.ts b/studio/frontend/src/stores/video-start-handoff.ts
+index 2fd505c5ca..48fc638dcd 100644
+--- a/studio/frontend/src/stores/video-start-handoff.ts
++++ b/studio/frontend/src/stores/video-start-handoff.ts
+@@ -7,6 +7,8 @@ import { AUTH_SESSION_CLEARED_EVENT } from "@/features/auth";
+ export interface VideoStart {
+   dataUrl: string;
+   prompt?: string;
++  /** The saved clip whose last frame this is. */
++  clipId?: string;
+ }
+ 
+ interface VideoStartHandoffState {
+diff --git a/studio/frontend/tests/video-join-clips.test.ts b/studio/frontend/tests/video-join-clips.test.ts
+new file mode 100644
+index 0000000000..4c49fbd255
+--- /dev/null
++++ b/studio/frontend/tests/video-join-clips.test.ts
+@@ -0,0 +1,25 @@
++// SPDX-License-Identifier: AGPL-3.0-only
++// Copyright 2026-present the Unsloth AI Inc. team. All rights reserved. See /studio/LICENSE.AGPL-3.0
++
++import assert from "node:assert/strict";
++import { test } from "node:test";
++
++import { asClipIds, movedAfter } from "../src/features/video/join-clips-order.ts";
++
++test("selected clips are joined oldest first, and only saved videos count", () => {
++  const items = [
++    { id: "video:c", createdAt: 3 },
++    { id: "image:x", createdAt: 2 },
++    { id: "video:a", createdAt: 1 },
++    { id: "upload:video:y", createdAt: 0 },
++  ];
++  assert.deepEqual(asClipIds(items), ["a", "c"]);
++});
++
++test("a dragged clip lands after the clip it was dropped on, or in front", () => {
++  const ids = ["a", "b", "c", "d"];
++  assert.deepEqual(movedAfter(ids, "a", "c"), ["b", "c", "a", "d"]);
++  assert.deepEqual(movedAfter(ids, "d", null), ["d", "a", "b", "c"]);
++  assert.deepEqual(movedAfter(ids, "c", "a"), ["a", "c", "b", "d"]);
++  assert.deepEqual(ids, ["a", "b", "c", "d"]);
++});
