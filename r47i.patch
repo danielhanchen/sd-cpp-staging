@@ -1,0 +1,978 @@
+diff --git a/studio/backend/core/inference/video_metadata.py b/studio/backend/core/inference/video_metadata.py
+index e92a2ef26a..95277a1b88 100644
+--- a/studio/backend/core/inference/video_metadata.py
++++ b/studio/backend/core/inference/video_metadata.py
+@@ -5,6 +5,7 @@ from __future__ import annotations
+ 
+ import json
+ import math
++import re
+ import struct
+ from typing import Any, BinaryIO, Iterator, Optional
+ 
+@@ -290,19 +291,21 @@ def _json(text: Any) -> Any:
+         return None
+ 
+ 
+-def read_settings(src: BinaryIO) -> tuple[Optional[dict[str, Any]], Optional[str]]:
++def read_settings(src: BinaryIO) -> tuple[Optional[dict[str, Any]], Optional[str], list[str]]:
++    """The settings, whose they are, and what of a clip of another program does not come over."""
+     try:
+         tags = _container_tags(src)
+         comment = _json(tags.get("comment"))
+         comment = comment if isinstance(comment, dict) else {}
+         if settings := checked_settings(comment.get(_ROOT)):
+-            return settings, "unsloth"
++            return settings, "unsloth", []
+         graph = _json(tags.get("prompt") or comment.get("prompt"))
+-        if settings := checked_settings(_comfy_settings(graph)):
+-            return settings, "comfyui"
++        found = _comfy_settings(graph)
++        if settings := checked_settings(found):
++            return settings, "comfyui", _checked(found["notes"], ("names",))
+     except Exception as exc:  # noqa: BLE001 -- a stranger's file: unreadable means no settings
+         logger.info("video_metadata.unreadable: %s", type(exc).__name__)
+-    return None, None
++    return None, None, []
+ 
+ 
+ _COMFY_SAMPLERS = (
+@@ -312,43 +315,193 @@ _COMFY_SAMPLERS = (
+     "SamplerCustomAdvanced",
+     "WanVideoSampler",
+ )
+-_COMFY_TEXT = ("text", "t5xxl", "clip_l", "positive_prompt", "prompt", "value", "string")
++# The same rules as parseComfyPrompt of the Images page; tests/fixtures/workflow_texts.json holds both to them.
++_COMFY_TEXT = (
++    *("text", "text_g", "t5xxl", "clip_g", "clip_l", "text_l", "mt5xl", "bert"),
++    *("prompt", "positive_prompt"),
++)
++_COMFY_CARRIERS = ("text", "string", "value", "prompt", "source")
+ _COMFY_MODEL = ("unet_name", "ckpt_name", "model_name", "model")
+ _COMFY_HOPS = 8
++_LORA_FILES = (".safetensors", ".gguf", ".ckpt", ".pt", ".bin")
++_LORA_TAG = re.compile(r"<(?:lora|lyco|locon|loha|lokr):([^<>:]{1,300})", re.IGNORECASE)
++_FILES_NAMED, _FILE_NAME_MAX = 16, 120
++
++
++def _shortened(name: str) -> str:
++    return name if len(name) <= _FILE_NAME_MAX else f"{name[: _FILE_NAME_MAX - 3]}..."
++
++
++def _strength(given: Any) -> Optional[float]:
++    known = isinstance(given, (int, float)) and not isinstance(given, bool) and abs(given) < 1e6
++    return float(given) if known else None
+ 
+ 
+ def _comfy_settings(graph: Any) -> dict[str, Any]:
+     if not isinstance(graph, dict):
+         return {}
+ 
+-    def inputs_of(link: Any) -> Optional[dict]:
++    def node_at(link: Any) -> dict:
+         if not isinstance(link, list) or not link or not isinstance(link[0], (str, int)):
+-            return None
++            return {}
+         node = graph.get(str(link[0]))
+-        inputs = node.get("inputs") if isinstance(node, dict) else None
+-        return inputs if isinstance(inputs, dict) else None
++        return node if isinstance(node, dict) and isinstance(node.get("inputs"), dict) else {}
++
++    def source(link: Any) -> Any:
++        """A switch with a readable setting stands for the input it lets through."""
++        for _ in range(_COMFY_HOPS):
++            node = node_at(link)
++            if node.get("class_type") != "ComfySwitchNode":
++                break
++            on = node["inputs"].get("switch")
++            if (setting := node_at(on)).get("class_type") == "PrimitiveBoolean":
++                on = setting["inputs"].get("value")
++            if not isinstance(on, bool):
++                break
++            link = node["inputs"].get("on_true" if on else "on_false")
++        return link
++
++    def inputs_of(link: Any) -> Optional[dict]:
++        return node_at(source(link)).get("inputs")
++
++    def is_wired(link: Any) -> bool:
++        """Also to a damaged node, which gives no inputs."""
++        link = source(link)
++        return isinstance(link, list) and bool(link) and str(link[0]) in graph
+ 
+     def value(given: Any, names: tuple[str, ...]) -> Any:
+         for _ in range(_COMFY_HOPS):
++            given = source(given)
+             linked = inputs_of(given)
+             if linked is None:
+                 return None if isinstance(given, list) else given
+             given = next((linked[name] for name in names if name in linked), None)
+         return None
+ 
+-    def prompt_of(link: Any) -> Any:
+-        for _ in range(_COMFY_HOPS):
+-            linked = inputs_of(link)
+-            if linked is None:
++    def text_at(given: Any, depth: int = 0) -> Optional[str]:
++        """Only a text that arrives as it is written: a node that changes or generates it gives none."""
++        given = source(given)
++        if isinstance(given, str):
++            return given
++        node = node_at(given)
++        if not node or depth > 6:
++            return None
++        inputs = node["inputs"]
++        if node.get("class_type") == "StringConcatenate":
++            parts = (inputs.get("string_a"), inputs.get("delimiter", ""), inputs.get("string_b"))
++            texts = [text_at(part, depth + 1) for part in parts]
++            if None in texts or sum(map(len, texts)) > _TEXT[1]:
++                return None
++            return "".join(texts)
++        # ShowText saves what it last displayed beside the text it passes on.
++        shown = node.get("class_type") == "ShowText|pysssss"
++        carried = [
++            (name, item)
++            for name, item in inputs.items()
++            if not isinstance(item, bool) and not (shown and re.fullmatch(r"text_\d+", name))
++        ]
++        if len(carried) != 1 or carried[0][0] not in _COMFY_CARRIERS:
++            return None
++        return text_at(carried[0][1], depth + 1)
++
++    controls: dict[str, None] = {}
++
++    def texts_of(link: Any, hops: list[int]) -> Optional[list[str]]:
++        """The texts behind a conditioning, in order; None when the way to them is not certain."""
++        while hops:
++            hops.pop()
++            link = source(link)
++            node = node_at(link)
++            if not node:
++                return None
++            inputs = node["inputs"]
++            if node.get("class_type") == "ConditioningZeroOut":
++                return []
++            control = value(inputs.get("control_net"), ("control_net_name", "control_net"))
++            if isinstance(control, str):
++                controls[control] = None
++            for pair in (
++                ("conditioning_1", "conditioning_2"),
++                ("conditioning_to", "conditioning_from"),
++            ):
++                if all(is_wired(inputs.get(side)) for side in pair):
++                    both = [texts_of(inputs[side], hops) for side in pair]
++                    return None if None in both else list(dict.fromkeys(both[0] + both[1]))
++            # Two outputs: the first is the positive side, the second the negative one.
++            output = (link[1] if len(link) > 1 else 0) or 0
++            side, names = "", ()
++            if output == 0:
++                side, names = "positive", _COMFY_TEXT
++            elif output == 1:
++                side, names = "negative", ("negative_prompt",)
++            written = [name for name in names if name in inputs]
++            behind = inputs.get("conditioning", inputs.get(side))
++            if not is_wired(behind):
++                texts = [text_at(inputs[name]) for name in written]
++                if not texts or None in texts:
++                    return None
++                return [next((text for text in texts if text.strip()), "")]
++            if written:
+                 return None
+-            for name in _COMFY_TEXT:
+-                text = value(linked.get(name), _COMFY_TEXT)
+-                if isinstance(text, str) and text.strip():
+-                    return text
+-            side = "negative" if len(link) > 1 and link[1] == 1 else "positive"
+-            link = linked.get(side, linked.get("conditioning"))
++            link = behind
+         return None
+ 
++    def read_texts(link: Any) -> Optional[list[str]]:
++        texts = texts_of(link, [0] * 200)
++        return None if texts is None else [text for text in texts if text.strip()]
++
++    listed: set[int] = set()
++
++    def loras_in(given: Any, key: str = "") -> list[str]:
++        """The LoRAs that a loader of an add-on names, without those that are switched off."""
++        is_lora = "lora" in key.lower()
++        if isinstance(given, str):
++            if is_lora and given.lower().endswith(_LORA_FILES):
++                return [given]
++            return [name.strip() for name in _LORA_TAG.findall(given)]
++        if (linked := inputs_of(given)) is not None:
++            if id(linked) in listed or not is_lora:
++                return []
++            listed.add(id(linked))
++            return loras_in(linked, key)
++        if isinstance(given, list):
++            return [name for item in given for name in loras_in(item, key)]
++        if not isinstance(given, dict) or given.get("on") is False or given.get("active") is False:
++            return []
++        names, count = [], given.get("lora_count")
++        for name, item in given.items():
++            number = re.search(r"_(\d{1,4})$", name)
++            if number and given.get(f"switch_{number[1]}") == "Off":
++                continue
++            if number and isinstance(count, int) and int(number[1]) > count:
++                continue
++            names += loras_in(item, f"{key} {name}")
++        return names
++
++    walked: set[int] = set()
++    loras: list[tuple[str, str]] = []
++
++    def model_of(link: Any) -> Optional[str]:
++        """The model file behind a sampler; the LoRAs on the way to it go into loras."""
++        model, found = None, []
++        while model is None and (node := node_at(source(link))) and id(node) not in walked:
++            walked.add(id(node))
++            inputs = node["inputs"]
++            if node.get("class_type") not in ("LoraLoader", "LoraLoaderModelOnly"):
++                found += [(name, "") for name in loras_in(inputs)]
++            else:
++                name = value(inputs.get("lora_name"), ("value",))
++                weight = value(inputs.get("strength_model"), ("value",))
++                if not isinstance(name, str):
++                    found.append(("of a loader that could not be read", ""))
++                elif weight != 0 or value(inputs.get("strength_clip"), ("value",)):
++                    known = _strength(weight)
++                    found.append((name, f"strength {known:g}, " if known else ""))
++            model = next((inputs[n] for n in _COMFY_MODEL if isinstance(inputs.get(n), str)), None)
++            link = inputs.get("model")
++        loras.extend(reversed(found))
++        return model
++
+     def first(names: tuple[str, ...], among: tuple[str, ...]) -> Any:
+         for inputs in nodes:
+             if any(name in inputs for name in among):
+@@ -357,14 +510,18 @@ def _comfy_settings(graph: Any) -> dict[str, Any]:
+                     return found
+         return None
+ 
+-    nodes, sampler, kind = [], None, None
++    nodes, sampler, kind, others = [], None, None, []
+     for node in list(graph.values())[:_BOXES_MAX]:
+         inputs = node.get("inputs") if isinstance(node, dict) else None
+         if not isinstance(inputs, dict):
+             continue
+         nodes.append(inputs)
+-        if sampler is None and node.get("class_type") in _COMFY_SAMPLERS:
++        if node.get("class_type") not in _COMFY_SAMPLERS:
++            continue
++        if sampler is None:
+             sampler, kind = inputs, node["class_type"]
++        else:
++            others.append(inputs)
+     if sampler is None:
+         return {}
+     if kind == "SamplerCustomAdvanced":
+@@ -372,30 +529,54 @@ def _comfy_settings(graph: Any) -> dict[str, Any]:
+         sampler = {
+             "positive": guider.get("positive", guider.get("conditioning")),
+             "negative": guider.get("negative"),
+-            "cfg": guider.get("cfg"),
++            "cfg": guider.get("cfg", guider.get("video_cfg")),
+             "model": guider.get("model"),
++            "audio_cfg": guider.get("audio_cfg"),
+             "seed": sampler.get("noise"),
+             "steps": (inputs_of(sampler.get("sigmas")) or {}).get("steps"),
+         }
++    positive, negative = sampler.get("positive"), sampler.get("negative")
++    if isinstance(embeds := sampler.get("text_embeds"), list) and embeds:
++        # One output that carries both texts.
++        positive, negative = embeds, [embeds[0], 1]
++    guidance = value(sampler.get("cfg"), ("cfg", "value"))
++    audio_guidance = _strength(value(sampler.get("audio_cfg"), ("value",)))
++    texts, unwanted = read_texts(positive) or [], read_texts(negative)
++    prompt = _checked("\n".join(texts), _TEXT)
++    notes = []
++    if not prompt:
++        notes.append("prompt (no text could be read, the text in the box is kept)")
++    elif len(texts) > 1:
++        notes.append(f"prompt (joined from {len(texts)} texts of the workflow)")
++    if unwanted is None and is_wired(negative) and (guidance, audio_guidance or 1) != (1, 1):
++        notes.append("negative prompt (could not be read)")
++    if audio_guidance is not None and audio_guidance != guidance:
++        notes.append(f"audio guidance {audio_guidance:g} (there is no setting for it)")
++    for name in list(controls)[:_FILES_NAMED]:
++        notes.append(f"ControlNet {_shortened(name)} (not available for video)")
+     out = {
+-        "prompt": prompt_of(sampler.get("positive", sampler.get("text_embeds"))),
+-        "negative_prompt": prompt_of(sampler.get("negative")),
++        "prompt": prompt,
++        "negative_prompt": "\n".join(unwanted or []),
+         "seed": value(
+             sampler.get("seed", sampler.get("noise_seed")), ("seed", "noise_seed", "value")
+         ),
+         "steps": value(sampler.get("steps"), ("steps", "value")),
+-        "guidance": value(sampler.get("cfg"), ("cfg", "value")),
++        "guidance": guidance,
+         "width": first(("width",), ("length", "num_frames")),
+         "height": first(("height",), ("length", "num_frames")),
+         "num_frames": first(("length", "num_frames"), ("length", "num_frames")),
+         "fps": first(("fps", "frame_rate"), ("fps", "frame_rate")),
+     }
+-    link = sampler.get("model")
+-    for _ in range(_COMFY_HOPS):
+-        linked = inputs_of(link) or {}
+-        name = next((linked[n] for n in _COMFY_MODEL if isinstance(linked.get(n), str)), None)
+-        if name:
+-            out["model"] = name
+-            break
+-        link = linked.get("model")
++    out["model"] = model_of(sampler.get("model"))
++    for other in others:
++        model_of(other.get("model", (inputs_of(other.get("guider")) or {}).get("model")))
++    if out["model"] is None:
++        named = {name for name, _ in loras}
++        rest = [name for inputs in nodes for name in loras_in(inputs)]
++        loras.extend((name, "") for name in dict.fromkeys(rest) if name not in named)
++    for name, strength in loras[:_FILES_NAMED]:
++        notes.append(f"LoRA {_shortened(name)} ({strength}add it by hand)")
++    if len(loras) > _FILES_NAMED:
++        notes.append(f"{len(loras) - _FILES_NAMED} more LoRAs (add it by hand)")
++    out["notes"] = notes
+     return out
+diff --git a/studio/backend/models/inference.py b/studio/backend/models/inference.py
+index 2b5292bb1d..324984f89c 100644
+--- a/studio/backend/models/inference.py
++++ b/studio/backend/models/inference.py
+@@ -9619,6 +9619,7 @@ class ConnectedVideoModelsResponse(BaseModel):
+ class VideoFileSettings(BaseModel):
+     settings: Optional[Dict[str, Any]] = None
+     source: Optional[Literal["unsloth", "comfyui"]] = None
++    notes: List[str] = Field(default_factory = list)
+ 
+ 
+ class VideoLoadProgressResponse(BaseModel):
+diff --git a/studio/backend/routes/video.py b/studio/backend/routes/video.py
+index d411ed5064..5a029cd4db 100644
+--- a/studio/backend/routes/video.py
++++ b/studio/backend/routes/video.py
+@@ -2223,11 +2223,13 @@ async def export_gallery_video(
+     )
+ 
+ 
+-@router.post("/video/read-settings", response_model = VideoFileSettings)
++@router.post(
++    "/video/read-settings", response_model = VideoFileSettings, response_model_exclude_unset = True
++)
+ async def read_video_settings(
+     request: Request, current_subject: str = Depends(get_current_subject)
+ ):
+-    """The Unsloth or ComfyUI settings in an MP4, MOV or WebM; null if there are none or it is unreadable. Nothing is kept."""
++    """The Unsloth or ComfyUI settings in an MP4, MOV or WebM; null if there are none or it is unreadable. notes: what does not come over. Nothing is kept."""
+     from core.inference.video_metadata import read_settings
+ 
+     try:
+@@ -2244,10 +2246,13 @@ async def read_video_settings(
+             )
+         if (upload.size or 0) > LIBRARY_UPLOAD_MAX_BYTES:
+             raise HTTPException(status_code = 413, detail = "The video file is too large.")
+-        settings, source = await asyncio.to_thread(read_settings, upload.file)
++        settings, source, notes = await asyncio.to_thread(read_settings, upload.file)
+     finally:
+         await form.close()
+-    return VideoFileSettings(settings = settings, source = source)
++    found = VideoFileSettings(settings = settings, source = source)
++    if notes:
++        found.notes = notes
++    return found
+ 
+ 
+ class VideoJoinRequest(BaseModel):
+diff --git a/studio/backend/tests/fixtures/workflow_texts.json b/studio/backend/tests/fixtures/workflow_texts.json
+new file mode 100644
+index 0000000000..0037d41970
+--- /dev/null
++++ b/studio/backend/tests/fixtures/workflow_texts.json
+@@ -0,0 +1,398 @@
++[
++ {
++  "name": "two texts, straight to the sampler",
++  "prompt": "a boat",
++  "negative": "blurry",
++  "notes": [],
++  "graph": {
++   "1": ["UNETLoader", {"unet_name": "video-model.safetensors"}],
++   "2": ["CLIPTextEncode", {"text": "a boat", "clip": ["1", 1]}],
++   "3": ["CLIPTextEncode", {"text": "blurry", "clip": ["1", 1]}],
++   "9": ["KSampler", {"seed": 18, "steps": 20, "cfg": 4, "model": ["1", 0], "positive": ["2", 0], "negative": ["3", 0]}]
++  }
++ },
++ {
++  "name": "a switch before the text encoder, off",
++  "prompt": "a boat",
++  "negative": "blurry",
++  "notes": [],
++  "graph": {
++   "1": ["UNETLoader", {"unet_name": "video-model.safetensors"}],
++   "10": ["SamplerCustomAdvanced", {"noise": ["11", 0], "guider": ["12", 0], "sampler": ["13", 0], "sigmas": ["14", 0], "latent_image": ["15", 0]}],
++   "11": ["RandomNoise", {"noise_seed": 18}],
++   "12": ["LTXVDualCFGGuider", {"video_cfg": 1, "audio_cfg": 1, "model": ["1", 0], "positive": ["16", 0], "negative": ["16", 1]}],
++   "16": ["LTXVAddGuide", {"frame_idx": 0, "strength": 0.7, "positive": ["17", 0], "negative": ["17", 1], "latent": ["15", 0]}],
++   "17": ["LTXVConditioning", {"frame_rate": 24, "positive": ["2", 0], "negative": ["3", 0]}],
++   "2": ["CLIPTextEncode", {"text": ["18", 0], "clip": ["1", 1]}],
++   "3": ["CLIPTextEncode", {"text": "blurry", "clip": ["1", 1]}],
++   "18": ["ComfySwitchNode", {"switch": ["19", 0], "on_false": ["20", 0], "on_true": ["21", 0]}],
++   "19": ["PrimitiveBoolean", {"value": false}],
++   "20": ["PrimitiveStringMultiline", {"value": "a boat"}],
++   "21": ["TextGenerateLTX2Prompt", {"prompt": ["20", 0], "max_length": 600, "thinking": false}]
++  }
++ },
++ {
++  "name": "one guidance for the picture and one for the sound",
++  "prompt": "a boat",
++  "negative": "blurry",
++  "notes": [],
++  "guidance": 3,
++  "graph": {
++   "1": ["UNETLoader", {"unet_name": "video-model.safetensors"}],
++   "10": ["SamplerCustomAdvanced", {"noise": ["11", 0], "guider": ["12", 0], "sampler": ["13", 0], "sigmas": ["14", 0], "latent_image": ["15", 0]}],
++   "11": ["RandomNoise", {"noise_seed": 18}],
++   "12": ["LTXVDualCFGGuider", {"video_cfg": 3, "audio_cfg": 3, "model": ["1", 0], "positive": ["16", 0], "negative": ["16", 1]}],
++   "16": ["LTXVAddGuide", {"frame_idx": 0, "strength": 0.7, "positive": ["17", 0], "negative": ["17", 1], "latent": ["15", 0]}],
++   "17": ["LTXVConditioning", {"frame_rate": 24, "positive": ["2", 0], "negative": ["3", 0]}],
++   "2": ["CLIPTextEncode", {"text": ["18", 0], "clip": ["1", 1]}],
++   "3": ["CLIPTextEncode", {"text": "blurry", "clip": ["1", 1]}],
++   "18": ["ComfySwitchNode", {"switch": ["19", 0], "on_false": ["20", 0], "on_true": ["21", 0]}],
++   "19": ["PrimitiveBoolean", {"value": false}],
++   "20": ["PrimitiveStringMultiline", {"value": "a boat"}],
++   "21": ["TextGenerateLTX2Prompt", {"prompt": ["20", 0], "max_length": 600, "thinking": false}]
++  }
++ },
++ {
++  "name": "the same switch, on: another node writes the text",
++  "prompt": "",
++  "negative": "blurry",
++  "notes": ["prompt (no text could be read, the text in the box is kept)"],
++  "graph": {
++   "1": ["UNETLoader", {"unet_name": "video-model.safetensors"}],
++   "10": ["SamplerCustomAdvanced", {"noise": ["11", 0], "guider": ["12", 0], "sampler": ["13", 0], "sigmas": ["14", 0], "latent_image": ["15", 0]}],
++   "11": ["RandomNoise", {"noise_seed": 18}],
++   "12": ["LTXVDualCFGGuider", {"video_cfg": 1, "audio_cfg": 1, "model": ["1", 0], "positive": ["16", 0], "negative": ["16", 1]}],
++   "16": ["LTXVAddGuide", {"frame_idx": 0, "strength": 0.7, "positive": ["17", 0], "negative": ["17", 1], "latent": ["15", 0]}],
++   "17": ["LTXVConditioning", {"frame_rate": 24, "positive": ["2", 0], "negative": ["3", 0]}],
++   "2": ["CLIPTextEncode", {"text": ["18", 0], "clip": ["1", 1]}],
++   "3": ["CLIPTextEncode", {"text": "blurry", "clip": ["1", 1]}],
++   "18": ["ComfySwitchNode", {"switch": ["19", 0], "on_false": ["20", 0], "on_true": ["21", 0]}],
++   "19": ["PrimitiveBoolean", {"value": true}],
++   "20": ["PrimitiveStringMultiline", {"value": "a boat"}],
++   "21": ["TextGenerateLTX2Prompt", {"prompt": ["20", 0], "max_length": 600, "thinking": false}]
++  }
++ },
++ {
++  "name": "one output for each side",
++  "prompt": "a boat",
++  "negative": "blurry",
++  "notes": [],
++  "graph": {
++   "1": ["UNETLoader", {"unet_name": "video-model.safetensors"}],
++   "2": ["CLIPTextEncode", {"text": "a boat", "clip": ["1", 1]}],
++   "3": ["CLIPTextEncode", {"text": "blurry", "clip": ["1", 1]}],
++   "4": ["WanImageToVideo", {"positive": ["2", 0], "negative": ["3", 0], "width": 832, "height": 480, "length": 81}],
++   "9": ["KSampler", {"seed": 18, "steps": 20, "cfg": 4, "model": ["1", 0], "positive": ["4", 0], "negative": ["4", 1]}]
++  }
++ },
++ {
++  "name": "a zeroed negative",
++  "prompt": "a boat",
++  "negative": "",
++  "notes": [],
++  "graph": {
++   "1": ["UNETLoader", {"unet_name": "video-model.safetensors"}],
++   "2": ["CLIPTextEncode", {"text": "a boat", "clip": ["1", 1]}],
++   "3": ["CLIPTextEncode", {"text": "blurry", "clip": ["1", 1]}],
++   "4": ["ConditioningZeroOut", {"conditioning": ["2", 0]}],
++   "9": ["KSampler", {"seed": 18, "steps": 20, "cfg": 4, "model": ["1", 0], "positive": ["2", 0], "negative": ["4", 0]}]
++  }
++ },
++ {
++  "name": "a zeroed prompt",
++  "prompt": "",
++  "negative": "blurry",
++  "notes": ["prompt (no text could be read, the text in the box is kept)"],
++  "graph": {
++   "1": ["UNETLoader", {"unet_name": "video-model.safetensors"}],
++   "2": ["CLIPTextEncode", {"text": "a boat", "clip": ["1", 1]}],
++   "3": ["CLIPTextEncode", {"text": "blurry", "clip": ["1", 1]}],
++   "4": ["ConditioningZeroOut", {"conditioning": ["2", 0]}],
++   "9": ["KSampler", {"seed": 18, "steps": 20, "cfg": 4, "model": ["1", 0], "positive": ["4", 0], "negative": ["3", 0]}]
++  }
++ },
++ {
++  "name": "an encoder with a text for each output",
++  "prompt": "a boat",
++  "negative": "blurry",
++  "notes": [],
++  "graph": {
++   "1": ["UNETLoader", {"unet_name": "video-model.safetensors"}],
++   "4": ["TextEncodeQwenImage21", {"prompt": "a boat", "negative_prompt": "blurry", "clip": ["1", 1]}],
++   "9": ["KSampler", {"seed": 18, "steps": 20, "cfg": 4, "model": ["1", 0], "positive": ["4", 0], "negative": ["4", 1]}]
++  }
++ },
++ {
++  "name": "the output of an encoder that has no text",
++  "prompt": "a boat",
++  "negative": "",
++  "notes": ["negative prompt (could not be read)"],
++  "graph": {
++   "1": ["UNETLoader", {"unet_name": "video-model.safetensors"}],
++   "2": ["CLIPTextEncode", {"text": "a boat", "clip": ["1", 1]}],
++   "3": ["CLIPTextEncode", {"text": "blurry", "clip": ["1", 1]}],
++   "4": ["TextEncodeQwenImageEditPlus", {"prompt": "a boat", "clip": ["1", 1]}],
++   "9": ["KSampler", {"seed": 18, "steps": 20, "cfg": 4, "model": ["1", 0], "positive": ["4", 0], "negative": ["4", 1]}]
++  }
++ },
++ {
++  "name": "the same at guidance 1, where the negative does nothing",
++  "prompt": "a boat",
++  "negative": "",
++  "notes": [],
++  "graph": {
++   "1": ["UNETLoader", {"unet_name": "video-model.safetensors"}],
++   "2": ["CLIPTextEncode", {"text": "a boat", "clip": ["1", 1]}],
++   "3": ["CLIPTextEncode", {"text": "blurry", "clip": ["1", 1]}],
++   "4": ["TextEncodeQwenImageEditPlus", {"prompt": "a boat", "clip": ["1", 1]}],
++   "9": ["KSampler", {"seed": 18, "steps": 20, "cfg": 1, "model": ["1", 0], "positive": ["4", 0], "negative": ["4", 1]}]
++  }
++ },
++ {
++  "name": "a text that is changed on the way",
++  "prompt": "",
++  "negative": "blurry",
++  "notes": ["prompt (no text could be read, the text in the box is kept)"],
++  "graph": {
++   "1": ["UNETLoader", {"unet_name": "video-model.safetensors"}],
++   "2": ["CLIPTextEncode", {"text": ["5", 0], "clip": ["1", 1]}],
++   "3": ["CLIPTextEncode", {"text": "blurry", "clip": ["1", 1]}],
++   "5": ["StringReplace", {"string": "a boat", "find": "boat", "replace": "ship"}],
++   "9": ["KSampler", {"seed": 18, "steps": 20, "cfg": 4, "model": ["1", 0], "positive": ["2", 0], "negative": ["3", 0]}]
++  }
++ },
++ {
++  "name": "a text that a language model writes",
++  "prompt": "",
++  "negative": "blurry",
++  "notes": ["prompt (no text could be read, the text in the box is kept)"],
++  "graph": {
++   "1": ["UNETLoader", {"unet_name": "video-model.safetensors"}],
++   "2": ["CLIPTextEncode", {"text": ["5", 0], "clip": ["1", 1]}],
++   "3": ["CLIPTextEncode", {"text": "blurry", "clip": ["1", 1]}],
++   "5": ["TextGenerate", {"prompt": "expand: a boat", "clip": ["1", 1], "max_length": 512}],
++   "9": ["KSampler", {"seed": 18, "steps": 20, "cfg": 4, "model": ["1", 0], "positive": ["2", 0], "negative": ["3", 0]}]
++  }
++ },
++ {
++  "name": "a text joined from two",
++  "prompt": "a boat, at dusk",
++  "negative": "blurry",
++  "notes": [],
++  "graph": {
++   "1": ["UNETLoader", {"unet_name": "video-model.safetensors"}],
++   "2": ["CLIPTextEncode", {"text": ["5", 0], "clip": ["1", 1]}],
++   "3": ["CLIPTextEncode", {"text": "blurry", "clip": ["1", 1]}],
++   "5": ["StringConcatenate", {"string_a": ["6", 0], "string_b": "at dusk", "delimiter": ", "}],
++   "6": ["PrimitiveString", {"value": "a boat"}],
++   "9": ["KSampler", {"seed": 18, "steps": 20, "cfg": 4, "model": ["1", 0], "positive": ["2", 0], "negative": ["3", 0]}]
++  }
++ },
++ {
++  "name": "a text that a node shows on its way",
++  "prompt": "a boat",
++  "negative": "blurry",
++  "notes": [],
++  "graph": {
++   "1": ["UNETLoader", {"unet_name": "video-model.safetensors"}],
++   "2": ["CLIPTextEncode", {"text": ["5", 0], "clip": ["1", 1]}],
++   "3": ["CLIPTextEncode", {"text": "blurry", "clip": ["1", 1]}],
++   "5": ["ShowText|pysssss", {"text": ["6", 0], "text_0": "an older text"}],
++   "6": ["PrimitiveString", {"value": "a boat"}],
++   "9": ["KSampler", {"seed": 18, "steps": 20, "cfg": 4, "model": ["1", 0], "positive": ["2", 0], "negative": ["3", 0]}]
++  }
++ },
++ {
++  "name": "a text joined with one that is not known",
++  "prompt": "",
++  "negative": "blurry",
++  "notes": ["prompt (no text could be read, the text in the box is kept)"],
++  "graph": {
++   "1": ["UNETLoader", {"unet_name": "video-model.safetensors"}],
++   "2": ["CLIPTextEncode", {"text": ["5", 0], "clip": ["1", 1]}],
++   "3": ["CLIPTextEncode", {"text": "blurry", "clip": ["1", 1]}],
++   "5": ["StringConcatenate", {"string_a": "a boat", "string_b": ["6", 1], "delimiter": " "}],
++   "6": ["WanDancerEncodeAudio", {"video_frames": 149, "audio": ["7", 0]}],
++   "7": ["LoadAudio", {"audio": "a.wav"}],
++   "9": ["KSampler", {"seed": 18, "steps": 20, "cfg": 4, "model": ["1", 0], "positive": ["2", 0], "negative": ["3", 0]}]
++  }
++ },
++ {
++  "name": "two combined prompts",
++  "prompt": "a boat\nat dusk",
++  "negative": "blurry",
++  "notes": ["prompt (joined from 2 texts of the workflow)"],
++  "graph": {
++   "1": ["UNETLoader", {"unet_name": "video-model.safetensors"}],
++   "2": ["CLIPTextEncode", {"text": "a boat", "clip": ["1", 1]}],
++   "3": ["CLIPTextEncode", {"text": "blurry", "clip": ["1", 1]}],
++   "4": ["ConditioningCombine", {"conditioning_1": ["2", 0], "conditioning_2": ["5", 0]}],
++   "5": ["CLIPTextEncode", {"text": "at dusk", "clip": ["1", 1]}],
++   "9": ["KSampler", {"seed": 18, "steps": 20, "cfg": 4, "model": ["1", 0], "positive": ["4", 0], "negative": ["3", 0]}]
++  }
++ },
++ {
++  "name": "the same prompt combined with itself",
++  "prompt": "a boat",
++  "negative": "blurry",
++  "notes": [],
++  "graph": {
++   "1": ["UNETLoader", {"unet_name": "video-model.safetensors"}],
++   "2": ["CLIPTextEncode", {"text": "a boat", "clip": ["1", 1]}],
++   "3": ["CLIPTextEncode", {"text": "blurry", "clip": ["1", 1]}],
++   "4": ["ConditioningConcat", {"conditioning_to": ["2", 0], "conditioning_from": ["2", 0]}],
++   "9": ["KSampler", {"seed": 18, "steps": 20, "cfg": 4, "model": ["1", 0], "positive": ["4", 0], "negative": ["3", 0]}]
++  }
++ },
++ {
++  "name": "one text for two parts of the run",
++  "prompt": "a boat",
++  "negative": "blurry",
++  "notes": [],
++  "graph": {
++   "1": ["UNETLoader", {"unet_name": "video-model.safetensors"}],
++   "2": ["CLIPTextEncode", {"text": "a boat", "clip": ["1", 1]}],
++   "3": ["CLIPTextEncode", {"text": "blurry", "clip": ["1", 1]}],
++   "4": ["ConditioningCombine", {"conditioning_1": ["5", 0], "conditioning_2": ["6", 0]}],
++   "5": ["ConditioningSetTimestepRange", {"conditioning": ["2", 0], "start": 0, "end": 0.5}],
++   "6": ["ConditioningSetTimestepRange", {"conditioning": ["2", 0], "start": 0.5, "end": 1}],
++   "9": ["KSampler", {"seed": 18, "steps": 20, "cfg": 4, "model": ["1", 0], "positive": ["4", 0], "negative": ["3", 0]}]
++  }
++ },
++ {
++  "name": "a damaged node",
++  "prompt": "",
++  "negative": "",
++  "notes": ["prompt (no text could be read, the text in the box is kept)", "negative prompt (could not be read)"],
++  "graph": {
++   "1": ["UNETLoader", {"unet_name": "video-model.safetensors"}],
++   "2": ["CLIPTextEncode", {"text": "a boat", "clip": ["1", 1]}],
++   "3": ["CLIPTextEncode", {"text": "blurry", "clip": ["1", 1]}],
++   "4": ["SomeConditioning", "damaged"],
++   "9": ["KSampler", {"seed": 18, "steps": 20, "cfg": 4, "model": ["1", 0], "positive": ["4", 0], "negative": ["4", 1]}]
++  }
++ },
++ {
++  "name": "a text of its own on top of a conditioning",
++  "prompt": "",
++  "negative": "blurry",
++  "notes": ["prompt (no text could be read, the text in the box is kept)"],
++  "graph": {
++   "1": ["UNETLoader", {"unet_name": "video-model.safetensors"}],
++   "2": ["CLIPTextEncode", {"text": "a boat", "clip": ["1", 1]}],
++   "3": ["CLIPTextEncode", {"text": "blurry", "clip": ["1", 1]}],
++   "4": ["SomeEncoder", {"text": "at dusk", "conditioning": ["2", 0]}],
++   "9": ["KSampler", {"seed": 18, "steps": 20, "cfg": 4, "model": ["1", 0], "positive": ["4", 0], "negative": ["3", 0]}]
++  }
++ },
++ {
++  "name": "an unknown node",
++  "prompt": "",
++  "negative": "",
++  "notes": ["prompt (no text could be read, the text in the box is kept)", "negative prompt (could not be read)"],
++  "graph": {
++   "1": ["UNETLoader", {"unet_name": "video-model.safetensors"}],
++   "2": ["CLIPTextEncode", {"text": "a boat", "clip": ["1", 1]}],
++   "3": ["CLIPTextEncode", {"text": "blurry", "clip": ["1", 1]}],
++   "4": ["SomeConditioning", {"strength": 1}],
++   "9": ["KSampler", {"seed": 18, "steps": 20, "cfg": 4, "model": ["1", 0], "positive": ["4", 0], "negative": ["4", 0]}]
++  }
++ },
++ {
++  "name": "a loop",
++  "prompt": "",
++  "negative": "blurry",
++  "notes": ["prompt (no text could be read, the text in the box is kept)"],
++  "graph": {
++   "1": ["UNETLoader", {"unet_name": "video-model.safetensors"}],
++   "2": ["CLIPTextEncode", {"text": "a boat", "clip": ["1", 1]}],
++   "3": ["CLIPTextEncode", {"text": "blurry", "clip": ["1", 1]}],
++   "4": ["ReferenceLatent", {"conditioning": ["4", 0]}],
++   "9": ["KSampler", {"seed": 18, "steps": 20, "cfg": 4, "model": ["1", 0], "positive": ["4", 0], "negative": ["3", 0]}]
++  }
++ },
++ {
++  "name": "no negative at all",
++  "prompt": "a boat",
++  "negative": "",
++  "notes": [],
++  "graph": {
++   "1": ["UNETLoader", {"unet_name": "video-model.safetensors"}],
++   "9": ["SamplerCustomAdvanced", {"guider": ["8", 0], "noise": ["7", 0]}],
++   "8": ["BasicGuider", {"model": ["1", 0], "conditioning": ["6", 0]}],
++   "7": ["RandomNoise", {"noise_seed": 18}],
++   "6": ["MiniMaxH3ImageToVideo", {"prompt": "a boat", "width": 1344, "height": 768, "length": 124}]
++  }
++ },
++ {
++  "name": "LoRAs one after the other, one at strength 0",
++  "prompt": "a boat",
++  "negative": "blurry",
++  "notes": ["LoRA first.safetensors", "LoRA second.safetensors"],
++  "graph": {
++   "1": ["UNETLoader", {"unet_name": "video-model.safetensors"}],
++   "2": ["CLIPTextEncode", {"text": "a boat", "clip": ["1", 1]}],
++   "3": ["CLIPTextEncode", {"text": "blurry", "clip": ["1", 1]}],
++   "4": ["LoraLoaderModelOnly", {"lora_name": "first.safetensors", "strength_model": 0.5, "model": ["1", 0]}],
++   "5": ["LoraLoaderModelOnly", {"lora_name": "off.safetensors", "strength_model": 0, "model": ["4", 0]}],
++   "6": ["LoraLoaderModelOnly", {"lora_name": "second.safetensors", "strength_model": 1, "model": ["5", 0]}],
++   "9": ["KSampler", {"seed": 18, "steps": 20, "cfg": 4, "model": ["6", 0], "positive": ["2", 0], "negative": ["3", 0]}]
++  }
++ },
++ {
++  "name": "LoRAs of two samplers",
++  "prompt": "a boat",
++  "negative": "blurry",
++  "notes": ["LoRA high.safetensors", "LoRA low.safetensors"],
++  "graph": {
++   "1": ["UNETLoader", {"unet_name": "video-model.safetensors"}],
++   "2": ["CLIPTextEncode", {"text": "a boat", "clip": ["1", 1]}],
++   "3": ["CLIPTextEncode", {"text": "blurry", "clip": ["1", 1]}],
++   "4": ["LoraLoaderModelOnly", {"lora_name": "high.safetensors", "strength_model": 1, "model": ["1", 0]}],
++   "5": ["UNETLoader", {"unet_name": "low-noise.safetensors"}],
++   "6": ["LoraLoaderModelOnly", {"lora_name": "low.safetensors", "strength_model": 1, "model": ["5", 0]}],
++   "8": ["KSampler", {"seed": 18, "steps": 20, "cfg": 4, "model": ["4", 0], "positive": ["2", 0], "negative": ["3", 0]}],
++   "9": ["KSampler", {"seed": 18, "steps": 20, "cfg": 4, "model": ["6", 0], "positive": ["2", 0], "negative": ["3", 0]}]
++  }
++ },
++ {
++  "name": "a LoRA behind a switch that is off",
++  "prompt": "a boat",
++  "negative": "blurry",
++  "notes": [],
++  "graph": {
++   "1": ["UNETLoader", {"unet_name": "video-model.safetensors"}],
++   "2": ["CLIPTextEncode", {"text": "a boat", "clip": ["1", 1]}],
++   "3": ["CLIPTextEncode", {"text": "blurry", "clip": ["1", 1]}],
++   "4": ["LoraLoaderModelOnly", {"lora_name": "fast.safetensors", "strength_model": 1, "model": ["1", 0]}],
++   "5": ["ComfySwitchNode", {"switch": false, "on_false": ["1", 0], "on_true": ["4", 0]}],
++   "9": ["KSampler", {"seed": 18, "steps": 20, "cfg": 4, "model": ["5", 0], "positive": ["2", 0], "negative": ["3", 0]}]
++  }
++ },
++ {
++  "name": "a loader of an add-on",
++  "prompt": "a boat",
++  "negative": "blurry",
++  "notes": ["LoRA style.safetensors"],
++  "graph": {
++   "1": ["UNETLoader", {"unet_name": "video-model.safetensors"}],
++   "2": ["CLIPTextEncode", {"text": "a boat", "clip": ["1", 1]}],
++   "3": ["CLIPTextEncode", {"text": "blurry", "clip": ["1", 1]}],
++   "4": ["Power Lora Loader", {"lora_1": {"on": true, "lora": "style.safetensors", "strength": 0.8}, "lora_2": {"on": false, "lora": "off.safetensors", "strength": 1}, "model": ["1", 0]}],
++   "9": ["KSampler", {"seed": 18, "steps": 20, "cfg": 4, "model": ["4", 0], "positive": ["2", 0], "negative": ["3", 0]}]
++  }
++ },
++ {
++  "name": "LoRAs written as tags",
++  "prompt": "a boat",
++  "negative": "blurry",
++  "notes": ["LoRA style"],
++  "graph": {
++   "1": ["UNETLoader", {"unet_name": "video-model.safetensors"}],
++   "2": ["CLIPTextEncode", {"text": "a boat", "clip": ["1", 1]}],
++   "3": ["CLIPTextEncode", {"text": "blurry", "clip": ["1", 1]}],
++   "4": ["LoraTagLoader", {"text": "<lora:style:0.8>", "model": ["1", 0]}],
++   "9": ["KSampler", {"seed": 18, "steps": 20, "cfg": 4, "model": ["4", 0], "positive": ["2", 0], "negative": ["3", 0]}]
++  }
++ }
++]
+diff --git a/studio/backend/tests/test_video_metadata.py b/studio/backend/tests/test_video_metadata.py
+index fac7b60793..c1941621ab 100644
+--- a/studio/backend/tests/test_video_metadata.py
++++ b/studio/backend/tests/test_video_metadata.py
+@@ -6,6 +6,7 @@ from __future__ import annotations
+ import io
+ import json
+ import os
++import re
+ import tempfile
+ from pathlib import Path
+ 
+@@ -198,6 +199,90 @@ def test_a_looping_or_odd_comfyui_graph_ends(inputs):
+     assert video_metadata.checked_settings(video_metadata._comfy_settings(graph)) == {}
+ 
+ 
++# The Images page reads the same table: frontend/tests/workflow-texts.test.ts.
++WORKFLOWS = json.loads(
++    (Path(__file__).parent / "fixtures/workflow_texts.json").read_text(encoding = "utf-8")
++)
++
++
++@pytest.mark.parametrize("row", WORKFLOWS, ids = [row["name"] for row in WORKFLOWS])
++def test_the_texts_and_loras_of_another_programs_workflow(row):
++    graph = {k: {"class_type": c, "inputs": i} for k, (c, i) in row["graph"].items()}
++    found = video_metadata._comfy_settings(graph)
++    assert (found["prompt"] or "", found["negative_prompt"]) == (row["prompt"], row["negative"])
++    assert found["guidance"] == row.get("guidance", found["guidance"])
++    assert [re.sub(r"^(LoRA \S+) \(.*", r"\1", note) for note in found["notes"]] == row["notes"]
++
++
++def test_what_does_not_come_over_is_told_beside_the_settings(client):
++    lora = {"lora_name": "style.safetensors", "strength_model": 0.5, "model": ["1", 0]}
++    graph = {
++        **COMFY,
++        "2": _node("CLIPTextEncode", text = ["8", 0], clip = ["9", 0]),
++        "5": _node("KSampler", seed = 1234, steps = 20, cfg = 3.5, model = ["7", 0], **CONDITIONS),
++        "7": _node("LoraLoaderModelOnly", **lora),
++        "8": _node("TextGenerate", prompt = "expand: a fox", max_length = 512),
++    }
++    told = _read(client, tiny_clip(metadata = {"comment": json.dumps({"prompt": graph})}))
++    assert told["settings"] == {k: v for k, v in COMFY_SETTINGS.items() if k != "prompt"}
++    assert told["notes"] == [
++        "prompt (no text could be read, the text in the box is kept)",
++        "LoRA style.safetensors (strength 0.5, add it by hand)",
++    ]
++
++
++def test_one_output_with_both_texts():
++    graph = {
++        "1": _node("WanVideoTextEncode", positive_prompt = "a fox", negative_prompt = "blurry"),
++        "2": _node("WanVideoSampler", text_embeds = ["1", 0], model = ["3", 0], cfg = 6),
++        "3": _node("WanVideoModelLoader", model = "wan.safetensors", lora = ["4", 0]),
++        "4": _node("WanVideoLoraSelect", lora = "style.safetensors", prev_lora = ["5", 0]),
++        "5": _node("WanVideoLoraSelect", lora = "fast.safetensors"),
++    }
++    found = video_metadata._comfy_settings(graph)
++    assert [found[k] for k in ("prompt", "negative_prompt", "model")] == [
++        *("a fox", "blurry", "wan.safetensors")
++    ]
++    assert {note.split()[1] for note in found["notes"]} == {
++        *("style.safetensors", "fast.safetensors")
++    }
++
++
++def test_what_studio_has_no_setting_for_is_named():
++    row = next(row for row in WORKFLOWS if "guidance" in row)
++    graph = {k: _node(c, **i) for k, (c, i) in row["graph"].items()}
++    guider = next(n["inputs"] for n in graph.values() if "audio_cfg" in n["inputs"])
++    guider.update(audio_cfg = 7, positive = ["30", 0], negative = ["30", 1])
++    sides = {"positive": ["17", 0], "negative": ["17", 1], "control_net": ["31", 0]}
++    graph["30"] = _node("ControlNetApplyAdvanced", strength = 1, **sides)
++    graph["31"] = _node("ControlNetLoader", control_net_name = "depth.safetensors")
++    found = video_metadata._comfy_settings(graph)
++    assert (found["prompt"], found["guidance"]) == (row["prompt"], row["guidance"])
++    assert found["notes"] == [
++        "audio guidance 7 (there is no setting for it)",
++        "ControlNet depth.safetensors (not available for video)",
++    ]
++
++
++def test_the_notes_of_a_strangers_clip_stay_short():
++    loras = {f"lora_{i}": {"on": True, "lora": f"{i}{'x' * 5000}.pt"} for i in range(1000)}
++    twice = {"string_a": ["8", 0], "string_b": ["8", 0], "delimiter": ["8", 0]}
++    graph = {
++        "1": _node("KSampler", seed = 1, model = ["2", 0], positive = ["3", 0]),
++        "2": _node("Power Lora Loader", **loras),
++        "3": _node("CLIPTextEncode", text = ["4", 0]),
++        **{
++            str(i): _node("StringConcatenate", **{**twice, "string_a": [str(i + 1), 0]})
++            for i in (4, 5)
++        },
++        "6": _node("PrimitiveString", value = "x" * 90_000),
++        "8": _node("PrimitiveString", value = "x" * 90_000),
++    }
++    notes = video_metadata._comfy_settings(graph)["notes"]
++    assert notes[0].startswith("prompt (no text could be read") and notes[-1].startswith("984 more")
++    assert len(notes) == 18 and max(map(len, notes)) < 160
++
++
+ def test_every_field_is_checked_on_the_way_in(client):
+     given = {
+         "prompt": "ok",
+diff --git a/studio/frontend/src/features/images/lib/image-metadata.ts b/studio/frontend/src/features/images/lib/image-metadata.ts
+index 92108b7920..f16a03ee41 100644
+--- a/studio/frontend/src/features/images/lib/image-metadata.ts
++++ b/studio/frontend/src/features/images/lib/image-metadata.ts
+@@ -1656,7 +1656,7 @@ export function parseComfyPrompt(text: string, family?: string | null): Imported
+     inputs = {
+       positive: guider.positive ?? guider.conditioning,
+       negative: guider.negative,
+-      cfg: guider.cfg,
++      cfg: guider.cfg ?? guider.video_cfg,
+       model: guider.model,
+       noise_seed: node(inputs.noise)?.inputs?.noise_seed,
+       steps: sigmas.steps,
+diff --git a/studio/frontend/src/features/video/api.ts b/studio/frontend/src/features/video/api.ts
+index 47195c594f..19e5d4e670 100644
+--- a/studio/frontend/src/features/video/api.ts
++++ b/studio/frontend/src/features/video/api.ts
+@@ -454,7 +454,7 @@ export async function listConnectedVideoModels(
+ 
+ export async function readVideoSettings(
+   file: File,
+-): Promise<{ settings: VideoFileSettings | null; source: "unsloth" | "comfyui" | null }> {
++): Promise<{ settings: VideoFileSettings | null; source: "unsloth" | "comfyui" | null; notes?: string[] }> {
+   const form = new FormData();
+   form.append("file", file, file.name);
+   return parseJson(
+diff --git a/studio/frontend/src/features/video/video-page.tsx b/studio/frontend/src/features/video/video-page.tsx
+index 58c833a95c..49deb57a36 100644
+--- a/studio/frontend/src/features/video/video-page.tsx
++++ b/studio/frontend/src/features/video/video-page.tsx
+@@ -2504,7 +2504,7 @@ function VideoGenerator({
+   const importSettings = useCallback(
+     async (file: File) => {
+       try {
+-        const { settings } = await readVideoSettings(file);
++        const { settings, notes = [] } = await readVideoSettings(file);
+         if (!settings) {
+           toast.error("No settings found in this video", {
+             description: "Clips made in Unsloth or ComfyUI keep theirs, unless another app has saved them again.",
+@@ -2512,6 +2512,9 @@ function VideoGenerator({
+           return;
+         }
+         restoreSettings(settings);
++        if (notes.length > 0) {
++          toast.warning("Some settings in this clip were not applied", { description: `Not applied: ${notes.join(", ")}.` });
++        }
+       } catch (error) {
+         toast.error("Could not read the video", {
+           description: error instanceof Error ? error.message : undefined,
+diff --git a/studio/frontend/tests/workflow-texts.test.ts b/studio/frontend/tests/workflow-texts.test.ts
+new file mode 100644
+index 0000000000..27a52104a4
+--- /dev/null
++++ b/studio/frontend/tests/workflow-texts.test.ts
+@@ -0,0 +1,32 @@
++// SPDX-License-Identifier: AGPL-3.0-only
++// Copyright 2026-present the Unsloth AI Inc. team. All rights reserved. See /studio/LICENSE.AGPL-3.0
++
++import assert from "node:assert/strict";
++import test from "node:test";
++
++import { completeImport, importedRecipe, recipeSettings } from "../src/features/images/lib/image-metadata.ts";
++import { readText } from "./helpers/kit.ts";
++
++// The server's reader for clips runs through the same table: backend/tests/test_video_metadata.py.
++const TABLE = JSON.parse(readText("../../backend/tests/fixtures/workflow_texts.json")) as {
++  name: string;
++  prompt: string;
++  negative: string;
++  notes: string[];
++  guidance?: number;
++  graph: Record<string, [string, Record<string, unknown>]>;
++}[];
++
++for (const row of TABLE)
++  test(`the texts and LoRAs of another program's workflow: ${row.name}`, () => {
++    const graph = Object.fromEntries(
++      Object.entries(row.graph).map(([id, [class_type, inputs]]) => [id, { class_type, inputs }]),
++    );
++    const recipe = importedRecipe({ comfyPrompt: JSON.stringify(graph) }, "sdxl")!;
++    const settings = recipeSettings(recipe, { width: 1024, height: 1024, steps: 8, guidance: 1 });
++    const { missed } = completeImport(recipe, settings, () => true, "", () => "");
++    const notes = [...missed, ...((recipe.parameters_not_applied as string[] | undefined) ?? [])];
++    assert.deepEqual([recipe.prompt, recipe.negative_prompt ?? ""], [row.prompt, row.negative]);
++    if (row.guidance !== undefined) assert.equal(recipe.guidance, row.guidance);
++    assert.deepEqual(notes.map((note) => note.replace(/^(LoRA \S+) \(.*/, "$1")), row.notes);
++  });
