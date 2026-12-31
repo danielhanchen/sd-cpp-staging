@@ -1,0 +1,245 @@
+diff --git a/studio/frontend/src/features/hub/download-manager/required-assets-dialog.tsx b/studio/frontend/src/features/hub/download-manager/required-assets-dialog.tsx
+index eed2f38019..d6fc4dfa28 100644
+--- a/studio/frontend/src/features/hub/download-manager/required-assets-dialog.tsx
++++ b/studio/frontend/src/features/hub/download-manager/required-assets-dialog.tsx
+@@ -182,7 +182,7 @@ function DownloadChoice({ checking = false, pending, onConfirm, modelLabel }: As
+           {optional && (
+             <div className="flex justify-between border-t pt-4 font-medium">
+               <span>Total download</span>
+-              <span className="tabular-nums">{total}</span>
++              <span className="tabular-nums">{offers && !builds.kind ? "Choose files above" : total}</span>
+             </div>
+           )}
+           <p className="text-xs text-muted-foreground">
+diff --git a/studio/frontend/src/features/media-catalog/download-offers.ts b/studio/frontend/src/features/media-catalog/download-offers.ts
+index e1d15dea00..dcd774a008 100644
+--- a/studio/frontend/src/features/media-catalog/download-offers.ts
++++ b/studio/frontend/src/features/media-catalog/download-offers.ts
+@@ -17,8 +17,11 @@ import {
+ } from "../model-picker/components/model-selector/model-catalog.ts";
+ import type { SlowMediaRows } from "../../lib/slow-media-rows.ts";
+ 
++/** "own": the FP8 or 4-bit files of the Hub page itself, which the server does not name as a build. */
++export type DownloadKind = OfferKind | "own";
++
+ export interface DownloadOffer {
+-  kind: OfferKind;
++  kind: DownloadKind;
+   repoId: string;
+   loadKind: ModelArtifact["loadKind"];
+   /** A single-file checkpoint, or the GGUF that was picked; a GGUF without one takes the file that leads its list. */
+@@ -46,7 +49,8 @@ export function bestOffer(
+   offers: readonly DownloadOffer[],
+   refused: (offer: DownloadOffer) => boolean,
+ ): DownloadOffer | undefined {
+-  const next = offers[0]?.best ? offers.find((o) => !refused(o)) : undefined;
++  const builds = offers.filter((o) => o.kind !== "own");
++  const next = builds[0]?.best ? builds.find((o) => !refused(o)) : undefined;
+   return next?.best || next?.kind === "gguf" ? next : undefined;
+ }
+ 
+@@ -59,7 +63,7 @@ export function modelFiles(entries: readonly { repo_id: string; files: readonly
+ export function offerRows(
+   offers: readonly DownloadOffer[],
+   filesOf: (offer: DownloadOffer) => string | null,
+-  picked: OfferKind | null,
++  picked: DownloadKind | null,
+ ): DownloadOffer[] {
+   const files = (kind: OfferKind) => {
+     const offer = offers.find((o) => o.kind === kind);
+@@ -198,6 +202,34 @@ export function downloadOffersFor(
+   }));
+ }
+ 
++const OWN_FILES = /-(?:(fp8|int8)|nvfp4|nf4|nf4-diffusers|bnb-4bit)$/i;
++
++/** The row for a page whose own files are 8 or 4 bits. They need PyTorch, so not where the server offers only a GGUF. */
++function ownFilesOf(
++  id: string,
++  catalog: CatalogGroup[],
++  { mediaOffers }: DownloadOffersHost,
++  builds: readonly DownloadOffer[],
++): DownloadOffer | null {
++  const listed = artifactForRepoId(id, catalog)?.artifact;
++  // A repository no list names that has builds only stores the Fast FP8 files of a listed model.
++  if (listed ? listed.format !== "fp8" && listed.format !== "bnb-4bit" : builds.length > 0) return null;
++  const model = offersOf(mediaOffers, id);
++  const files = OWN_FILES.exec(id.trim());
++  const run = builds.some((o) => o.kind !== "gguf") || model?.offers.some((kind) => kind !== "gguf");
++  if (!files || !run) return null;
++  const bits = files[1] ? 8 : 4;
++  return {
++    kind: "own",
++    repoId: listed?.repoId ?? id.trim(),
++    loadKind: "pipeline",
++    title: `${bits}-bit files`,
++    note: `The files of this page, already in ${bits} bits.`,
++    best: false,
++    needsCard: model?.needsCard ?? false,
++  };
++}
++
+ export interface OfferPick {
+   repoId: string;
+   kind?: string;
+@@ -215,9 +247,11 @@ export function offersOfPick(
+   pick: OfferPick,
+   catalog: CatalogGroup[],
+   host: DownloadOffersHost,
+-): { offers: DownloadOffer[]; picked: OfferKind } | null {
++): { offers: DownloadOffer[]; picked: DownloadKind } | null {
+   if (pick.kind === undefined) {
+-    const offers = downloadOffersFor(pick.repoId, catalog, host, groupOfPage(pick.repoId, catalog, host));
++    const builds = downloadOffersFor(pick.repoId, catalog, host, groupOfPage(pick.repoId, catalog, host));
++    const own = ownFilesOf(pick.repoId, catalog, host, builds);
++    const offers = own ? [own, ...builds] : builds;
+     return offers.length ? { offers, picked: offers[0].kind } : null;
+   }
+   const offers = downloadOffersFor(pick.repoId, catalog, host);
+diff --git a/studio/frontend/src/features/media-catalog/offer-plans.ts b/studio/frontend/src/features/media-catalog/offer-plans.ts
+index 07294a9315..7450d93ec6 100644
+--- a/studio/frontend/src/features/media-catalog/offer-plans.ts
++++ b/studio/frontend/src/features/media-catalog/offer-plans.ts
+@@ -3,11 +3,10 @@
+ 
+ import { useEffect, useRef, useState } from "react";
+ import type { diffusionStagingEntries } from "@/lib/diffusion-pipeline-load-target";
+-import type { OfferKind } from "@/lib/media-offers";
+ import { formatDownloadBytes } from "../hub/download-manager/required-assets";
+ import type { DiffusionDownloadPlan } from "../images/api";
+ import { type PickedEngine, nativeLeads, otherEnginePlan, pickedEngine } from "../images/lib/engine-choice";
+-import type { DownloadOffer } from "./download-offers";
++import type { DownloadKind, DownloadOffer } from "./download-offers";
+ 
+ export type { PickedEngine };
+ 
+@@ -20,7 +19,7 @@ export interface OfferPlan {
+ export interface DownloadOffersRequest {
+   offers: readonly DownloadOffer[];
+   /** The build that was asked for; its plan is known. */
+-  picked: OfferKind;
++  picked: DownloadKind;
+   planOf: (offer: DownloadOffer, engine?: PickedEngine) => Promise<OfferPlan>;
+ }
+ 
+@@ -34,13 +33,13 @@ export function planSize({ entries }: Pick<OfferPlan, "entries">): string | null
+ 
+ export const refused = ({ plan }: OfferPlan) => Boolean(plan.incompatible_reason || plan.plan_failed);
+ 
+-type Answers = Partial<Record<OfferKind | "other_engine", OfferPlan | null>>;
++type Answers = Partial<Record<DownloadKind | "other_engine", OfferPlan | null>>;
+ 
+ /** Plans every offer once the window is open; a GGUF for the other engine too. */
+ export function useOfferPlans(request: DownloadOffersRequest | null, known: OfferPlan) {
+   const [answers, setAnswers] = useState<Answers>(() => (request ? { [request.picked]: known } : {}));
+   const needsCard = request?.offers.some((o) => o.needsCard) === true;
+-  const [kind, setKind] = useState<OfferKind | null>(needsCard ? null : (request?.picked ?? null));
++  const [kind, setKind] = useState<DownloadKind | null>(needsCard ? null : (request?.picked ?? null));
+   const [switched, setOtherEngine] = useState<boolean | null>(null);
+   const start = useRef({ request, known });
+   useEffect(() => {
+diff --git a/studio/frontend/src/features/model-picker/components/model-selector/host-artifact-policy.ts b/studio/frontend/src/features/model-picker/components/model-selector/host-artifact-policy.ts
+index 425a0c2095..fbdf814de1 100644
+--- a/studio/frontend/src/features/model-picker/components/model-selector/host-artifact-policy.ts
++++ b/studio/frontend/src/features/model-picker/components/model-selector/host-artifact-policy.ts
+@@ -73,7 +73,7 @@ export interface OfferableGroup {
+ /** Which of a model's offers a listed repository is; null for a build outside them, like bnb-4bit. */
+ export function offerKindOf(
+   artifact: { format: string; loadKind?: string },
+-  offers: readonly OfferKind[],
++  offers: readonly string[],
+ ): OfferKind | null {
+   if (artifact.format === "gguf") return "gguf";
+   if (artifact.format !== "bf16") return null;
+diff --git a/studio/frontend/tests/download-window-nothing-marked.test.ts b/studio/frontend/tests/download-window-nothing-marked.test.ts
+new file mode 100644
+index 0000000000..4903c86329
+--- /dev/null
++++ b/studio/frontend/tests/download-window-nothing-marked.test.ts
+@@ -0,0 +1,40 @@
++// SPDX-License-Identifier: AGPL-3.0-only
++// Copyright 2026-present the Unsloth AI Inc. team. All rights reserved. See /studio/LICENSE.AGPL-3.0
++
++import assert from "node:assert/strict";
++import test from "node:test";
++import React, { type FunctionComponent } from "react";
++import * as jsxRuntime from "react/jsx-runtime";
++import { renderToStaticMarkup } from "react-dom/server";
++import * as assets from "../src/features/hub/download-manager/required-assets.ts";
++import { loadWithStubs } from "./helpers/module-stubs.ts";
++
++const plain = ({ children }: { children?: React.ReactNode }) => React.createElement("div", null, children);
++
++/** The Hub's download window with this row marked. */
++function windowWith(kind: string | null) {
++  const entry = { repoId: "unsloth/LTX-2.5-GGUF", files: ["x.gguf"], bytes: 14e9, checkpoint: true };
++  const answer = { plan: { entries: [entry], total_bytes: 14e9 }, entries: [entry] };
++  const parts = ["", "Action", "Cancel", "Content", "Description", "Footer", "Header", "Title"];
++  const { RequiredAssetsDownloadDialog } = loadWithStubs<{ RequiredAssetsDownloadDialog: FunctionComponent<Record<string, unknown>> }>(
++    new URL("../src/features/hub/download-manager/required-assets-dialog.tsx", import.meta.url),
++    {
++      react: React,
++      "react/jsx-runtime": jsxRuntime,
++      "radix-ui": { Checkbox: { Root: plain } },
++      "@/components/ui/alert-dialog": Object.fromEntries(parts.map((part) => [`AlertDialog${part}`, plain])),
++      "@/components/ui/spinner": { Spinner: plain },
++      "@/components/download-offers": { DownloadOffers: plain },
++      "@/features/media-catalog": { useOfferPlans: () => ({ kind, plan: kind && answer, offer: null }) },
++      "@/lib/utils": { cn: () => "" },
++      "./required-assets": assets,
++    },
++  );
++  const pending = { ...answer, offers: { picked: "gguf", offers: [{ kind: "gguf", needsCard: true }] } };
++  return renderToStaticMarkup(React.createElement(RequiredAssetsDownloadDialog, { pending, onCancel: () => undefined, onConfirm: () => undefined }));
++}
++
++test("a window that opens with no row marked asks for a choice, not for a size that it knows", () => {
++  assert.match(windowWith(null), /Total download<\/span><span[^>]*>Choose files above/);
++  assert.match(windowWith("gguf"), /Total download<\/span><span[^>]*>14(\.0)? GB/);
++});
+diff --git a/studio/frontend/tests/media-offers.test.ts b/studio/frontend/tests/media-offers.test.ts
+index d6a0d7a214..d3410b1331 100644
+--- a/studio/frontend/tests/media-offers.test.ts
++++ b/studio/frontend/tests/media-offers.test.ts
+@@ -314,7 +314,6 @@ test("the Hub page of a model that no list names offers its builds as well", ()
+     in8Bits(["full", "gguf"], ["black-forest-labs/flux.2-klein-9b", "unsloth/flux.2-klein-9b", "unsloth/flux.2-klein-9b-gguf"]),
+     row(["fast_fp8", "full"], ["black-forest-labs/flux.2-dev", "unsloth/flux.2-dev"]),
+     row(["gguf", "full"], ["lightricks/ltx-2.3", "unsloth/ltx-2.3-fp8", "unsloth/ltx-2.3-gguf"]),
+-    row(["full"], ["ideogram-ai/ideogram-4-nf4"]),
+   );
+   const page = (repoId: string, catalog = IMAGE_CATALOG) =>
+     offersOfPick({ repoId }, catalog, on)?.offers.map((o) => [o.kind, o.repoId, o.loadKind]);
+@@ -324,9 +323,31 @@ test("the Hub page of a model that no list names offers its builds as well", ()
+     assert.deepEqual(page(id), [["fast_fp8", id, "pipeline"], ["full", id, "pipeline"]]);
+   // The repository the files of a listed model are fetched from.
+   assert.deepEqual(page("unsloth/LTX-2.3-FP8", VIDEO_CATALOG), page("Lightricks/LTX-2.3", VIDEO_CATALOG));
+-  // Files that are not 16 bits are not offered as such, and what the server does not offer has no window.
+-  assert.equal(page("ideogram-ai/ideogram-4-nf4"), undefined);
++  // What the server does not offer has no window.
+   assert.equal(page("someone/unknown"), undefined);
+   // A pick on the Create pages names its file or its kind: nothing changes there.
+   assert.equal(offersOfPick({ repoId: "black-forest-labs/FLUX.2-dev", kind: "pipeline" }, IMAGE_CATALOG, on), null);
+ });
++
++test("the Hub page of FP8 or 4-bit files offers those files, before the other builds of the model", () => {
++  const on = host(
++    "dense-quant",
++    row(["full"], ["ideogram-ai/ideogram-4-fp8", "ideogram-ai/ideogram-4-nf4", "unsloth/ideogram-4-nf4-diffusers", "ideogram-ai/ideogram-4.6-dev"]),
++    row(["fast_fp8", "gguf", "full"], [...QWEN, "tongyi-mai/z-image-turbo", "unsloth/z-image-turbo", "unsloth/z-image-turbo-gguf"]),
++  );
++  const page = (repoId: string, at = on) => {
++    const found = offersOfPick({ repoId }, IMAGE_CATALOG, at);
++    return found && [found.picked, ...found.offers.map((o) => [o.title, o.repoId])];
++  };
++  assert.deepEqual(page("ideogram-ai/ideogram-4-fp8"), ["own", ["8-bit files", "ideogram-ai/ideogram-4-fp8"]]);
++  for (const id of ["ideogram-ai/ideogram-4-nf4", "unsloth/ideogram-4-nf4-diffusers"]) assert.deepEqual(page(id), ["own", ["4-bit files", id]]);
++  for (const [id, title] of [["ideogram-ai/Ideogram-4.6-dev-fp8", "8-bit files"], ["ideogram-ai/Ideogram-4.6-dev-nf4", "4-bit files"]])
++    assert.deepEqual(page(id), ["own", [title, id], ["Full model, 16-bit", "ideogram-ai/Ideogram-4.6-dev"]]);
++  const bnb = "unsloth/Z-Image-Turbo-unsloth-bnb-4bit";
++  assert.deepEqual(page(bnb)?.map((o) => o[0]), ["o", "4-bit files", "Fast FP8", "GGUF", "Full model, 16-bit"]);
++  assert.equal(bestOffer(offersOfPick({ repoId: bnb }, IMAGE_CATALOG, on)?.offers ?? [], () => false)?.kind, "fast_fp8");
++  // The FP8 files that Fast FP8 fetches are no build of their own, and a PC that runs only the GGUF is offered only that.
++  assert.equal(page("unsloth/Qwen-Image-2.1-FP8")?.[0], "fast_fp8");
++  const noCard = host("cpu-only", row(["gguf"], ["unsloth/z-image-turbo", "unsloth/z-image-turbo-gguf"]));
++  assert.deepEqual(page(bnb, noCard), ["gguf", ["GGUF", "unsloth/Z-Image-Turbo-GGUF"]]);
++});
