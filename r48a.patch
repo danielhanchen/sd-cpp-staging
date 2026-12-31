@@ -1,0 +1,283 @@
+diff --git a/studio/frontend/src/features/images/images-page.tsx b/studio/frontend/src/features/images/images-page.tsx
+index a81936200a..f5cbeb0a12 100644
+--- a/studio/frontend/src/features/images/images-page.tsx
++++ b/studio/frontend/src/features/images/images-page.tsx
+@@ -6048,8 +6048,9 @@ export function ImagesPage({
+       pickGuard.cancel();
+       pickToast.dismissAll();
+       leaveCloud();
+-      if (args.trigger.trim()) replacePrompt(useImageWorkflowStore.getState().workflow, args.trigger.trim());
+-      setPageMode("create");
++      // Not the tool that was open last: its picture would be redrawn.
++      if (args.trigger.trim()) replacePrompt("create", args.trigger.trim());
++      setWorkflow("create");
+       const revert: PickRevert = quantRevert.current ?? { prev: quant, steps, guidance };
+       quantRevert.current = revert;
+       setPickInFlight(quantRevert.current !== null);
+@@ -6098,7 +6099,7 @@ export function ImagesPage({
+       quant,
+       replacePrompt,
+       revertPick,
+-      setPageMode,
++      setWorkflow,
+     ],
+   );
+   const deployFromVideo = useImageWorkflowStore((s) => s.pendingDeploy);
+@@ -7437,6 +7438,9 @@ export function ImagesPage({
+   useEffect(() => {
+     if (supported === null || pageMode !== "create") return;
+     if (supported.includes(workflow)) return;
++    // A deploy opened Create: the tools of the model it replaces, in use or just gone, do not count.
++    const replaced = (pickInFlight && pendingDeploy.current) || supported !== useImageWorkflowStore.getState().supported;
++    if (workflow === "create" && replaced) return;
+     const tool = toolForModel(workflow, supported, { hasPicture: Boolean(initImage), autoPicked });
+     if (!tool) return;
+     if (initImage && toolForPicture(workflow, supported)) {
+@@ -7444,7 +7448,7 @@ export function ImagesPage({
+       setPrompts((now) => (now[workflow].trim() ? { ...now, [workflow]: "", [tool]: now[workflow] } : now));
+     }
+     autoPickWorkflow(tool);
+-  }, [supported, workflow, autoPicked, autoPickWorkflow, pageMode, initImage, sources]);
++  }, [supported, workflow, autoPicked, autoPickWorkflow, pageMode, initImage, sources, pickInFlight]);
+ 
+   const activeWorkflowTab =
+     WORKFLOW_TABS.find((t) => t.id === workflow) ?? WORKFLOW_TABS[0];
+diff --git a/studio/frontend/src/features/video/video-page.tsx b/studio/frontend/src/features/video/video-page.tsx
+index 58c833a95c..b524a60b19 100644
+--- a/studio/frontend/src/features/video/video-page.tsx
++++ b/studio/frontend/src/features/video/video-page.tsx
+@@ -1823,6 +1823,26 @@ function VideoGenerator({
+     forgetClip();
+     forgetReferences();
+   }, [forgetEndFrame, forgetClip, forgetReferences]);
++  const chosen = useRef({ heldStart, firstFrame, lastFrame, continuationClip });
++  chosen.current = { heldStart, firstFrame, lastFrame, continuationClip };
++  /** Create works from text alone. Returns what brings the frames or the clip back, unless others were added since. */
++  const openCreate = useCallback(() => {
++    const before = chosen.current;
++    const start = continued.current?.dataUrl === before.firstFrame ? continued.current : null;
++    setPicking(null);
++    forgetAside();
++    setHeldStart(null);
++    setFirstFrame(null);
++    setLastFrame(null);
++    setContinuationClip(null);
++    if (!Object.values(before).some(Boolean)) return null;
++    return () => {
++      if (Object.values(chosen.current).some(Boolean)) return;
++      setHeldStart(before.heldStart ?? start ?? (before.firstFrame ? { dataUrl: before.firstFrame } : null));
++      setLastFrame(before.lastFrame);
++      setContinuationClip(before.continuationClip);
++    };
++  }, [forgetAside, setFirstFrame, setLastFrame]);
+   const canvasClip = canvasKeyframe ? null : supportsContinuation ? (continuationClip?.dataUrl ?? null) : null;
+   const canvasSource = canvasKeyframe ?? canvasClip;
+   useEffect(() => {
+@@ -4099,13 +4119,20 @@ function VideoGenerator({
+       }
+       setPageMode("create");
+       const trigger = args.trigger.trim();
+-      if (trigger) {
+-        setPrompt(trigger);
+-        if (prompt.trim() && prompt !== trigger)
+-          toast("Your text was replaced", {
+-            action: { label: "Undo", onClick: () => setPrompt((now) => (now === trigger ? prompt : now)) },
+-          });
+-      }
++      const textReplaced = Boolean(trigger && prompt.trim() && prompt !== trigger);
++      if (trigger) setPrompt(trigger);
++      // The first clip shows the new LoRA, not an old picture or clip that is still in the box.
++      const bringBack = openCreate();
++      if (textReplaced || bringBack)
++        toast(bringBack ? "Create opened without your picture or clip" : "Your text was replaced", {
++          action: {
++            label: "Undo",
++            onClick: () => {
++              if (textReplaced) setPrompt((now) => (now === trigger ? prompt : now));
++              bringBack?.();
++            },
++          },
++        });
+       beginPick();
+       const token = pickGuard.claim();
+       setFamilyOverride("auto");
+@@ -4139,6 +4166,7 @@ function VideoGenerator({
+       guidance,
+       leaveCloud,
+       loadOrStage,
++      openCreate,
+       pickGuard,
+       prompt,
+       quant,
+@@ -4905,14 +4933,7 @@ function VideoGenerator({
+     onPick: (id: string) => {
+       if (id === "restyle") setPageMode(id);
+       else if (id === "animate" || id === "continue") setPicking(id);
+-      else {
+-        setPicking(null);
+-        forgetAside();
+-        setHeldStart(null);
+-        setFirstFrame(null);
+-        setLastFrame(null);
+-        setContinuationClip(null);
+-      }
++      else openCreate();
+     },
+     tools: [
+       { id: "create", label: "Create", icon: FlimSlateIcon, hint: "Generate videos from prompts" },
+diff --git a/studio/frontend/tests/diffusion-train-deploy.test.ts b/studio/frontend/tests/diffusion-train-deploy.test.ts
+index a34523ac3d..c1212c63e0 100644
+--- a/studio/frontend/tests/diffusion-train-deploy.test.ts
++++ b/studio/frontend/tests/diffusion-train-deploy.test.ts
+@@ -12,7 +12,9 @@ import {
+   resolveDiffusionTrainingBase,
+ } from "../src/features/images/train/diffusion-train-deploy.ts";
+ 
++import { toolForModel, toolForPicture } from "../src/features/images/workflows.ts";
+ import { readSrc, readSrcAsync } from "./helpers/kit.ts";
++import { effect } from "./helpers/page-code.ts";
+ 
+ const klein = {
+   name: "flux.2-klein",
+@@ -177,8 +179,10 @@ function deployPage() {
+     setLoras: (next: Lora[] | ((now: Lora[]) => Lora[])) => {
+       page.loras = typeof next === "function" ? next(page.loras) : next;
+     },
+-    deploy: (name: string) =>
+-      callback("handleDeployAdapter", { ...scope, loras: page.loras })({ baseRepo: "u/base", family: "f", catalogPath: `/l/${name}.safetensors`, trigger: "" }),
++    workflow: "transform",
++    prompts: { transform: "turn it into a sketch", create: "a boat" } as Record<string, string>,
++    deploy: (name: string, trigger = "") =>
++      callback("handleDeployAdapter", { ...scope, loras: page.loras })({ baseRepo: "u/base", family: "f", catalogPath: `/l/${name}.safetensors`, trigger }),
+     pick: () => callback("beginPick", scope)(),
+     drop: () => scope.dropDeploy(),
+   };
+@@ -191,7 +195,10 @@ function deployPage() {
+     busy: null, toast: {}, pickGuard: { cancel: noOp }, pickToast: { dismissAll: noOp }, quantRevert: ref(), restoredRecipe: ref(),
+     pendingRecalledGeneration: ref(), pendingStagedLoad: ref(), pendingLoadEntries: ref(), stagedLoadDeferred: ref(), stagedQuantRevert: ref(),
+     pickSeq: { current: 0 }, quant: null, steps: 1, guidance: 1,
+-    leaveCloud: noOp, replacePrompt: noOp, setPrompt: noOp, setPageMode: noOp, setPickInFlight: noOp, setQuant: noOp, dismissLoadAnyway: noOp,
++    useImageWorkflowStore: { getState: () => page },
++    setWorkflow: (id: string) => { page.workflow = id; },
++    replacePrompt: (id: string, text: string) => { page.prompts[id] = text; },
++    leaveCloud: noOp, setPrompt: noOp, setPageMode: noOp, setPickInFlight: noOp, setQuant: noOp, dismissLoadAnyway: noOp,
+     applyImageModelDefaults: noOp, revertPick: noOp, currentLoadAdvanced: () => ({}),
+     loadOrStage: () => {
+       scope.dropDeploy();
+@@ -201,6 +208,37 @@ function deployPage() {
+   return page;
+ }
+ 
++test("Deploy to Create opens Create, and the tool that was open last keeps its text", () => {
++  for (const trigger of ["a red fox", ""]) {
++    const page = deployPage();
++    page.deploy("redprint", trigger);
++    assert.equal(page.workflow, "create");
++    assert.deepEqual(page.prompts, { transform: "turn it into a sketch", create: trigger || "a boat" });
++    assert.deepEqual(page.loras, [{ id: "redprint", weight: 1 }]);
++  }
++});
++
++test("the edit model that a deploy replaces does not take the page back to its own tool", () => {
++  const editOnly = ["edit"];
++  const opened = (over: Record<string, unknown>, now: string[] = editOnly) => {
++    let tool = "create";
++    effect("features/images/images-page.tsx", "toolForModel(workflow, supported", {
++      workflow: tool, supported: editOnly, pageMode: "create", autoPicked: false, initImage: null,
++      toolForModel, toolForPicture,
++      pickInFlight: true,
++      pendingDeploy: { current: { loraId: "a" } },
++      useImageWorkflowStore: { getState: () => ({ supported: now }) },
++      autoPickWorkflow: (next: string) => (tool = next),
++      ...over,
++    })();
++    return tool;
++  };
++  assert.equal(opened({}), "create", "while the deployed model is on its way");
++  assert.equal(opened({ pickInFlight: false, pendingDeploy: { current: null } }, ["create", "transform"]), "create", "as it arrives");
++  assert.equal(opened({ pickInFlight: false, pendingDeploy: { current: null } }), "edit", "a deploy that did not start");
++  assert.equal(opened({ pickInFlight: false }), "edit", "a deployed model that only edits");
++});
++
+ test("a trained adapter leaves with the download of its model, and never reaches another pick", async () => {
+   const picked = deployPage();
+   picked.deploy("a");
+diff --git a/studio/frontend/tests/images-add-picture-words.test.ts b/studio/frontend/tests/images-add-picture-words.test.ts
+index 42e086a6de..daed4524ab 100644
+--- a/studio/frontend/tests/images-add-picture-words.test.ts
++++ b/studio/frontend/tests/images-add-picture-words.test.ts
+@@ -215,6 +215,8 @@ test("a picture and its words follow to a tool that the loaded model has", () =>
+       supported,
+       pageMode: "create",
+       autoPicked,
++      pickInFlight: false,
++      useImageWorkflowStore: { getState: () => ({ supported }) },
+       toolForModel,
+       toolForPicture,
+       autoPickWorkflow: (next: string) => (tool = next),
+diff --git a/studio/frontend/tests/video-keeps-work.test.ts b/studio/frontend/tests/video-keeps-work.test.ts
+index 086273c31b..0915d09c5c 100644
+--- a/studio/frontend/tests/video-keeps-work.test.ts
++++ b/studio/frontend/tests/video-keeps-work.test.ts
+@@ -106,6 +106,61 @@ test("a deployed adapter runs here, and the text it replaces can come back", ()
+   assert.equal(prompt, "my own words");
+ });
+ 
++test("Deploy to Video leaves the picture or clip of before out, and Undo brings it back", () => {
++  type Box = { heldStart: unknown; firstFrame: string | null; lastFrame: string | null; continuationClip: unknown };
++  const empty: Box = { heldStart: null, firstFrame: null, lastFrame: null, continuationClip: null };
++  const deploy = (had: Partial<Box>, prompt = "") => {
++    const chosen = { current: { ...empty, ...had } };
++    const said: string[] = [];
++    let undo = () => {};
++    const put = (name: keyof Box) => (next: unknown) => void (chosen.current = { ...chosen.current, [name]: next });
++    const openCreate = handler<() => unknown>(PAGE, "openCreate", {
++      chosen,
++      continued: { current: { dataUrl: "data:last-frame", clipId: "clip-1" } },
++      setHeldStart: put("heldStart"),
++      setFirstFrame: put("firstFrame"),
++      setLastFrame: put("lastFrame"),
++      setContinuationClip: put("continuationClip"),
++    });
++    handler<(args: object) => void>(PAGE, "handleDeployVideoAdapter", {
++      busy: null,
++      clipHere: false,
++      trainedLoraId: () => "style",
++      prompt,
++      setPrompt: (next: string | ((now: string) => string)) => (prompt = typeof next === "function" ? next(prompt) : next),
++      openCreate,
++      toast: (text: string, { action }: { action: { onClick: () => void } }) => {
++        said.push(text);
++        undo = action.onClick;
++      },
++      quantRevert: { current: null },
++      restoredClip: { current: null },
++      isH3PipelinePick: () => false,
++      loadOrStage: async () => true,
++    })({ catalogPath: "/x/style.safetensors", baseRepo: "org/wan", trigger: "in mystyle" });
++    return { chosen, said, undo: () => undo(), text: () => prompt };
++  };
++  const photo = deploy({ firstFrame: "data:photo", lastFrame: "data:end" }, "make the boat sail");
++  assert.deepEqual([photo.chosen.current, photo.text(), photo.said.length], [empty, "in mystyle", 1]);
++  photo.undo();
++  assert.deepEqual(
++    [photo.chosen.current, photo.text()],
++    [{ ...empty, heldStart: { dataUrl: "data:photo" }, lastFrame: "data:end" }, "make the boat sail"],
++  );
++
++  const next = deploy({ firstFrame: "data:last-frame" });
++  next.undo();
++  assert.deepEqual(next.chosen.current.heldStart, { dataUrl: "data:last-frame", clipId: "clip-1" }, "still the next part of its clip");
++
++  const clip = deploy({ continuationClip: "a clip" });
++  assert.deepEqual(clip.chosen.current, empty);
++  clip.chosen.current = { ...empty, firstFrame: "data:newer" };
++  clip.undo();
++  assert.deepEqual(clip.chosen.current, { ...empty, firstFrame: "data:newer" }, "a picture added since stays");
++
++  assert.deepEqual(deploy({}).said, [], "nothing taken out, nothing said");
++});
++
+ test("a starter's size is a chosen one, so its model does not replace it on arrival", () => {
+   const resolutionChosen = { current: false };
+   let shown: unknown;

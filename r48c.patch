@@ -1,0 +1,209 @@
+diff --git a/studio/frontend/src/features/generation-presets/preset-policy.ts b/studio/frontend/src/features/generation-presets/preset-policy.ts
+index de41783092..6f4b60ee06 100644
+--- a/studio/frontend/src/features/generation-presets/preset-policy.ts
++++ b/studio/frontend/src/features/generation-presets/preset-policy.ts
+@@ -97,3 +97,16 @@ export function hydratedParams<Params>(
+   }
+   return active.name === DEFAULT_PRESET_NAME ? null : active.params;
+ }
++
++/** Sends a recipe only when it differs from the last one stored by this page: an untouched window that closes must not undo what another window stored since. */
++export async function storeChangedRecipe(
++  stored: { current: string | null },
++  recipe: object,
++  send: () => Promise<{ saved: boolean } | void>,
++): Promise<void> {
++  const key = configKey(recipe);
++  if (stored.current === key) return;
++  // An answer that got lost may still have been stored.
++  stored.current = null;
++  if ((await send())?.saved) stored.current = key;
++}
+diff --git a/studio/frontend/src/features/generation-presets/use-media-generation-presets.ts b/studio/frontend/src/features/generation-presets/use-media-generation-presets.ts
+index ce0022f994..62a8f85c26 100644
+--- a/studio/frontend/src/features/generation-presets/use-media-generation-presets.ts
++++ b/studio/frontend/src/features/generation-presets/use-media-generation-presets.ts
+@@ -22,6 +22,7 @@ import {
+   configKey,
+   getBuiltinVariantName,
+   hydratedParams,
++  storeChangedRecipe,
+   storedByUntouchedPage,
+ } from "./preset-policy";
+ import type {
+@@ -275,18 +276,23 @@ export function useMediaGenerationPresets<Params extends object>({
+   }, [deferRecipeSave, settings]);
+ 
+   // One write at a time, or an older snapshot could land last and win.
+-  const queueWrite = useCallback((write: () => Promise<unknown>) => {
+-    inflightWriteRef.current = inflightWriteRef.current
+-      .catch(() => undefined)
+-      .then(write);
+-  }, []);
++  const storedRef = useRef<string | null>(null);
++  const queueWrite = useCallback(
++    (recipe: MediaGenerationPresetState<Params>, send: () => Promise<{ saved: boolean } | void>) => {
++      const write = () => storeChangedRecipe(storedRef, recipe, send);
++      inflightWriteRef.current = inflightWriteRef.current
++        .catch(() => undefined)
++        .then(write);
++    },
++    [],
++  );
+ 
+   useEffect(() => {
+     if (!presetsReady || deferRecipeSave?.()) {
+       return;
+     }
+     const timer = window.setTimeout(() => {
+-      queueWrite(() =>
++      queueWrite(settings, () =>
+         saveMediaGenerationPresetSettings(kind, settings).catch(() => {
+           toast.error(`Could not save ${kind} presets`);
+         }),
+@@ -302,7 +308,7 @@ export function useMediaGenerationPresets<Params extends object>({
+     const flush = () => {
+       const latest = latestSettingsRef.current;
+       if (latest) {
+-        queueWrite(() =>
++        queueWrite(latest, () =>
+           saveMediaGenerationPresetSettings(kind, latest, true).catch(
+             () => undefined,
+           ),
+diff --git a/studio/frontend/tests/media-generation-preset-claims.test.ts b/studio/frontend/tests/media-generation-preset-claims.test.ts
+index 5d11cebe28..91151ca257 100644
+--- a/studio/frontend/tests/media-generation-preset-claims.test.ts
++++ b/studio/frontend/tests/media-generation-preset-claims.test.ts
+@@ -5,6 +5,8 @@ import assert from "node:assert/strict";
+ import test from "node:test";
+ 
+ import type * as PresetApi from "../src/features/generation-presets/api.ts";
++import type { useMediaGenerationPresets } from "../src/features/generation-presets/use-media-generation-presets.ts";
++import { open, react } from "./helpers/component-view.ts";
+ import { readText } from "./helpers/kit.ts";
+ import { loadWithStubs } from "./helpers/module-stubs.ts";
+ 
+@@ -114,15 +116,15 @@ test("state writes go out one at a time, newest last", () => {
+     HOOK,
+     /inflightWriteRef\.current = inflightWriteRef\.current\s*\n?\s*\.catch\(\(\) => undefined\)\s*\n?\s*\.then\(write\);/,
+   );
+-  for (const site of [
+-    "saveMediaGenerationPresetSettings(kind, settings)",
+-    "saveMediaGenerationPresetSettings(kind, latest, true)",
++  for (const [recipe, site] of [
++    ["settings", "saveMediaGenerationPresetSettings(kind, settings)"],
++    ["latest", "saveMediaGenerationPresetSettings(kind, latest, true)"],
+   ]) {
+     const at = HOOK.indexOf(site);
+     assert.ok(at > 0, site);
+     assert.match(
+       HOOK.slice(at - 120, at),
+-      /queueWrite\(\(\) =>\s*$/,
++      new RegExp(`queueWrite\\(${recipe}, \\(\\) =>\\s*$`),
+       `${site} must go through the queue`,
+     );
+   }
+@@ -186,3 +188,103 @@ test("a preset copy is never resent on a network error, and a named save still i
+   const url = "/api/settings/generation-presets/image/custom";
+   assert.deepEqual(calls, [[`${url}?copy=true`, false], [url, true]]);
+ });
++
++type Recipe = { width: number; steps: number };
++type Row = { activePreset: string; currentParams: Recipe };
++
++const SAVE_AFTER_MS = 30;
++const sleep = (ms: number) => new Promise((done) => setTimeout(done, ms));
++
++/** The form of one window, on a server that several windows share. */
++function formOn(server: { row: Row; puts: Row[]; refuse?: boolean }, kind: "image" | "video" | "training") {
++  const leaving = new Set<() => void>();
++  const window = {
++    setTimeout: (run: () => void) => setTimeout(run, SAVE_AFTER_MS),
++    clearTimeout,
++    addEventListener: (_: string, run: () => void) => leaving.add(run),
++    removeEventListener: (_: string, run: () => void) => leaving.delete(run),
++  };
++  const { useMediaGenerationPresets: useForm } = loadWithStubs<{ useMediaGenerationPresets: typeof useMediaGenerationPresets }>(
++    new URL("../src/features/generation-presets/use-media-generation-presets.ts", import.meta.url),
++    {
++      react,
++      "@/lib/toast": { toast: { error: () => undefined } },
++      "./api": {
++        getMediaGenerationPresetSettings: async () => ({ saved: true, customPresets: [], ...server.row }),
++        saveMediaGenerationPresetSettings: async (_kind: string, row: Row) => {
++          server.puts.push(row);
++          if (server.refuse) throw new Error("no answer");
++          server.row = structuredClone(row);
++          return { saved: true };
++        },
++      },
++    },
++    { relativePassthrough: true },
++  );
++  const defaults = { width: 1024, steps: 8 };
++  let params: Recipe = { ...defaults };
++  const applyParams = (next: Recipe) => (params = { ...next });
++  const page = open(() => {
++    useForm({ kind, defaultParams: defaults, currentParams: params, applyParams });
++    return null;
++  });
++  const draw = async () => {
++    Object.assign(globalThis, { window });
++    await page.settle();
++  };
++  const settle = async () => {
++    await draw();
++    await sleep(3 * SAVE_AFTER_MS);
++  };
++  const close = async () => {
++    for (const run of leaving) run();
++    await sleep(1);
++  };
++  return {
++    settle,
++    close,
++    change: async (next: Partial<Recipe>) => {
++      params = { ...params, ...next };
++      await settle();
++    },
++    /** A last change, closed before the page stored it. */
++    changeAndClose: async (next: Partial<Recipe>) => {
++      params = { ...params, ...next };
++      await draw();
++      await close();
++    },
++  };
++}
++
++for (const kind of ["image", "video", "training"] as const) {
++  test(`${kind}: closing an untouched window leaves what another window stored since`, async () => {
++    const server = { row: { activePreset: "Default", currentParams: { width: 512, steps: 8 } }, puts: [] as Row[] };
++    const idle = formOn(server, kind);
++    await idle.settle();
++    const used = formOn(server, kind);
++    await used.settle();
++    await used.change({ width: 768, steps: 20 });
++    await used.close();
++    const written = server.puts.length;
++    await idle.close();
++    assert.equal(server.puts.length, written, "the untouched form is not sent again");
++    assert.deepEqual(server.row.currentParams, { width: 768, steps: 20 });
++
++    const again = formOn(server, kind);
++    await again.settle();
++    await again.changeAndClose({ steps: 30 });
++    assert.deepEqual(server.row.currentParams, { width: 768, steps: 30 }, "a last change is still stored on closing");
++  });
++}
++
++test("a form that could not be stored is sent again on closing", async () => {
++  const server = { row: { activePreset: "Default", currentParams: { width: 512, steps: 8 } }, puts: [] as Row[], refuse: false };
++  const page = formOn(server, "image");
++  await page.settle();
++  server.refuse = true;
++  await page.change({ width: 640 });
++  assert.equal(server.row.currentParams.width, 512);
++  server.refuse = false;
++  await page.close();
++  assert.equal(server.row.currentParams.width, 640);
++});
