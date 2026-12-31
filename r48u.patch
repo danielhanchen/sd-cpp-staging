@@ -1,0 +1,759 @@
+diff --git a/studio/frontend/src/features/generation-presets/use-media-generation-presets.ts b/studio/frontend/src/features/generation-presets/use-media-generation-presets.ts
+index 62a8f85c26..44d1a7786c 100644
+--- a/studio/frontend/src/features/generation-presets/use-media-generation-presets.ts
++++ b/studio/frontend/src/features/generation-presets/use-media-generation-presets.ts
+@@ -45,6 +45,8 @@ export interface MediaGenerationPresetsOptions<Params extends object> {
+   kind: MediaGenerationKind;
+   defaultParams: Params;
+   currentParams: Params;
++  /** What a reopened page gets, when that differs from what the form shows. */
++  keptParams?: Params;
+   applyParams: (params: Params) => Params;
+   normalizeParams?: (params: Params) => unknown;
+   // false: reopening loads the active named preset, not unsaved edits.
+@@ -58,6 +60,7 @@ export function useMediaGenerationPresets<Params extends object>({
+   kind,
+   defaultParams,
+   currentParams,
++  keptParams = currentParams,
+   applyParams,
+   normalizeParams,
+   restoreWorkingParams = true,
+@@ -265,10 +268,10 @@ export function useMediaGenerationPresets<Params extends object>({
+ 
+   const settings = useMemo<MediaGenerationPresetState<Params>>(
+     () => ({
+-      currentParams,
++      currentParams: keptParams,
+       activePreset,
+     }),
+-    [activePreset, currentParams],
++    [activePreset, keptParams],
+   );
+   useLayoutEffect(() => {
+     // The unload flush must use the same snapshot as the timed save.
+diff --git a/studio/frontend/src/features/images/edit-conditioning.ts b/studio/frontend/src/features/images/edit-conditioning.ts
+index 5b270949d9..e5c20ef12a 100644
+--- a/studio/frontend/src/features/images/edit-conditioning.ts
++++ b/studio/frontend/src/features/images/edit-conditioning.ts
+@@ -118,20 +118,57 @@ export function raiseToEditResolution(
+   return raised.width * raised.height > width * height ? raised : null;
+ }
+ 
+-export interface ReferenceRaise {
+-  key: string;
+-  raised?: { width: number; height: number };
+-  from?: { width: number; height: number; aspect: string; portrait: boolean };
++interface Size {
++  width: number;
++  height: number;
+ }
+ 
+-export function sizeAfterReference(
+-  width: number,
+-  height: number,
+-  raise: ReferenceRaise | null | undefined,
+-): { width: number; height: number; aspect: string; portrait: boolean } | null {
+-  if (!raise?.from || !raise.raised) return null;
+-  if (width !== raise.raised.width || height !== raise.raised.height) return null;
+-  return raise.from;
++export interface Canvas extends Size {
++  aspect: string;
++  portrait: boolean;
++}
++
++/** `from` is the size the page changed by itself, and applies while the form still shows `shown`. */
++export interface SizeChange {
++  /** The build that Reference was last sized for. */
++  key: string | null;
++  from?: Canvas;
++  shown?: Size;
++  raised?: boolean;
++  /** Picked by hand in Reference, so another model does not raise it. */
++  byHand?: boolean;
++}
++
++export function ownCanvas(now: Canvas, change: SizeChange | null | undefined): Canvas {
++  const { from, shown } = change ?? {};
++  return from && shown && shown.width === now.width && shown.height === now.height ? from : now;
++}
++
++/** The size for the model and tool now open, always worked out from the size before the page changed it. */
++export function sizeForModel(
++  now: Canvas,
++  change: SizeChange | null,
++  open: { key: string | null; refit: boolean; editOutputResolution: number | null | undefined; limits: SizeLimits },
++): { size: Size | Canvas; change: SizeChange } | null {
++  const { key, refit, editOutputResolution, limits } = open;
++  const own = ownCanvas(now, change);
++  const entered = key !== null && key !== change?.key;
++  const left = key === null && Boolean(change?.raised || change?.byHand);
++  if (!entered && !left && !refit) return null;
++  const restored = own !== now;
++  const fitted = refit || restored ? fitSize(own.width, own.height, limits) : now;
++  const raises = key !== null && !change?.byHand && (entered || (restored && change?.raised));
++  const raised = raises ? raiseToEditResolution(fitted.width, fitted.height, editOutputResolution, limits) : null;
++  const { width, height } = raised ?? fitted;
++  // A raise that nobody changed is made again the next time Reference opens.
++  const sizedFor = key ?? (left && change?.raised && restored ? null : (change?.key ?? null));
++  if (width === own.width && height === own.height) {
++    return { size: own, change: { key: sizedFor, byHand: key !== null && change?.byHand } };
++  }
++  return {
++    size: { width, height },
++    change: { key: sizedFor, from: own, shown: { width, height }, raised: raised !== null, byHand: key !== null && change?.byHand },
++  };
+ }
+ 
+ export const OFFICIAL_2K_PRESETS: ReadonlyArray<{
+diff --git a/studio/frontend/src/features/images/images-page.tsx b/studio/frontend/src/features/images/images-page.tsx
+index aa3ef1169c..43175dd3ad 100644
+--- a/studio/frontend/src/features/images/images-page.tsx
++++ b/studio/frontend/src/features/images/images-page.tsx
+@@ -477,8 +477,8 @@ import {
+   matchSizeChoosable,
+   matchSizeOmitted,
+   maxAdditionalImages,
+-  raiseToEditResolution,
+-  type ReferenceRaise,
++  ownCanvas,
++  type SizeChange,
+   editOutputSize,
+   snapbackRequest,
+   resolveEditSize,
+@@ -486,7 +486,7 @@ import {
+   processorEditNote,
+   seedMatchResolution,
+   seedReferenceResolution,
+-  sizeAfterReference,
++  sizeForModel,
+   smallEditStart,
+   withLocalizedHint,
+   withTransparencyPrompt,
+@@ -1896,6 +1896,7 @@ type PickRevert = {
+     aspect: string;
+     portrait: boolean;
+     page: PageSize | null;
++    change?: SizeChange | null;
+     chosen: boolean;
+     applied: { width: number; height: number };
+   };
+@@ -2055,23 +2056,28 @@ export function ImagesPage({
+   const pickAwaitsSize = useRef(false);
+   const pageSize = useRef<PageSize | null>({ ...DEFAULT_RESOLUTION, fromLoad: false });
+   const quantRevert = useRef<PickRevert | null>(null);
+-  const formSize = useRef({ width, height, aspect, portrait });
++  const [sizeChange, setSizeChange] = useState<SizeChange | null>(null);
++  const [fittedLimits, setFittedLimits] = useState<string | null>(null);
++  const formSize = useRef({ width, height, aspect, portrait, change: sizeChange });
+   useLayoutEffect(() => {
+-    formSize.current = { width, height, aspect, portrait };
+-    if (!sameSize(pageSize.current, formSize.current)) pageSize.current = null;
++    formSize.current = { width, height, aspect, portrait, change: sizeChange };
++    if (!sameSize(pageSize.current, ownCanvas(formSize.current, sizeChange))) pageSize.current = null;
+     const pick = quantRevert.current;
+     if (pick?.canvas && !sameSize(pick.canvas.applied, formSize.current)) pick.canvas = undefined;
+-  }, [width, height, aspect, portrait]);
++  }, [width, height, aspect, portrait, sizeChange]);
+   // Picking the shown size changes no state, so the effect above misses it.
+   const sizeChosen = useRef(false);
+   const chooseSize = useCallback(() => {
+     if (quantRevert.current) quantRevert.current.canvas = undefined;
+     pageSize.current = null;
+     sizeChosen.current = true;
++    const byHand = useImageWorkflowStore.getState().workflow === "reference";
++    setSizeChange((cur) => ({ key: cur?.key ?? null, byHand }));
+   }, []);
+   const setPageSize = useCallback((size: PageSize | null) => {
+     pageSize.current = size;
+     sizeChosen.current = false;
++    setSizeChange((cur) => cur && { key: cur.key });
+   }, []);
+   const restoredRecipe = useRef<(RestoredRecipe<GalleryImage> & { shown: RecipeForm }) | null>(null);
+   const restoredFrom = useRef<GalleryImage | null>(null);
+@@ -2103,6 +2109,7 @@ export function ImagesPage({
+         setHeight(r.canvas.height);
+         setAspect(r.canvas.aspect);
+         setPortrait(r.canvas.portrait);
++        setSizeChange(r.canvas.change ?? null);
+       }
+     }
+     pickRecipeSuperseded.current = null;
+@@ -2176,9 +2183,10 @@ export function ImagesPage({
+   latestReferences.current = referenceImages;
+   const [referenceResolution, setReferenceResolution] = useState<number | null>(null);
+   const [keepReferenceDetail, setKeepReferenceDetail] = useState(false);
++  const [chosenDetail, setChosenDetail] = useState<number | null>(null);
+   const [editSizing, setEditSizing] = useState<EditSizing>("source");
+   const [matchResolution, setMatchResolution] = useState(1024);
+-  const [referenceRaise, setReferenceRaise] = useState<ReferenceRaise | null>(null);
++  const [chosenMatch, setChosenMatch] = useState<number | null>(null);
+   const [pickedLocalizedMode, setLocalizedMode] = useState<LocalizedEditMode | null>(null);
+   const [localizedLayer, setLocalizedLayer] = useState<PaintedLayer | null>(null);
+   const [localizedColors, setLocalizedColors] = useState<string[]>([]);
+@@ -2647,6 +2655,7 @@ export function ImagesPage({
+     setAspect(matched.key);
+     setPortrait(matched.portrait);
+   }, []);
++  const ownSize = ownCanvas({ width, height, aspect, portrait }, sizeChange);
+   const localRecipe = useRef<{ steps: number; guidance: number; width: number; height: number } | null>(null);
+   const pickExternal = useCallback(
+     (id: string | null, models = connectedImageModels) => {
+@@ -2655,15 +2664,18 @@ export function ImagesPage({
+         computer: defaults,
+         leavesComputer: Boolean(remote || lost),
+         kept: localRecipe.current,
+-        now: { steps, guidance, width, height },
++        now: { steps, guidance, width: ownSize.width, height: ownSize.height },
+         local: localDefaultRecipe,
+       });
+       localRecipe.current = kept;
+-      if (apply) applyRecipe(apply);
++      if (apply) {
++        applyRecipe(apply);
++        setSizeChange(null);
++      }
+       cloudBeforePick.current = null;
+       setExternalModelId(id);
+     },
+-    [applyRecipe, connectedImageModels, localDefaultRecipe, lost, remote, setExternalModelId, steps, guidance, width, height],
++    [applyRecipe, connectedImageModels, localDefaultRecipe, lost, remote, setExternalModelId, steps, guidance, ownSize.width, ownSize.height],
+   );
+   useEffect(() => {
+     if (externalModelId === null) localRecipe.current = null;
+@@ -2720,6 +2732,7 @@ export function ImagesPage({
+     );
+     setWidth(params.width);
+     setHeight(params.height);
++    setFittedLimits(null);
+     const matched = matchAspect(params.width, params.height);
+     setAspect(matched.key);
+     setPortrait(matched.portrait);
+@@ -2747,11 +2760,17 @@ export function ImagesPage({
+     }),
+     [familyNegative],
+   );
++  // The page reopens in Create, so it keeps the size from before Reference raised it.
++  const keptParams = useMemo(
++    () => ({ ...imagePresetParams, width: ownSize.width, height: ownSize.height }),
++    [imagePresetParams, ownSize.width, ownSize.height],
++  );
+   const imagePresets = useMediaGenerationPresets({
+     deferRecipeSave,
+     kind: "image",
+     defaultParams: imageDefaultRecipe,
+     currentParams: imagePresetParams,
++    keptParams,
+     applyParams: applyImagePresetParams,
+     normalizeParams: normalizeImagePresetParams,
+   });
+@@ -2814,11 +2833,13 @@ export function ImagesPage({
+       setGuidance(applied.guidance);
+       // Only settings saved for this model replace a size chosen by hand.
+       const keepsSize = sizeChosen.current && !(saved?.width && saved.height);
++      const page = pageSize.current;
++      const lastModelsSize = page && !page.fromLoad && !sameSize(page, DEFAULT_RESOLUTION);
+       const nativeSize = keepsSize
+         ? null
+         : published?.width && published.height
+           ? { width: published.width, height: published.height }
+-          : defaultSizeFor(recipeKey);
++          : (defaultSizeFor(recipeKey) ?? (lastModelsSize ? DEFAULT_RESOLUTION : null));
+       if (nativeSize) {
+         // Re-picks share one rollback to the size before the first pick.
+         const beforeSize = revert?.canvas ?? {
+@@ -2840,6 +2861,7 @@ export function ImagesPage({
+         revert.appliedGuidance = applied.guidance;
+       }
+       const before = formSettings.current;
++      const { change } = formSize.current;
+       const after = { ...before, ...applied, ...nativeSize };
+       if (sameSettings(before, after) || sameSettings(before, UNTOUCHED_SETTINGS)) return;
+       announceModelSettings("image", model, after, () => {
+@@ -2848,6 +2870,7 @@ export function ImagesPage({
+         heldLoraRecipe.current = null;
+         chooseSize();
+         applyRecipe(before);
++        setSizeChange(change);
+       });
+     },
+     [applyRecipe, claimImageRecipe, chooseSize, familyOverride, imageFormClaimId, modelSelectionAction, setPageSize],
+@@ -3546,9 +3569,10 @@ export function ImagesPage({
+     }
+     if (typeof image.reference_resolution === "number") {
+       setReferenceResolution(image.reference_resolution);
++      setChosenDetail(null);
+     }
+     // The recorded size is the picture's own, so opening Reference must not raise it.
+-    if (reopened === "reference") setReferenceRaise({ key: buildKeyOf(status) ?? "" });
++    setSizeChange((cur) => ({ key: reopened === "reference" ? (buildKeyOf(status) ?? "") : (cur?.key ?? null) }));
+     if (reopened === "edit") showSnapback(typeof image.snapback === "boolean");
+     if (shown.editSizing) setEditSizing(shown.editSizing);
+     const control = controlnetFromRecipe(image.controlnet);
+@@ -3905,7 +3929,7 @@ export function ImagesPage({
+       setEnhanceOverrideState((cur) => cur && { ...cur, family: loaded.family ?? "" });
+     }
+     setKeepReferenceDetail(typeof recipe.reference_resolution === "number");
+-    if (recipeWorkflowTab(recipe.workflow) === "reference") setReferenceRaise({ key: buildKeyOf(loaded) ?? "" });
++    if (recipeWorkflowTab(recipe.workflow) === "reference") setSizeChange({ key: buildKeyOf(loaded) ?? "" });
+     const own = recipeForm(recipe, sizeLimitsFrom(loaded.conditioning), loaded.hires);
+     setHires((cur) => (cur === shown.hires ? own.hires : cur));
+     setEditSizing((cur) => (own.editSizing && cur === shown.editSizing ? own.editSizing : cur));
+@@ -4419,7 +4443,11 @@ export function ImagesPage({
+     if (!residentSeeded.current) {
+       residentSeeded.current = true;
+       if (imagePresets.storedRecipe) {
+-        if (loadStartSize && !sameSize(formSize.current, loadStartSize)) chooseSize();
++        const { width, height } = loadStartSize ?? localDefaultRecipe;
++        if (!sameSize(formSize.current, { width, height })) {
++          pageSize.current = null;
++          sizeChosen.current = true;
++        } else setPageSize({ width, height, fromLoad: loadStartSize !== null && !ownStartSize });
+         if (!storedRecipeIsChosen(formSettings.current)) {
+           setSteps(localDefaultRecipe.steps);
+           setGuidance(localDefaultRecipe.guidance);
+@@ -4428,6 +4456,11 @@ export function ImagesPage({
+       }
+     }
+     setPendingModelDefaults(null);
++    if (sizeChosen.current && !ownStartSize) {
++      setSteps(localDefaultRecipe.steps);
++      setGuidance(localDefaultRecipe.guidance);
++      return;
++    }
+     // Its canvas is read from the engaged build, so a declined quant request keeps 1024.
+     setPageSize({
+       width: localDefaultRecipe.width,
+@@ -4435,7 +4468,7 @@ export function ImagesPage({
+       fromLoad: loadStartSize !== null && !ownStartSize,
+     });
+     applyRecipe(localDefaultRecipe);
+-    setReferenceRaise(null);
++    setSizeChange(null);
+   }, [
+     applyRecipe,
+     localDefaultRecipe,
+@@ -4455,7 +4488,6 @@ export function ImagesPage({
+     status?.component_files,
+     loadStartSize,
+     ownStartSize,
+-    chooseSize,
+     setPageSize,
+   ]);
+ 
+@@ -6192,70 +6224,44 @@ export function ImagesPage({
+       }).width;
+       const allowed = status.conditioning?.reference_resolutions ?? [];
+       if (!keepReferenceDetail || referenceResolution === null || !allowed.includes(referenceResolution)) {
+-        setReferenceResolution(seedReferenceResolution(allowed, tier));
++        setReferenceResolution(
++          chosenDetail !== null && allowed.includes(chosenDetail) ? chosenDetail : seedReferenceResolution(allowed, tier),
++        );
+       }
++      const { maxSide } = sizeLimitsFrom(status.conditioning ?? null);
+       setMatchResolution(
+-        seedMatchResolution(
+-          smallEditStart(status) ?? tier,
+-          status.conditioning?.edit_output_resolution,
+-          sizeLimitsFrom(status.conditioning ?? null).maxSide,
+-        ),
++        chosenMatch !== null && chosenMatch <= maxSide
++          ? chosenMatch
++          : seedMatchResolution(smallEditStart(status) ?? tier, status.conditioning?.edit_output_resolution, maxSide),
+       );
+     }
+   }
+ 
+   if (keepReferenceDetail) setKeepReferenceDetail(false);
+ 
+-  // Fit before the Reference raise so it starts from the fitted size.
+   const limitsKey =
+     external || status?.loaded ? `${sizeLimits.multiple}|${sizeLimits.maxSide}|${sizeLimits.maxPixels}` : null;
+-  const [fittedLimits, setFittedLimits] = useState(limitsKey);
+-  let fittedWidth = width;
+-  let fittedHeight = height;
+-  if (limitsKey !== null && limitsKey !== fittedLimits) {
+-    setFittedLimits(limitsKey);
+-    const fitted = fitSize(width, height, sizeLimits);
+-    if (fitted.width !== width) setWidth(fitted.width);
+-    if (fitted.height !== height) setHeight(fitted.height);
+-    if (fitted.width !== width || fitted.height !== height) {
+-      const shape = matchAspect(fitted.width, fitted.height);
++  const refit = limitsKey !== null && limitsKey !== fittedLimits;
++  if (refit) setFittedLimits(limitsKey);
++  // Every tool shares Width and Height: what Reference or a model's limits changed goes back on leaving them.
++  const openModel = external ? `connected:${externalModelId}` : buildKey;
++  const resized = sizeForModel({ width, height, aspect, portrait }, sizeChange, {
++    // Reference stays as it is while no model is loaded.
++    key: workflow === "reference" ? (openModel ?? sizeChange?.key ?? null) : null,
++    refit,
++    editOutputResolution: conditioning?.edit_output_resolution,
++    limits: sizeLimits,
++  });
++  if (resized) {
++    const { size, change } = resized;
++    setSizeChange(change);
++    if (size.width !== width || size.height !== height) {
++      const shape = "aspect" in size ? { key: size.aspect, portrait: size.portrait } : matchAspect(size.width, size.height);
++      setWidth(size.width);
++      setHeight(size.height);
+       setAspect(shape.key);
+       setPortrait(shape.portrait);
+     }
+-    fittedWidth = fitted.width;
+-    fittedHeight = fitted.height;
+-  }
+-
+-  // Create shares Width / Height, so leaving Reference restores them unless changed.
+-  const referenceKey = workflow === "reference" && buildKey ? buildKey : null;
+-  if (referenceKey !== null && referenceKey !== referenceRaise?.key) {
+-    const raised = raiseToEditResolution(
+-      fittedWidth,
+-      fittedHeight,
+-      status?.conditioning?.edit_output_resolution,
+-      sizeLimits,
+-    );
+-    setReferenceRaise({
+-      key: referenceKey,
+-      raised: raised ?? undefined,
+-      from: raised ? { width: fittedWidth, height: fittedHeight, aspect, portrait } : undefined,
+-    });
+-    if (raised) {
+-      setWidth(raised.width);
+-      setHeight(raised.height);
+-      const m = matchAspect(raised.width, raised.height);
+-      setAspect(m.key);
+-      setPortrait(m.portrait);
+-    }
+-  } else if (referenceKey === null && referenceRaise?.from) {
+-    const restore = sizeAfterReference(width, height, referenceRaise);
+-    setReferenceRaise(restore ? null : { key: referenceRaise.key });
+-    if (restore) {
+-      setWidth(restore.width);
+-      setHeight(restore.height);
+-      setAspect(restore.aspect);
+-      setPortrait(restore.portrait);
+-    }
+   }
+ 
+   const [sourceRead, setSourceRead] = useState<{
+@@ -6419,7 +6425,10 @@ export function ImagesPage({
+       >
+         <Select
+           value={String(referenceResolution)}
+-          onValueChange={(v) => setReferenceResolution(Number(v))}
++          onValueChange={(v) => {
++            setReferenceResolution(Number(v));
++            setChosenDetail(Number(v));
++          }}
+         >
+           <SelectTrigger aria-label="Reference detail">
+             <SelectValue />
+@@ -9502,7 +9511,10 @@ export function ImagesPage({
+                       {editSizing === "source" && matchSizeChoosable(loadedFamily) && (
+                         <Select
+                           value={String(matchResolution)}
+-                          onValueChange={(v) => setMatchResolution(Number(v))}
++                          onValueChange={(v) => {
++                            setMatchResolution(Number(v));
++                            setChosenMatch(Number(v));
++                          }}
+                         >
+                           <SelectTrigger aria-label="Match size" className="w-[calc(120px*var(--ui-space-scale,1))]">
+                             <SelectValue />
+diff --git a/studio/frontend/tests/image-generation-canvas-defaults.test.ts b/studio/frontend/tests/image-generation-canvas-defaults.test.ts
+index 2b063772b1..61cd8c8dcd 100644
+--- a/studio/frontend/tests/image-generation-canvas-defaults.test.ts
++++ b/studio/frontend/tests/image-generation-canvas-defaults.test.ts
+@@ -8,6 +8,7 @@ import {
+   DEFAULT_RESOLUTION,
+   defaultSizeFor,
+   resolutionFor,
++  sameSize,
+   startSizeAfterPick,
+ } from "../src/features/images/image-generation-defaults.ts";
+ import { handler } from "./helpers/page-code.ts";
+@@ -188,7 +189,11 @@ test("a size the user picks counts as chosen even when the form already shows it
+ });
+ 
+ test("a picked model's own size replaces an automatic size, and only its saved settings replace one chosen by hand", () => {
+-  const pick = (chosen: boolean, saved: { steps: number; guidance: number; width?: number; height?: number } | null) => {
++  const pick = (
++    chosen: boolean,
++    saved: { steps: number; guidance: number; width?: number; height?: number } | null,
++    { repo = "stabilityai/sdxl-turbo", page = null as { width: number; height: number; fromLoad: boolean } | null } = {},
++  ) => {
+     const sizes: number[] = [];
+     const sizeChosen = { current: chosen };
+     handler<(repo: string, family?: string) => void>("features/images/images-page.tsx", "applyImageModelDefaults", {
+@@ -200,7 +205,9 @@ test("a picked model's own size replaces an automatic size, and only its saved s
+       pickAwaitsSize: { current: false },
+       heldLoraRecipe: { current: null },
+       loadedStartSize: { current: null },
+-      pageSize: { current: null },
++      pageSize: { current: page },
++      DEFAULT_RESOLUTION,
++      sameSize,
+       formSize: { current: { width: 1360, height: 768 } },
+       formSettings: { current: { steps: 4, guidance: 1, width: 1360, height: 768 } },
+       sizeChosen,
+@@ -218,13 +225,20 @@ test("a picked model's own size replaces an automatic size, and only its saved s
+       chooseSize: () => (sizeChosen.current = true),
+       setWidth: (width: number) => sizes.push(width),
+       setHeight: (height: number) => sizes.push(height),
+-    })("stabilityai/sdxl-turbo", "auto");
++    })(repo, "auto");
+     return sizes;
+   };
+   assert.deepEqual(pick(false, null), [512, 512]);
+   assert.deepEqual(pick(true, null), []);
+   assert.deepEqual(pick(true, { steps: 2, guidance: 0 }), []);
+   assert.deepEqual(pick(true, { steps: 2, guidance: 0, width: 640, height: 448 }), [640, 448]);
+-  const page = readFileSync(new URL("../src/features/images/images-page.tsx", import.meta.url), "utf8");
+-  assert.match(page, /setHeight\(start\.height\);\s*const matched = matchAspect\(start\.width, start\.height\);\s*setAspect\(matched\.key\);/);
++  // The size that the model before asked for does not stay behind.
++  const repo = "black-forest-labs/FLUX.2-klein-4B";
++  const page = { width: 2048, height: 2048, fromLoad: false };
++  assert.deepEqual(pick(false, null, { repo, page }), [1024, 1024]);
++  assert.deepEqual(pick(true, null, { repo, page: null }), []);
++  assert.deepEqual(pick(false, null, { repo, page: { ...page, fromLoad: true } }), []);
++  assert.deepEqual(pick(false, null, { repo, page: { ...DEFAULT_RESOLUTION, fromLoad: false } }), []);
++  const source = readFileSync(new URL("../src/features/images/images-page.tsx", import.meta.url), "utf8");
++  assert.match(source, /setHeight\(start\.height\);\s*const matched = matchAspect\(start\.width, start\.height\);\s*setAspect\(matched\.key\);/);
+ });
+diff --git a/studio/frontend/tests/image-model-loaded-elsewhere.test.ts b/studio/frontend/tests/image-model-loaded-elsewhere.test.ts
+index 26d6cbc0d3..a95ac348ff 100644
+--- a/studio/frontend/tests/image-model-loaded-elsewhere.test.ts
++++ b/studio/frontend/tests/image-model-loaded-elsewhere.test.ts
+@@ -143,3 +143,22 @@ test("a running picture ends before the page follows, and a connected computer's
+   page.external = { id: "other" };
+   assert.deepEqual(read(KLEIN), own(BASE));
+ });
++
++test("a size picked by hand stays when another window or device loads a model", () => {
++  const { page, read } = openPage();
++  const sizes: number[] = [];
++  Object.assign(page, {
++    sizeChosen: { current: false },
++    applyRecipe: ({ width }: { width: number }) => sizes.push(width),
++    setSteps: (steps: number) => (page.steps = steps),
++    setGuidance: (guidance: number) => (page.guidance = guidance),
++  });
++  read(KLEIN);
++  assert.deepEqual(sizes, [1024]);
++  page.sizeChosen.current = true;
++  assert.deepEqual(read(BASE), own(BASE));
++  assert.deepEqual(sizes, [1024]);
++  page.ownStartSize = true;
++  read(KLEIN);
++  assert.deepEqual(sizes, [1024, 1024], "settings saved for the model bring their size");
++});
+diff --git a/studio/frontend/tests/image-unified-edit.test.ts b/studio/frontend/tests/image-unified-edit.test.ts
+index d39ac39ba9..7dcf43c260 100644
+--- a/studio/frontend/tests/image-unified-edit.test.ts
++++ b/studio/frontend/tests/image-unified-edit.test.ts
+@@ -16,7 +16,8 @@ import {
+   restoreInputsNote,
+   seedMatchResolution,
+   seedReferenceResolution,
+-  sizeAfterReference,
++  type SizeChange,
++  sizeForModel,
+   smallEditStart,
+   withLocalizedHint,
+   withTransparencyPrompt,
+@@ -224,13 +225,93 @@ test("Reference raises a size below the family's edit resolution once, keeping t
+   assert.equal(raiseToEditResolution(512, 512, 512, limits), null);
+ });
+ 
+-test("leaving Reference puts back the Create size the raise replaced, unless it was changed", () => {
+-  const from = { width: 1024, height: 1024, aspect: "1:1", portrait: false };
+-  const raise = { key: "k", raised: { width: 2048, height: 2048 }, from };
+-  assert.deepEqual(sizeAfterReference(2048, 2048, raise), from);
+-  assert.equal(sizeAfterReference(1536, 1536, raise), null);
+-  assert.equal(sizeAfterReference(2048, 2048, { key: "k" }), null);
+-  assert.equal(sizeAfterReference(1024, 1024, null), null);
++type Open = Parameters<typeof sizeForModel>[2];
++
++/** The form and the page's own pass over it, as each render of the page makes it. */
++function sizes(start: [number, number]) {
++  let form = { width: start[0], height: start[1], aspect: "own", portrait: false };
++  let change: SizeChange | null = null;
++  let limits = "";
++  return {
++    now: () => [form.width, form.height],
++    from: () => form.aspect,
++    byHand: (width: number, height: number, inReference: boolean) => {
++      form = { width, height, aspect: "own", portrait: false };
++      change = { key: change?.key ?? null, byHand: inReference };
++    },
++    open: (model: Pick<Open, "editOutputResolution" | "limits"> & { name: string }, reference: boolean) => {
++      const pass = () => {
++        const refit = limits !== JSON.stringify(model.limits);
++        limits = JSON.stringify(model.limits);
++        return sizeForModel(form, change, { ...model, key: reference ? model.name : null, refit });
++      };
++      for (let next = pass(), left = 3; next; next = pass()) {
++        assert.ok(left--, "the page settles");
++        ({ change } = next);
++        form = { aspect: "fitted", portrait: false, ...next.size };
++      }
++      return [form.width, form.height];
++    },
++  };
++}
++
++const TO_2048 = { multiple: 16, maxSide: 2048, maxPixels: 2048 * 2048 };
++const QWEN_LIMITS = { multiple: 32, maxSide: 2752, maxPixels: 2400 * 1792 };
++const KLEIN = { name: "klein", editOutputResolution: null, limits: TO_2048 };
++const QWEN = { name: "qwen", editOutputResolution: 2048, limits: QWEN_LIMITS };
++const TURBO = { ...QWEN, name: "turbo" };
++
++test("leaving Reference puts back the Create size, also after another model was loaded there", () => {
++  const large = [2048, 2048];
++  for (const others of [[], [KLEIN], [TURBO], [TURBO, KLEIN], [KLEIN, QWEN], [KLEIN, TURBO, KLEIN]]) {
++    for (const start of [[1024, 1024], [768, 512], [512, 768]] as [number, number][]) {
++      const page = sizes(start);
++      assert.deepEqual(page.open(QWEN, false), start);
++      assert.notDeepEqual(page.open(QWEN, true), start);
++      for (const model of others) {
++        const shown = page.open(model, true);
++        if (model === KLEIN) assert.deepEqual(shown, start);
++        else if (start[0] === start[1]) assert.deepEqual(shown, large);
++      }
++      assert.deepEqual(page.open(others.at(-1) ?? QWEN, false), start);
++      assert.equal(page.from(), "own");
++      assert.notDeepEqual(page.open(QWEN, true), start, "opening Reference again raises it again");
++    }
++  }
++});
++
++test("a size picked by hand in Reference is raised by no other model, and Create keeps it", () => {
++  const page = sizes([1024, 1024]);
++  page.open(QWEN, true);
++  page.byHand(768, 768, true);
++  for (const [model, reference] of [[QWEN, true], [TURBO, true], [KLEIN, true], [QWEN, true], [QWEN, false], [QWEN, true]] as const) {
++    assert.deepEqual(page.open(model, reference), [768, 768], `${model.name} ${reference}`);
++  }
++  // The very size of the raise, picked by hand.
++  const same = sizes([1024, 1024]);
++  same.open(QWEN, true);
++  same.byHand(2048, 2048, true);
++  assert.deepEqual(same.open(QWEN, false), [2048, 2048]);
++});
++
++test("a size that a model's limits changed comes back with a model that takes it", () => {
++  const page = sizes([1040, 768]);
++  page.open(KLEIN, false);
++  assert.deepEqual(page.open(QWEN, false), [1056, 768]);
++  assert.deepEqual(page.open(KLEIN, false), [1040, 768]);
++  assert.equal(page.from(), "own");
++  const wide = sizes([2400, 1792]);
++  wide.open(QWEN, false);
++  assert.deepEqual(wide.open(KLEIN, false), [2048, 1792]);
++  wide.byHand(1024, 1024, false);
++  assert.deepEqual(wide.open(QWEN, false), [1024, 1024]);
++});
++
++test("a reopened page gets the size from before a raise", () => {
++  const page = readSrc("features/images/images-page.tsx");
++  assert.match(page, /\{ \.\.\.imagePresetParams, width: ownSize\.width, height: ownSize\.height \}/);
++  assert.match(page, /currentParams: imagePresetParams,\s+keptParams,/);
++  assert.match(readSrc("features/generation-presets/use-media-generation-presets.ts"), /currentParams: keptParams,/);
+ });
+ 
+ test("the request keeps order, drops empty slots and only sends what the model takes", () => {
+@@ -334,8 +415,6 @@ test("the Reference raise starts from the size fitted to the loaded model's limi
+   const raised = raiseToEditResolution(fitted.width, fitted.height, 2048, limits);
+   assert.ok(raised && raised.width > raised.height, "landscape stays landscape");
+   assert.ok(raised.width * raised.height >= 0.9 * 2048 * 2048);
+-  const src = readSrc("features/images/images-page.tsx");
+-  const fit = src.indexOf("setFittedLimits(limitsKey)");
+-  const raise = src.indexOf("raiseToEditResolution(\n      fittedWidth,");
+-  assert.ok(fit > 0 && raise > fit, "fit runs before the raise and the raise reads the fitted size");
++  const page = sizes([1040, 768]);
++  assert.deepEqual(page.open({ name: "large", editOutputResolution: 2048, limits }, true), [raised.width, raised.height]);
+ });
+diff --git a/studio/frontend/tests/images-keeps-work.test.ts b/studio/frontend/tests/images-keeps-work.test.ts
+index e6376e9d54..f667709af3 100644
+--- a/studio/frontend/tests/images-keeps-work.test.ts
++++ b/studio/frontend/tests/images-keeps-work.test.ts
+@@ -51,7 +51,7 @@ test("a restored ControlNet the loaded model does not offer is not sent", () =>
+ test("a size is fitted to a model's limits, never to the lack of a model", () => {
+   const page = readSrc(PAGE);
+   assert.match(page, /const limitsKey =\s*external \|\| status\?\.loaded \? `[^`]+` : null;/);
+-  assert.match(page, /if \(limitsKey !== null && limitsKey !== fittedLimits\) \{/);
++  assert.match(page, /const refit = limitsKey !== null && limitsKey !== fittedLimits;/);
+   assert.deepEqual(fitSize(1024, 1024, DEFAULT_SIZE_LIMITS), { width: 1024, height: 1024 });
+ });
+ 
+diff --git a/studio/frontend/tests/restored-recipe-keeps-steps.test.ts b/studio/frontend/tests/restored-recipe-keeps-steps.test.ts
+index a084abdc39..5b187668e7 100644
+--- a/studio/frontend/tests/restored-recipe-keeps-steps.test.ts
++++ b/studio/frontend/tests/restored-recipe-keeps-steps.test.ts
+@@ -8,7 +8,7 @@ import { createPickGuard } from "../src/lib/diffusion-gguf-pick.ts";
+ import assert from "node:assert/strict";
+ import test from "node:test";
+ 
+-import { raiseToEditResolution, seedMatchResolution, seedReferenceResolution } from "../src/features/images/edit-conditioning.ts";
++import { seedMatchResolution, seedReferenceResolution, sizeForModel, smallEditStart } from "../src/features/images/edit-conditioning.ts";
+ import * as imageDefaults from "../src/features/images/image-generation-defaults.ts";
+ import { DEFAULT_SIZE_LIMITS, fitSize, sizeLimitsFrom } from "../src/features/images/image-size.ts";
+ import { loraPresetRecipe, pickRecipe } from "../src/features/images/lib/lora-preset.ts";
+@@ -111,6 +111,8 @@ function images() {
+     lorasRef: { current: [] },
+     sortedLorasRef: { current: [] },
+     quantRevert: { current: null },
++    pageSize: { current: null },
++    setPageSize: (size: unknown) => (form.pageSize.current = size),
+     modelSelectionAction: "load",
+     familyOverride: "auto",
+     claimImageRecipe: claims.claim,
+@@ -340,15 +342,14 @@ test("Images: a restored Reference picture keeps its size on a model that raises
+   const raising = (repo_id: string) => ({ ...OWN, loaded: true, repo_id, conditioning: { ...OWN.conditioning, edit_output_resolution: 2048 } });
+   const opened = (form: Scope) => {
+     form.workflow = "reference";
+-    form.fittedWidth = form.width;
+-    form.fittedHeight = form.height;
+-    openPage("features/images/images-page.tsx", /^(buildKeyOf|buildKey|referenceKey)$/, {}, form, ["referenceKey !== null && referenceKey !== referenceRaise?.key"]);
++    form.conditioning = form.status.conditioning;
++    openPage("features/images/images-page.tsx", /^(buildKeyOf|buildKey|openModel|resized)$/, {}, form, ["resized"]);
+     return [form.width, form.height];
+   };
+   const picture = { ...image, workflow: "reference", width: 512, height: 512 };
+   for (const before of [raising(SDXL), raising("org/other"), null]) {
+     const { form, restore, loaded } = images();
+-    Object.assign(form, { status: before, recipeWorkflowTab: () => "reference", raiseToEditResolution, referenceRaise: null });
++    Object.assign(form, { status: before, recipeWorkflowTab: () => "reference", sizeForModel, sizeChange: null, refit: false, external: null });
+     restore(picture);
+     if (before) assert.deepEqual(opened(form), [512, 512]);
+     await loaded(raising(SDXL));
+@@ -369,6 +370,28 @@ test("Images: a value changed after the restore stays, and what the model cannot
+   });
+ });
+ 
++test("Images: a Match size and a Reference detail picked by hand stay with every model that has them", () => {
++  const seed = (picks: { chosenMatch: number | null; chosenDetail: number | null }, maxSide: number, details: number[]) => {
++    const form: Record<string, unknown> = {
++      ...picks,
++      seededBuild: null,
++      keepReferenceDetail: false,
++      referenceResolution: 1024,
++      status: { loaded: true, conditioning: { reference_resolutions: details, max_output_side: maxSide, edit_output_resolution: 2048 } },
++      resolutionFor: () => ({ width: 1024 }),
++      sizeLimitsFrom: () => ({ maxSide }),
++      smallEditStart,
++      seedMatchResolution,
++      seedReferenceResolution,
++    };
++    openPage("features/images/images-page.tsx", /^(buildKeyOf|buildKey)$/, {}, form, ["buildKey !== seededBuild"]);
++    return [form.matchResolution, form.referenceResolution];
++  };
++  assert.deepEqual(seed({ chosenMatch: null, chosenDetail: null }, 2752, [512, 1024]), [2048, 1024]);
++  assert.deepEqual(seed({ chosenMatch: 512, chosenDetail: 512 }, 2752, [512, 1024]), [512, 512]);
++  assert.deepEqual(seed({ chosenMatch: 2048, chosenDetail: 2048 }, 1536, [512, 1024]), [1536, 1024]);
++});
++
+ test("Images: a third model takes its own values, not the restored ones", async () => {
+   const third = { ...OWN, repo_id: "org/third", family: "third" };
+   const { maxShift, enhance, detail } = await modelBound(third, OTHER);
