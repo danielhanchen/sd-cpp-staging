@@ -1,0 +1,607 @@
+diff --git a/studio/backend/models/training.py b/studio/backend/models/training.py
+index 0913ac4fe4..74cbf8d846 100644
+--- a/studio/backend/models/training.py
++++ b/studio/backend/models/training.py
+@@ -2172,6 +2172,7 @@ class DiffusionDatasetImagesResponse(BaseModel):
+     name: str
+     path: str
+     images: List[DiffusionDatasetImageRecord]
++    caption_files: List[str] = Field(default_factory = list)
+ 
+ 
+ class DiffusionCaptionUpdateRequest(BaseModel):
+diff --git a/studio/backend/routes/training.py b/studio/backend/routes/training.py
+index 7aeb8fe890..44dd624d9a 100644
+--- a/studio/backend/routes/training.py
++++ b/studio/backend/routes/training.py
+@@ -5563,10 +5563,13 @@ async def upload_diffusion_dataset(
+     name: str = Form(...),
+     files: list[UploadFile] = File(...),
+     create_only: bool = Form(False),
++    replace_captions: bool = Form(False),
+     current_subject: str = Depends(get_current_subject),
+     _interlock: None = Depends(diffusion_dataset_interlock),
+ ):
+-    """repeat uploads accumulate in one Unsloth dataset folder; pass its name as ``data_dir`` to /diffusion/start."""
++    """repeat uploads accumulate in one Unsloth dataset folder; pass its name as ``data_dir`` to /diffusion/start.
++
++    A caption file that would overwrite a different one is refused with 409 unless ``replace_captions`` is set."""
+     _require_diffusion_dataset_mutable()
+     cleaned = _clean_diffusion_dataset_name(name)
+     if cleaned.casefold() in _reserved_diffusion_dataset_names():
+@@ -5586,7 +5589,13 @@ async def upload_diffusion_dataset(
+             ),
+         )
+     return await _run_holding_import_lock(
+-        _lock, _store_diffusion_dataset_upload, folder, cleaned, files, create_only
++        _lock,
++        _store_diffusion_dataset_upload,
++        folder,
++        cleaned,
++        files,
++        create_only,
++        replace_captions,
+     )
+ 
+ 
+@@ -5628,11 +5637,43 @@ def _read_upload_chunk(f: UploadFile, cancelled: "threading.Event") -> bytes:
+     return f.file.read(1024 * 1024)
+ 
+ 
++def _caption_text(path: Path) -> Optional[str]:
++    try:
++        return path.read_text(encoding = "utf-8-sig").strip()
++    except (OSError, UnicodeError):
++        return None
++
++
++def _overwritten_captions(folder: Path, staged: list[tuple[Path, Path]]) -> list[str]:
++    """Caption files in folder that the staged ones would replace with another text."""
++    if not any(dest.suffix in _DIFFUSION_DATASET_TEXT_EXTS for _tmp, dest in staged):
++        return []
++    folds_case = _dataset_folder_is_case_insensitive(folder)
++
++    def key(name: str) -> str:
++        name = canonical_caption_file_name(name)
++        return name.casefold() if folds_case else name
++
++    held: dict[str, Path] = {}
++    for p in folder.iterdir():
++        if p.suffix.lower() in _DIFFUSION_DATASET_TEXT_EXTS and p.is_file():
++            # The canonical spelling is the one that is read.
++            if key(p.name) not in held or p.name == canonical_caption_file_name(p.name):
++                held[key(p.name)] = p
++    out = []
++    for tmp, dest in staged:
++        old = held.get(key(dest.name))
++        if old is not None and ((text := _caption_text(old)) is None or text != _caption_text(tmp)):
++            out.append(old.name)
++    return out
++
++
+ def _store_diffusion_dataset_upload(
+     folder: Path,
+     cleaned: str,
+     files: list[UploadFile],
+     create_only: bool,
++    replace_captions: bool,
+     _lock: "threading.Lock",
+     cancelled: "threading.Event",
+ ) -> "DiffusionDatasetUploadResponse":
+@@ -5796,6 +5837,17 @@ def _store_diffusion_dataset_upload(
+                 if Path(filename).suffix.lower() in _DIFFUSION_DATASET_IMAGE_EXTS:
+                     _validate_uploaded_training_image(tmp, filename)
+                 uploaded += 1
++            overwritten = [] if replace_captions else _overwritten_captions(folder, staged)
++            if overwritten:
++                more = f" and {len(overwritten) - 3} more" if len(overwritten) > 3 else ""
++                raise HTTPException(
++                    status_code = 409,
++                    detail = (
++                        f"'{folder.name}' already has another caption in "
++                        f"{', '.join(overwritten[:3])}{more}. Nothing was uploaded. Leave these "
++                        "files out to keep the captions, or set replace_captions to overwrite them."
++                    ),
++                )
+             # Re-check: /diffusion/start may have reserved the slot while we streamed.
+             _require_diffusion_dataset_mutable()
+             backups: list[tuple[Path, Optional[Path]]] = []
+@@ -6061,10 +6113,16 @@ async def list_diffusion_dataset_images(
+         meta = _load_metadata_captions(folder)
+         sidecars = caption_sidecar_index(folder)
+         records: list[DiffusionDatasetImageRecord] = []
++        captions: list[str] = []
+         for p in drop_appledouble_metadata(sorted(folder.iterdir())):
+-            if p.is_file() and p.suffix.lower() in _DIFFUSION_DATASET_MEDIA_EXTS:
++            ext = p.suffix.lower()
++            if ext in _DIFFUSION_DATASET_MEDIA_EXTS and p.is_file():
+                 records.append(_image_record(folder, p, meta, sidecars))
+-        return DiffusionDatasetImagesResponse(name = folder.name, path = str(folder), images = records)
++            elif ext in _DIFFUSION_DATASET_TEXT_EXTS and p.is_file():
++                captions.append(p.name)
++        return DiffusionDatasetImagesResponse(
++            name = folder.name, path = str(folder), images = records, caption_files = captions
++        )
+ 
+     return await asyncio.to_thread(scan)
+ 
+diff --git a/studio/backend/tests/test_diffusion_dataset_api.py b/studio/backend/tests/test_diffusion_dataset_api.py
+index b5b6eb6d72..9c541888cd 100644
+--- a/studio/backend/tests/test_diffusion_dataset_api.py
++++ b/studio/backend/tests/test_diffusion_dataset_api.py
+@@ -627,6 +627,46 @@ def test_upload_allows_exact_name_overwrite_and_caption_sidecar(client, ds_root)
+     assert (folder / "sample.txt").read_text(encoding = "utf-8") == "a caption"
+ 
+ 
++@pytest.mark.parametrize("sent", ["sample.txt", "sample.TXT"])
++def test_upload_never_overwrites_an_edited_caption_unasked(client, ds_root, sent):
++    first = [("sample.png", _png_bytes()), ("sample.txt", b"old export\r\n")]
++    assert _upload(client, "styleset", first).status_code == 200
++    assert _upload(client, "styleset", first).status_code == 200
++    edited = {"caption": "hand edit"}
++    url = "/api/train/diffusion/dataset/styleset"
++    assert client.put(f"{url}/caption/sample.png", json = edited).status_code == 200
++
++    again = [
++        ("sample.png", _png_bytes((1, 2, 3))),
++        (sent, b"old export"),
++        ("new.png", _png_bytes()),
++    ]
++    r = _upload(client, "styleset", again)
++    assert r.status_code == 409
++    assert "sample.txt" in r.json()["detail"]
++    folder = ds_root / "styleset"
++    assert (folder / "sample.txt").read_text(encoding = "utf-8") == "hand edit"
++    assert (folder / "sample.png").read_bytes() == _png_bytes()
++    assert sorted(p.name for p in folder.iterdir()) == ["sample.png", "sample.txt"]
++    assert client.get(f"{url}/images").json()["caption_files"] == ["sample.txt"]
++
++    files = [("files", (n, data, "application/octet-stream")) for n, data in again]
++    data = {"name": "styleset", "replace_captions": "true"}
++    assert client.post(url.rsplit("/", 1)[0], data = data, files = files).status_code == 200
++    assert (folder / "sample.txt").read_text(encoding = "utf-8") == "old export"
++
++
++def test_upload_asks_before_it_replaces_metadata_or_an_uppercase_caption(client, ds_root):
++    folder = ds_root / "styleset"
++    folder.mkdir()
++    (folder / "metadata.jsonl").write_text('{"file_name": "a.png", "text": "mine"}', "utf-8")
++    (folder / "b.TXT").write_text("mine too", "utf-8")
++    for name in ("Metadata.jsonl", "b.txt"):
++        r = _upload(client, "styleset", [(name, b"{}")])
++        assert r.status_code == 409, name
++    assert sorted(p.name for p in folder.iterdir()) == ["b.TXT", "metadata.jsonl"]
++
++
+ def test_upload_stores_a_caption_sidecar_of_any_case_as_its_caption(client, ds_root):
+     r = _upload(
+         client,
+@@ -837,7 +877,8 @@ def test_upload_rolls_back_when_a_later_promotion_fails(ds_root, monkeypatch):
+         ("files", ("a.txt", b"NEW-A", "application/octet-stream")),
+         ("files", ("b.txt", b"NEW-B", "application/octet-stream")),
+     ]
+-    r = noraise.post("/api/train/diffusion/dataset", data = {"name": "styleset"}, files = parts)
++    data = {"name": "styleset", "replace_captions": "true"}
++    r = noraise.post("/api/train/diffusion/dataset", data = data, files = parts)
+     assert r.status_code == 500
+     monkeypatch.setattr(Path, "replace", real_replace)
+ 
+diff --git a/studio/backend/tests/test_diffusion_dataset_upload_stem_index.py b/studio/backend/tests/test_diffusion_dataset_upload_stem_index.py
+index 0a9aa1f6e8..8d3647fc94 100644
+--- a/studio/backend/tests/test_diffusion_dataset_upload_stem_index.py
++++ b/studio/backend/tests/test_diffusion_dataset_upload_stem_index.py
+@@ -74,14 +74,14 @@ def test_many_media_files_list_the_folder_once_before_commit(client, ds_root, mo
+     assert sorted(p.name for p in folder.iterdir() if p.name.startswith("new_")) == []
+ 
+ 
+-def test_captions_only_batch_does_not_list_the_folder(client, ds_root, monkeypatch):
++def test_captions_only_batch_skips_the_stem_check(client, ds_root, monkeypatch):
+     folder = ds_root / "styleset"
+     folder.mkdir()
+     calls = _count_folder_listings(monkeypatch, folder)
+     r = _upload(client, ["a.txt", "b.caption"])
+     assert r.status_code == 200
+-    # The summary lists the folder; the stem check skips caption files.
+-    assert len(calls) == 1
++    # One listing for the captions it could overwrite, one for the summary, none for stems.
++    assert len(calls) == 2
+ 
+ 
+ def test_existing_clash_reports_the_first_listed_match(client, ds_root):
+diff --git a/studio/backend/tests/test_diffusion_dataset_upload_worker_thread.py b/studio/backend/tests/test_diffusion_dataset_upload_worker_thread.py
+index 34b2f9ae84..f1691adb61 100644
+--- a/studio/backend/tests/test_diffusion_dataset_upload_worker_thread.py
++++ b/studio/backend/tests/test_diffusion_dataset_upload_worker_thread.py
+@@ -163,7 +163,9 @@ def test_cancel_during_staging_rolls_back(ds_root):
+     cancelled.set()
+     files = [UploadFile(io.BytesIO(_png_bytes()), filename = "a.png")]
+     with pytest.raises(asyncio.CancelledError):
+-        training._store_diffusion_dataset_upload(folder, "newset", files, True, lock, cancelled)
++        training._store_diffusion_dataset_upload(
++            folder, "newset", files, True, False, lock, cancelled
++        )
+     assert not lock.locked()
+     assert not folder.exists()
+ 
+diff --git a/studio/frontend/src/features/images/api.ts b/studio/frontend/src/features/images/api.ts
+index dffb7d131c..d8aeca1564 100644
+--- a/studio/frontend/src/features/images/api.ts
++++ b/studio/frontend/src/features/images/api.ts
+@@ -1126,10 +1126,12 @@ export async function uploadDiffusionDataset(
+   name: string,
+   files: File[],
+   createOnly = false,
++  replaceCaptions = false,
+ ): Promise<DiffusionDatasetUploadResult> {
+   const form = new FormData();
+   form.append("name", name);
+   form.append("create_only", createOnly ? "true" : "false");
++  form.append("replace_captions", replaceCaptions ? "true" : "false");
+   for (const f of files) form.append("files", f);
+   return parseJson(
+     await authFetch("/api/train/diffusion/dataset", { method: "POST", body: form }),
+@@ -1157,6 +1159,7 @@ export interface DiffusionDatasetImages {
+   name: string;
+   path: string;
+   images: DiffusionDatasetImageRecord[];
++  caption_files?: string[];
+ }
+ 
+ export async function listDiffusionDatasetImages(
+diff --git a/studio/frontend/src/features/images/images-page.tsx b/studio/frontend/src/features/images/images-page.tsx
+index ff86dc97e4..30942f80fa 100644
+--- a/studio/frontend/src/features/images/images-page.tsx
++++ b/studio/frontend/src/features/images/images-page.tsx
+@@ -8342,7 +8342,7 @@ export function ImagesPage({
+     startRun("image");
+     setWorkflow("create");
+     const ownLoras = lorasFromRecipe(image.loras);
+-    const sameModel = !image.model || image.model === (status?.display_repo_id ?? status?.repo_id);
++    const sameModel = image.model_kind !== "connection" && recipeModelToReload(image, status, ggufQuantLabel) === null;
+     setEnhanceQueued({
+       workflow: "upscale",
+       prompt: image.prompt,
+diff --git a/studio/frontend/src/features/images/train/dataset-files.ts b/studio/frontend/src/features/images/train/dataset-files.ts
+index e9bdfe4491..d5bb3a29e5 100644
+--- a/studio/frontend/src/features/images/train/dataset-files.ts
++++ b/studio/frontend/src/features/images/train/dataset-files.ts
+@@ -208,6 +208,34 @@ export function replacedItems(files: File[], held: string[], foldCase: boolean):
+   return files.flatMap((file) => taken.get(key(destinationName(file))) ?? []);
+ }
+ 
++interface HeldDataset {
++  images: { filename: string; caption: string | null; caption_source: string }[];
++  caption_files?: string[];
++}
++
++/** The picked files that would overwrite another caption, or take its place for the same picture. */
++export async function replacedCaptions(files: File[], held: HeldDataset, foldCase: boolean): Promise<File[]> {
++  const key = (name: string) => (foldCase ? name.toLowerCase() : name);
++  const stem = (name: string) => key(name.slice(0, name.length - extensionOf(name).length));
++  const names = new Set(held.caption_files?.map((name) => key(storedName(name))));
++  const items = new Map(held.images.map((item) => [stem(item.filename), item]));
++  const replaced: File[] = [];
++  for (const file of files) {
++    const name = storedName(destinationName(file));
++    const ext = extensionOf(name);
++    if (!DATASET_TEXT_EXTS.includes(ext)) continue;
++    const item = items.get(stem(name));
++    // The order in which the server reads captions: .txt, .caption, metadata.
++    const isRead = ext === ".txt" || (ext === ".caption" && item?.caption_source === "metadata");
++    const differs =
++      isRead && typeof item?.caption === "string"
++        ? (await file.text()).replace(/\r\n?/g, "\n").replace(PY_STRIP, "") !== item.caption.replace(PY_STRIP, "")
++        : names.has(key(name));
++    if (differs) replaced.push(file);
++  }
++  return replaced;
++}
++
+ export function existingDatasetName(name: string, datasets: { name: string }[]): string | null {
+   const folded = name.trim().toLowerCase();
+   return datasets.find((d) => d.name.toLowerCase() === folded)?.name ?? null;
+diff --git a/studio/frontend/src/features/images/train/diffusion-train-panel.tsx b/studio/frontend/src/features/images/train/diffusion-train-panel.tsx
+index c17d5e7a1b..a5ea102189 100644
+--- a/studio/frontend/src/features/images/train/diffusion-train-panel.tsx
++++ b/studio/frontend/src/features/images/train/diffusion-train-panel.tsx
+@@ -98,6 +98,8 @@ import {
+   isDatasetContinuation,
+   metadataKeyedOnSubfolders,
+   oversizedChunk,
++  destinationName,
++  replacedCaptions,
+   replacedItems,
+   selectDatasetFiles,
+ } from "./dataset-files";
+@@ -1185,9 +1187,12 @@ const TrainPanel = memo(function TrainPanel({
+ 
+   const [replaceAsk, setReplaceAsk] = useState<{
+     names: string[];
++    captions: string[];
+     dataset: string;
+-    answer: (agreed: boolean) => void;
++    canKeep: boolean;
++    answer: (choice: "replace" | "keep" | null) => void;
+   } | null>(null);
++  const asked = (replaceAsk?.names.length ?? 0) + (replaceAsk?.captions.length ?? 0);
+   const uploadTo = useCallback(
+     async (name: string, picked: File[], createOnly = false) => {
+       if (picked.length === 0) return;
+@@ -1226,7 +1231,8 @@ const TrainPanel = memo(function TrainPanel({
+       uploadInFlight.current = true;
+       setUploading(true);
+       try {
+-        const { files, resized } = await fitDatasetPhotos(selected);
++        const { files: fitted, resized } = await fitDatasetPhotos(selected);
++        let files = fitted;
+         const misKeyed = await metadataKeyedOnSubfolders(files);
+         let maxBytes: number;
+         try {
+@@ -1238,7 +1244,7 @@ const TrainPanel = memo(function TrainPanel({
+           );
+           return;
+         }
+-        const chunks = chunkDatasetUpload(files, maxBytes);
++        let chunks = chunkDatasetUpload(files, maxBytes);
+         // Refuse up front: earlier slices would already be committed before the 413.
+         const over = oversizedChunk(chunks, maxBytes);
+         if (over) {
+@@ -1256,13 +1262,18 @@ const TrainPanel = memo(function TrainPanel({
+           return;
+         }
+         // A case-insensitive dataset root maps "photos" onto "Photos".
++        const folders = [
++          ...known.datasets,
++          ...(known.continuation_dataset_names ?? []).map((name) => ({ name })),
++        ];
+         const folder =
+-          known.datasets.find((d) => d.name === name) ??
+-          known.datasets.find((d) => d.name.toLowerCase() === name.toLowerCase());
++          folders.find((d) => d.name === name) ??
++          folders.find((d) => d.name.toLowerCase() === name.toLowerCase());
++        let replaceCaptions = false;
+         if (folder) {
+-          let held: string[];
++          let listing: Awaited<ReturnType<typeof listDiffusionDatasetImages>>;
+           try {
+-            held = (await listDiffusionDatasetImages(folder.name)).images.map((i) => i.filename);
++            listing = await listDiffusionDatasetImages(folder.name);
+           } catch (e) {
+             toast.error(
+               `Could not read what "${folder.name}" already holds, so nothing was uploaded: ` +
+@@ -1270,6 +1281,7 @@ const TrainPanel = memo(function TrainPanel({
+             );
+             return;
+           }
++          const held = listing.images.map((i) => i.filename);
+           const clash = existingStemClash(files, held);
+           if (clash) {
+             toast.error(
+@@ -1281,20 +1293,32 @@ const TrainPanel = memo(function TrainPanel({
+           }
+           const foldCase = ["mac", "windows"].includes(usePlatformStore.getState().deviceType);
+           const replaced = replacedItems(files, held, foldCase);
+-          if (replaced.length > 0) {
+-            const agreed = await new Promise<boolean>((answer) =>
+-              setReplaceAsk({ names: replaced, dataset: folder.name, answer }),
++          const captions = await replacedCaptions(files, listing, foldCase);
++          if (replaced.length + captions.length > 0) {
++            const choice = await new Promise<"replace" | "keep" | null>((answer) =>
++              setReplaceAsk({
++                names: replaced,
++                captions: captions.map(destinationName),
++                dataset: folder.name,
++                canKeep: captions.length > 0 && captions.length < files.length,
++                answer,
++              }),
+             );
+             setReplaceAsk(null);
+-            if (!agreed) return;
++            if (!choice) return;
++            replaceCaptions = choice === "replace";
++            if (choice === "keep") {
++              files = files.filter((file) => !captions.includes(file));
++              chunks = chunkDatasetUpload(files, maxBytes);
++            }
+           }
+         }
+-        let res = await uploadDiffusionDataset(name, chunks[0], createOnly);
++        let res = await uploadDiffusionDataset(name, chunks[0], createOnly, replaceCaptions);
+         let sent = res.uploaded;
+         let stopped: string | null = null;
+         for (const chunk of chunks.slice(1)) {
+           try {
+-            res = await uploadDiffusionDataset(name, chunk);
++            res = await uploadDiffusionDataset(name, chunk, false, replaceCaptions);
+             sent += res.uploaded;
+           } catch (e) {
+             stopped = e instanceof Error ? e.message : "upload failed";
+@@ -2802,21 +2826,43 @@ const TrainPanel = memo(function TrainPanel({
+         )}
+       </div>
+ 
+-      <AlertDialog open={replaceAsk !== null} onOpenChange={(open) => !open && replaceAsk?.answer(false)}>
++      <AlertDialog open={replaceAsk !== null} onOpenChange={(open) => !open && replaceAsk?.answer(null)}>
+         <AlertDialogContent overlayClassName="bg-background/40">
+           <AlertDialogHeader>
+             <AlertDialogTitle>
+-              Replace {replaceAsk?.names.length === 1 ? "this item" : `${replaceAsk?.names.length} items`}?
++              Replace {asked === 1 ? "this item" : `${asked} items`}?
+             </AlertDialogTitle>
+             <AlertDialogDescription className="break-words">
+-              "{replaceAsk?.dataset}" already has {replaceAsk?.names.slice(0, 3).join(", ")}
+-              {replaceAsk && replaceAsk.names.length > 3 ? ` and ${replaceAsk.names.length - 3} more` : ""}. The new
+-              file takes its place and keeps its caption. To keep both, cancel and rename the new one.
++              {replaceAsk && replaceAsk.names.length > 0 && (
++                <>
++                  "{replaceAsk.dataset}" already has {replaceAsk.names.slice(0, 3).join(", ")}
++                  {replaceAsk.names.length > 3 ? ` and ${replaceAsk.names.length - 3} more` : ""}.{" "}
++                </>
++              )}
++              {replaceAsk && replaceAsk.captions.length > 0 ? (
++                <>
++                  {replaceAsk.names.length > 0
++                    ? "Replace also overwrites these captions"
++                    : `Replace overwrites these captions in "${replaceAsk.dataset}"`}
++                  , which differ from the new files, and any edits made to them:
++                  <span className="mt-2 block max-h-[30dvh] overflow-y-auto">{replaceAsk.captions.join(", ")}</span>
++                </>
++              ) : (
++                "The new file takes its place and keeps its caption. To keep both, cancel and rename the new one."
++              )}
+             </AlertDialogDescription>
+           </AlertDialogHeader>
+           <AlertDialogFooter>
+             <AlertDialogCancel>Cancel</AlertDialogCancel>
+-            <AlertDialogAction onClick={() => replaceAsk?.answer(true)}>Replace</AlertDialogAction>
++            {replaceAsk?.canKeep && (
++              <AlertDialogAction onClick={() => replaceAsk.answer("keep")}>Keep my captions</AlertDialogAction>
++            )}
++            <AlertDialogAction
++              variant={replaceAsk?.captions.length ? "destructive" : "dark"}
++              onClick={() => replaceAsk?.answer("replace")}
++            >
++              Replace
++            </AlertDialogAction>
+           </AlertDialogFooter>
+         </AlertDialogContent>
+       </AlertDialog>
+diff --git a/studio/frontend/tests/image-training-keeps-work.test.ts b/studio/frontend/tests/image-training-keeps-work.test.ts
+index 91ec68b980..deb79a7a7a 100644
+--- a/studio/frontend/tests/image-training-keeps-work.test.ts
++++ b/studio/frontend/tests/image-training-keeps-work.test.ts
+@@ -4,9 +4,9 @@
+ import assert from "node:assert/strict";
+ import test from "node:test";
+ 
+-import { replacedItems } from "../src/features/images/train/dataset-files.ts";
++import * as datasetFiles from "../src/features/images/train/dataset-files.ts";
+ import { registerBundlerResolver, readSrc } from "./helpers/kit.ts";
+-import { effect } from "./helpers/page-code.ts";
++import { effect, handler } from "./helpers/page-code.ts";
+ 
+ registerBundlerResolver();
+ const { fitDatasetPhotos } = await import("../src/features/images/train/fit-dataset-photos.ts");
+@@ -14,6 +14,7 @@ const { noteDiffusionTraining, watchDiffusionTraining } = await import(
+   "../src/features/training/lib/diffusion-training-activity.ts"
+ );
+ 
++const { replacedCaptions, replacedItems } = datasetFiles;
+ const PANEL = "features/images/train/diffusion-train-panel.tsx";
+ const settle = () => new Promise<void>((resolve) => setImmediate(resolve));
+ 
+@@ -24,6 +25,60 @@ test("a photo that takes another one's place is named, also when both are as lar
+   assert.deepEqual(replacedItems(files, ["img_1.BMP"], true), ["img_1.BMP"]);
+ });
+ 
++const HELD = {
++  images: [
++    { filename: "a.png", caption: "hand edit", caption_source: "sidecar" },
++    { filename: "b.png", caption: "from metadata", caption_source: "metadata" },
++    { filename: "c.mp4", caption: null, caption_source: "none" },
++  ],
++  caption_files: ["a.txt", "metadata.jsonl", "lone.TXT"],
++};
++
++test("a caption that would be lost is named, one with the same words is not", async () => {
++  const replaced = async (names: string[], text: string, foldCase = false) =>
++    (await replacedCaptions(names.map((name) => new File([text], name)), HELD, foldCase)).map((file) => file.name);
++  assert.deepEqual(await replaced(["a.txt"], "old export"), ["a.txt"]);
++  assert.deepEqual(await replaced(["a.TXT", "new.txt", "c.txt", "a.png"], "old export"), ["a.TXT"]);
++  assert.deepEqual(await replaced(["a.txt"], " hand edit\r\n"), []);
++  assert.deepEqual(await replaced(["A.txt"], "old export"), []);
++  assert.deepEqual(await replaced(["A.txt"], "old export", true), ["A.txt"]);
++  assert.deepEqual(await replaced(["b.txt", "b.caption"], "old export"), ["b.txt", "b.caption"]);
++  assert.deepEqual(await replaced(["Metadata.jsonl", "lone.txt"], "{}"), ["Metadata.jsonl", "lone.txt"]);
++});
++
++test("adding a folder again asks about edited captions, and keeping them uploads the rest", async () => {
++  const add = async (choice: "replace" | "keep" | null, names: string[], dataset = "photos") => {
++    let asked: { names: string[]; captions: string[]; canKeep: boolean } | null = null;
++    const sent: unknown[] = [];
++    await handler<(name: string, picked: File[]) => Promise<void>>(PANEL, "uploadTo", {
++      ...datasetFiles,
++      uploadInFlight: { current: false },
++      fitDatasetPhotos: async (files: File[]) => ({ files, resized: 0 }),
++      loadUploadLimitSettings: async () => ({ maxUploadSizeBytes: 1e6 }),
++      refreshInfo: async () => ({ datasets: [{ name: "photos" }], continuation_dataset_names: ["texts"] }),
++      listDiffusionDatasetImages: async () => HELD,
++      usePlatformStore: { getState: () => ({ deviceType: "linux" }) },
++      setReplaceAsk: (ask: (typeof asked & { answer: (choice: unknown) => void }) | null) => {
++        if (!ask) return;
++        asked = { names: ask.names, captions: ask.captions, canKeep: ask.canKeep };
++        ask.answer(choice);
++      },
++      uploadDiffusionDataset: async (_: string, files: File[], _create: boolean, replaceCaptions: boolean) => {
++        sent.push([files.map((file) => file.name), replaceCaptions]);
++        return { name: "photos", uploaded: files.length, image_count: 1, caption_count: 1 };
++      },
++    })(dataset, names.map((name) => new File(["old export"], name)));
++    return { asked, sent };
++  };
++  const folder = ["a.png", "a.txt", "new.png", "new.txt"];
++  const asked = { names: ["a.png"], captions: ["a.txt"], canKeep: true };
++  assert.deepEqual(await add("keep", folder), { asked, sent: [[["a.png", "new.png", "new.txt"], false]] });
++  assert.deepEqual(await add("replace", folder), { asked, sent: [[folder, true]] });
++  assert.deepEqual(await add(null, folder), { asked, sent: [] });
++  for (const dataset of ["photos", "texts"])
++    assert.deepEqual(await add(null, ["a.TXT"], dataset), { asked: { names: [], captions: ["a.TXT"], canKeep: false }, sent: [] });
++});
++
+ test("a photo over the server's limit goes up smaller, under its own name", async () => {
+   const files = [new File(["big"], "big.JPG", { type: "image/jpeg" }), new File(["s"], "small.png"), new File(["a"], "big.txt")];
+   const { files: sent, resized } = await fitDatasetPhotos(
+diff --git a/studio/frontend/tests/images-keeps-work.test.ts b/studio/frontend/tests/images-keeps-work.test.ts
+index 66767e33ac..e6376e9d54 100644
+--- a/studio/frontend/tests/images-keeps-work.test.ts
++++ b/studio/frontend/tests/images-keeps-work.test.ts
+@@ -11,6 +11,7 @@ import { fullRecipeOf } from "../src/features/images/lib/draft-recipe.ts";
+ import { draftEnhancement, draftSettings } from "../src/features/images/lib/quality-tiers.ts";
+ import { lorasFromRecipe } from "../src/features/images/lib/recipe-loras.ts";
+ import { DEFAULT_SIZE_LIMITS } from "../src/features/images/image-size.ts";
++import { recipeModelToReload } from "../src/lib/recipe-precision.ts";
+ import { runGgufRepoPick } from "../src/lib/diffusion-gguf-pick.ts";
+ import { readSrc } from "./helpers/kit.ts";
+ import { effect, handler } from "./helpers/page-code.ts";
+@@ -86,7 +87,7 @@ const DRAFT = {
+   draft: { width: 1024, height: 1024, steps: 28 },
+ };
+ 
+-async function enhance(loaded: string) {
++async function enhance(loaded: string, draft: object = DRAFT, file?: string) {
+   let queued: Record<string, unknown> = {};
+   const touched: string[] = [];
+   const touch = (name: string) => () => touched.push(name);
+@@ -98,7 +99,9 @@ async function enhance(loaded: string) {
+     fetchGalleryBlob: async () => new Blob(),
+     blobToDataUrl: async () => "data:draft",
+     fitImageDataUrl: async (url: string) => url,
+-    status: { loaded: true, repo_id: loaded },
++    status: { loaded: true, repo_id: loaded, model_kind: file && "single_file", gguf_filename: file },
++    recipeModelToReload,
++    ggufQuantLabel: (name: string) => name,
+     lorasFromRecipe,
+     loraReloadFor: () => null,
+     exactCaption: { current: null },
+@@ -109,7 +112,7 @@ async function enhance(loaded: string) {
+     setGuidance: touch("guidance"),
+     setUpscaleModel: touch("upscaler"),
+     setCount: touch("count"),
+-  })(DRAFT);
++  })(draft);
+   return { queued, touched };
+ }
+ 
+@@ -122,6 +125,12 @@ test("Enhance runs on a form of its own, so uploads and settings stay", async ()
+   const other = await enhance("org/turbo");
+   assert.deepEqual(["steps" in other.queued, "guidance" in other.queued, "loras" in other.queued], [false, false, false]);
+ 
++  const local = { ...DRAFT, model: "/models", model_kind: "single_file", gguf_filename: "flux1-schnell.safetensors" };
++  for (const [file, steps] of [["flux1-schnell.safetensors", 28], ["flux1-dev.safetensors", undefined]] as const) {
++    const { queued } = await enhance("/models", local, file);
++    assert.deepEqual([queued.steps, "guidance" in queued, "loras" in queued], [steps, steps === 28, steps === 28]);
++  }
++
+   let sent: unknown;
+   effect(PAGE, "...generateForm, ...enhanceQueued", {
+     enhanceQueued: { workflow: "upscale", steps: 28 },
