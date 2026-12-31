@@ -1,0 +1,349 @@
+diff --git a/studio/frontend/src/features/hub/catalog/safetensors-download-card.tsx b/studio/frontend/src/features/hub/catalog/safetensors-download-card.tsx
+index f2ab4d93d6..58482c6d8e 100644
+--- a/studio/frontend/src/features/hub/catalog/safetensors-download-card.tsx
++++ b/studio/frontend/src/features/hub/catalog/safetensors-download-card.tsx
+@@ -173,12 +173,11 @@ export function SafetensorsDownloadCard({
+     if (activeFilename) setPicked({ key: sizeKey, filename: activeFilename });
+   }, [sizeKey, activeFilename]);
+   const builtIn = loadSpecFor(repoId, VIDEO_CATALOG);
+-  const planFilename =
+-    checkpoint?.filename ?? (builtIn?.kind === "single_file" ? builtIn.filename : undefined);
+   const discovering = discoverCheckpoints && online && info === undefined;
+   const assets = useRequiredAssetsDownload({
+     repoId,
+-    filename: planFilename,
++    filename: checkpoint?.filename,
++    loadedFile: builtIn?.kind === "single_file" ? builtIn.filename : undefined,
+     runtime: discovering ? undefined : assetRuntime,
+     modelLabel: checkpoint?.filename,
+   });
+@@ -269,7 +268,7 @@ export function SafetensorsDownloadCard({
+     partialResumable,
+     partialsResumable,
+   });
+-  const hubPlan = useHubDownloadPlan(repoId, planFilename);
++  const hubPlan = useHubDownloadPlan(repoId, checkpoint?.filename);
+   const repositoryBytes = info?.weightsBytes ?? null;
+   const plannedHere = (planned?.required_bytes ?? 0) - (planned?.total_bytes ?? 0);
+   const ownBytes = checkpoint
+diff --git a/studio/frontend/src/features/hub/catalog/use-required-assets-download.tsx b/studio/frontend/src/features/hub/catalog/use-required-assets-download.tsx
+index 3d89fa73bd..615331f23a 100644
+--- a/studio/frontend/src/features/hub/catalog/use-required-assets-download.tsx
++++ b/studio/frontend/src/features/hub/catalog/use-required-assets-download.tsx
+@@ -43,17 +43,35 @@ const DENSE = { transformer_quant: "none", text_encoder_quant: "none" } as const
+ // What the two plan routes answer for a family Studio has no pipeline for (ERNIE-Image, Wan 2.2 I2V A14B).
+ const UNKNOWN_FAMILY = /is not a supported (?:diffusion image|text-to-video) model/;
+ const NOTHING_PLANNED: CardPlan = { plan: { entries: [], total_bytes: 0, required_bytes: 0 }, offers: null };
++/** The plan of the best build that is not refused. */
++async function firstPlan(offers: DownloadOffersRequest): Promise<CardPlan> {
++  let refusal: unknown;
++  for (const next of offers.offers) {
++    try {
++      const { plan, offer } = await offers.planOf(next);
++      return { plan, offers: { ...offers, picked: next.kind }, offer };
++    } catch (e) {
++      if (e instanceof IncompletePlanError) throw e;
++      refusal ??= e;
++    }
++  }
++  throw refusal;
++}
+ const isUnknownFamily = (e: unknown): boolean =>
+   e instanceof Error && UNKNOWN_FAMILY.test(e.message);
+ 
+ export function useRequiredAssetsDownload({
+   repoId,
+   filename,
++  loadedFile,
+   runtime,
+   modelLabel,
+ }: {
+   repoId: string;
++  /** The file that was picked. */
+   filename?: string;
++  /** The one file of the repository that Studio loads. Nobody picked it, so the builds for this PC come first. */
++  loadedFile?: string;
+   runtime?: AssetRuntime;
+   modelLabel?: string;
+ }) {
+@@ -101,6 +119,7 @@ export function useRequiredAssetsDownload({
+   const mediaRuntime = runtime === "images" || runtime === "video";
+   const offersFor = useDownloadOffers(runtime === "video" ? "video" : "image");
+   const fetchPlan = useCallback(async (inventory: number, dense = false): Promise<CardPlan> => {
++    const own = { repoId, filename: filename ?? loadedFile, dense };
+     const offers = mediaRuntime
+       ? await offersFor(
+           { repoId, filename, kind: filename ? diffusionFileKind(filename) : undefined },
+@@ -122,22 +141,17 @@ export function useRequiredAssetsDownload({
+           : o,
+       );
+     if (offers && !filename && !dense) {
+-      let refusal: unknown;
+-      for (const next of offers.offers) {
+-        try {
+-          const { plan, offer } = await offers.planOf(next);
+-          return { plan, offers: { ...offers, picked: next.kind }, offer };
+-        } catch (e) {
+-          if (e instanceof IncompletePlanError) throw e;
+-          refusal ??= e;
+-        }
+-      }
+-      throw refusal;
++      const best = firstPlan(offers);
++      if (offers.offers[0].kind !== "gguf") return best;
++      // A GGUF is no better build for who has the model of this page here with all it needs.
++      best.catch(() => undefined);
++      const plan = await readPlan(inventory, own).catch(() => null);
++      return plan?.required_bytes && !plan.total_bytes ? { plan, offers: null } : best;
+     }
+     const weighed = offers?.picked === "gguf" && offers.offers.find((o) => o.weighEngines);
+     if (offers && weighed) return { plan: (await offers.planOf(weighed)).plan, offers };
+-    return { plan: await readPlan(inventory, { repoId, filename, dense }), offers };
+-  }, [repoId, filename, runtime, mediaRuntime, offersFor, readPlan]);
++    return { plan: await readPlan(inventory, own), offers };
++  }, [repoId, filename, loadedFile, runtime, mediaRuntime, offersFor, readPlan]);
+   const cached = useRef<{
+     fetch: typeof fetchPlan;
+     inventory: number;
+@@ -226,7 +240,7 @@ export function useRequiredAssetsDownload({
+       if (!dense) setKnown({ asked: resolvePlan, plan: found });
+       const { plan, offers, offer } = found;
+       const entries = diffusionStagingEntries(plan.entries, offer?.repoId ?? repoId, {
+-        filename: offer?.filename ?? filename,
++        filename: offer?.filename ?? filename ?? loadedFile,
+       });
+       if ((offers && !filename && !dense && entries.length) || additionalAssetDownloads(entries).length)
+         setPending({ entries, plan, offers: dense ? null : offers, offer });
+diff --git a/studio/frontend/src/features/media-catalog/download-offers.ts b/studio/frontend/src/features/media-catalog/download-offers.ts
+index ec8f74a9a3..e1d15dea00 100644
+--- a/studio/frontend/src/features/media-catalog/download-offers.ts
++++ b/studio/frontend/src/features/media-catalog/download-offers.ts
+@@ -133,13 +133,35 @@ function artifactsOf(group: CatalogGroup, catalog: CatalogGroup[]): ModelArtifac
+   return [group, ...apart].flatMap((g) => g.artifacts);
+ }
+ 
++const OTHER_FILES = /-(?:gguf|fp8|int8|nvfp4|nf4|nf4-diffusers|bnb-4bit)$/i;
++
++/** The group of a Hub page. A model that the server offers but no list names has its 16-bit weights on the page itself,
++ * and its GGUF, if there is one, in our repository of the same name. */
++function groupOfPage(id: string, catalog: CatalogGroup[], { mediaOffers }: DownloadOffersHost): CatalogGroup | null {
++  const wanted = id.trim().toLowerCase();
++  const named = listedGroupFor(id, catalog);
++  if (named?.artifacts.some((a) => a.format === "bf16")) return named;
++  const mirrored = catalog.find((g) => g.artifacts.some((a) => a.fetchedFrom?.toLowerCase() === wanted));
++  if (mirrored) return mirrored;
++  if (OTHER_FILES.test(wanted) || !offersOf(mediaOffers, wanted) || !catalog.length) return named;
++  const repoId = `unsloth/${id.trim().split("/").pop()}-GGUF`;
++  const gguf: ModelArtifact[] = offersOf(mediaOffers, repoId) ? [{ repoId, format: "gguf", loadKind: "gguf", label: "GGUF" }] : [];
++  return {
++    canonicalId: id,
++    displayName: id,
++    description: "",
++    scope: catalog[0].scope,
++    artifacts: [{ repoId: id, format: "bf16", loadKind: "pipeline", label: "BF16", denseQuantable: true }, ...gguf],
++  };
++}
++
+ /** The builds of the model `id` belongs to, best for this PC first; empty when Studio does not know them. */
+ export function downloadOffersFor(
+   id: string,
+   catalog: CatalogGroup[],
+   host: DownloadOffersHost,
++  group = listedGroupFor(id, catalog),
+ ): DownloadOffer[] {
+-  const group = listedGroupFor(id, catalog);
+   if (!group || (group.scope !== "image" && group.scope !== "video")) return [];
+   const model =
+     offersInGroup(host.mediaOffers, group, id) ?? offersOf(host.mediaOffers, ...group.artifacts.map((a) => a.repoId));
+@@ -194,8 +216,11 @@ export function offersOfPick(
+   catalog: CatalogGroup[],
+   host: DownloadOffersHost,
+ ): { offers: DownloadOffer[]; picked: OfferKind } | null {
++  if (pick.kind === undefined) {
++    const offers = downloadOffersFor(pick.repoId, catalog, host, groupOfPage(pick.repoId, catalog, host));
++    return offers.length ? { offers, picked: offers[0].kind } : null;
++  }
+   const offers = downloadOffersFor(pick.repoId, catalog, host);
+-  if (pick.kind === undefined) return offers.length ? { offers, picked: offers[0].kind } : null;
+   if (pick.kind !== "gguf") {
+     const { precision } = pick;
+     // Another precision is no offer of the list, nor is a bnb-4bit or FP8 checkpoint.
+diff --git a/studio/frontend/tests/hub-makers-page-window.test.ts b/studio/frontend/tests/hub-makers-page-window.test.ts
+new file mode 100644
+index 0000000000..7a65b9ce66
+--- /dev/null
++++ b/studio/frontend/tests/hub-makers-page-window.test.ts
+@@ -0,0 +1,109 @@
++// SPDX-License-Identifier: AGPL-3.0-only
++// Copyright 2026-present the Unsloth AI Inc. team. All rights reserved. See /studio/LICENSE.AGPL-3.0
++
++import assert from "node:assert/strict";
++import { register } from "node:module";
++import test from "node:test";
++
++import { type DownloadOffer, type OfferPick, offersOfPick } from "../src/features/media-catalog/download-offers.ts";
++import {
++  additionalAssetDownloads,
++  selectDownloadEntries,
++} from "../src/features/hub/download-manager/required-assets.ts";
++import { VIDEO_CATALOG, loadSpecFor } from "../src/features/model-picker/components/model-selector/model-catalog.ts";
++import { diffusionStagingEntries } from "../src/lib/diffusion-pipeline-load-target.ts";
++import { diffusionFileKind } from "../src/lib/diffusion-route-pick.ts";
++import { normalizeMediaOffers } from "../src/lib/media-offers.ts";
++import { loadWithStubs } from "./helpers/module-stubs.ts";
++
++register("./helpers/settings-api-resolver.mjs", import.meta.url);
++
++const REPO = "Lightricks/LTX-2.5";
++const FILE = loadSpecFor(REPO, VIDEO_CATALOG)?.filename as string;
++const GGUF = "distilled/ltx-2.5-22b-distilled-Q4_K_M.gguf";
++const mediaOffers = normalizeMediaOffers([
++  { offers: ["gguf", "full"], models: ["lightricks/ltx-2.5", "unsloth/ltx-2.5-gguf"], needs_card: false },
++]);
++
++type Body = { model_path: string; gguf_filename?: string; model_kind?: string };
++type Pending = { offers: { offers: DownloadOffer[]; picked: string } | null; offer?: DownloadOffer; entries: { repoId: string }[] };
++
++/** Presses Download on the Hub card of `REPO`. `here`: the maker's file and all it needs are on this PC. */
++async function press({ filename, loadedFile, here = false, listed = true }: { filename?: string; loadedFile?: string; here?: boolean; listed?: boolean }) {
++  const asked: Body[] = [];
++  const queued: unknown[] = [];
++  const said: string[] = [];
++  let pending: Pending | null = null;
++  let whole = 0;
++  let states = 0;
++  const answer = async (_page: string, body: Body) => {
++    asked.push(body);
++    const own = body.model_path === REPO;
++    const bytes = own ? 40e9 : 16e9;
++    const entry = { repo_id: body.model_path, files: [body.gguf_filename ?? "x"], bytes, gguf_filename: body.gguf_filename ?? null, checkpoint: true };
++    return own && here
++      ? { entries: [], total_bytes: 0, required_bytes: bytes }
++      : { entries: [entry], total_bytes: bytes, required_bytes: bytes };
++  };
++  const { useRequiredAssetsDownload } = loadWithStubs<{
++    useRequiredAssetsDownload: (of: object) => { request: (fallback: () => void) => Promise<void> };
++  }>(new URL("../src/features/hub/catalog/use-required-assets-download.tsx", import.meta.url), {
++    "react/jsx-runtime": { jsx: () => null },
++    react: {
++      useCallback: (f: unknown) => f,
++      useEffect: () => undefined,
++      useRef: (current: unknown) => ({ current }),
++      // checking, then the window
++      useState: (init: unknown) => [init, states++ === 1 ? (next: Pending) => { pending = next; } : () => undefined],
++    },
++    "@/features/audio/api": {},
++    "../../images/lib/engine-choice": { readEngineChoices: () => ({}), engineModelKey: () => "", engineRequestField: () => undefined },
++    "@/features/media-catalog": {
++      useDownloadOffers: () => async (pick: OfferPick, plan: (offer: DownloadOffer) => Promise<object>) => {
++        const found = listed ? offersOfPick(pick, VIDEO_CATALOG, { hostClass: "accelerated", mediaOffers }) : null;
++        const ready = (offer: DownloadOffer) => (offer.kind === "gguf" ? { ...offer, filename: GGUF } : offer);
++        return found && { ...found, planOf: async (offer: DownloadOffer) => ({ ...(await plan(ready(offer))), offer: ready(offer) }) };
++      },
++    },
++    "@/lib/diffusion-pipeline-load-target": { diffusionStagingEntries },
++    "@/lib/diffusion-route-pick": { diffusionFileKind },
++    "@/lib/toast": { toast: { success: (text: string) => said.push(text), error: (text: string) => said.push(text) } },
++    "../stores/inventory-events": { useInventoryVersion: () => 0 },
++    "../stores/hf-token-store": { useHfTokenStore: () => "" },
++    "../lib/media-download-plan": { inFlightMediaDownloadPlan: answer },
++    "../download-manager/required-assets": { additionalAssetDownloads, selectDownloadEntries },
++    "../download-manager/required-assets-dialog": {},
++    "../download-manager/use-hub-download-queue": { enqueueHubDownload: (entries: unknown) => queued.push(entries) },
++  });
++  const card = useRequiredAssetsDownload({ repoId: REPO, filename, loadedFile, runtime: "video" });
++  pending = null;
++  await card.request(() => whole++);
++  return { asked, queued, said, whole, pending: pending as Pending | null };
++}
++
++test("Download on the maker's page of a one-file model opens the window with the builds for this PC", async () => {
++  const { pending, queued, whole } = await press({ loadedFile: FILE });
++  assert.deepEqual([queued.length, whole], [0, 0]);
++  assert.deepEqual(pending?.offers?.offers.map((o) => [o.kind, o.repoId, o.filename]), [
++    ["gguf", "unsloth/LTX-2.5-GGUF", undefined],
++    ["full", REPO, FILE],
++  ]);
++  assert.deepEqual([pending?.offers?.picked, pending?.offer?.filename], ["gguf", GGUF]);
++  assert.deepEqual(pending?.entries.map((e) => e.repoId), ["unsloth/LTX-2.5-GGUF"]);
++});
++
++test("a maker's file that is on this PC with all it needs is not offered again", async () => {
++  const { pending, queued, said, whole } = await press({ loadedFile: FILE, here: true });
++  assert.deepEqual([pending, queued.length, whole, said], [null, 0, 0, ["Nothing left to download"]]);
++});
++
++test("without builds for this PC the file that Studio loads is fetched, not the repository", async () => {
++  const { asked, queued, whole } = await press({ loadedFile: FILE, listed: false });
++  assert.deepEqual([...new Set(asked.map((b) => b.gguf_filename))], [FILE]);
++  assert.deepEqual([queued.length, whole], [1, 0]);
++});
++
++test("a file that was picked is fetched as picked", async () => {
++  const { pending, queued } = await press({ filename: FILE });
++  assert.deepEqual([pending, queued.length], [null, 1]);
++});
+diff --git a/studio/frontend/tests/hub-safetensors-card-size.test.ts b/studio/frontend/tests/hub-safetensors-card-size.test.ts
+index 174a904bfc..a192f4dfb5 100644
+--- a/studio/frontend/tests/hub-safetensors-card-size.test.ts
++++ b/studio/frontend/tests/hub-safetensors-card-size.test.ts
+@@ -25,7 +25,7 @@ const noop = () => undefined;
+ type Plan = { required_bytes: number; total_bytes: number } | null | undefined;
+ 
+ function card(props: Record<string, unknown>, plan: Plan, offer?: Partial<DownloadOffer>) {
+-  const seen: { choices?: StubElement["props"]; run?: () => void; whole: number; asked?: string } = { whole: 0 };
++  const seen: { choices?: StubElement["props"]; run?: () => void; whole: number; asked?: string; picked?: string } = { whole: 0 };
+   let states = 0;
+   const { SafetensorsDownloadCard } = loadWithStubs<{ SafetensorsDownloadCard: (props: object) => never }>(
+     new URL("../src/features/hub/catalog/safetensors-download-card.tsx", import.meta.url),
+@@ -54,8 +54,9 @@ function card(props: Record<string, unknown>, plan: Plan, offer?: Partial<Downlo
+       "../download-manager/use-hub-download-queue": { useHubDownloadPlan: () => undefined, useHubQueue: noop },
+       "../download-manager/hub-plan-progress": parts,
+       "./use-required-assets-download": {
+-        useRequiredAssetsDownload: ({ filename }: { filename?: string }) => {
+-          seen.asked = filename;
++        useRequiredAssetsDownload: ({ filename, loadedFile }: { filename?: string; loadedFile?: string }) => {
++          seen.asked = loadedFile;
++          seen.picked = filename;
+           return { plan, offer, checking: false, checkpointInstalled: false, dialog: null };
+         },
+       },
+@@ -215,5 +216,7 @@ test("the plan of LTX-2.3 and LTX-2.5 is asked for the one file of the repositor
+   assert.equal(asked("Lightricks/LTX-2.3", "video"), "ltx-2.3-22b-distilled.safetensors");
+   assert.equal(asked("Lightricks/LTX-2.5", "video"), "diffusion_models/ltx-2.5-22b-distilled-transformer-bf16.safetensors");
+   for (const repoId of ["unsloth/LTX-2.3-FP8", "Lightricks/LTX-2", "unsloth/MiniMax-H3"]) assert.equal(asked(repoId, "video"), undefined);
++  // Nobody picked the file: as a pick it would start at once, without the window.
++  assert.equal(card({ repoId: "Lightricks/LTX-2.5", assetRuntime: "video" }, plan).seen.picked, undefined);
+   assert.match(card({ repoId: "Lightricks/LTX-2.3", assetRuntime: "video", isPartial: true, onRunPlanned: () => undefined }, plan).text, /^On device Safetensors 61\.4 GB Run$/);
+ });
+diff --git a/studio/frontend/tests/media-offers.test.ts b/studio/frontend/tests/media-offers.test.ts
+index f963d0ade8..d6a0d7a214 100644
+--- a/studio/frontend/tests/media-offers.test.ts
++++ b/studio/frontend/tests/media-offers.test.ts
+@@ -307,3 +307,26 @@ test("a model without a build for this PC stays listed as the host decides", ()
+   const none = ["hunyuanvideo-community/hunyuanimage-2.1-diffusers", "unsloth/hidream-i1-full"];
+   assert.deepEqual(ids(normalizeMediaOffers([row([], none)])), ids(null));
+ });
++
++test("the Hub page of a model that no list names offers its builds as well", () => {
++  const on = host(
++    "dense-quant",
++    in8Bits(["full", "gguf"], ["black-forest-labs/flux.2-klein-9b", "unsloth/flux.2-klein-9b", "unsloth/flux.2-klein-9b-gguf"]),
++    row(["fast_fp8", "full"], ["black-forest-labs/flux.2-dev", "unsloth/flux.2-dev"]),
++    row(["gguf", "full"], ["lightricks/ltx-2.3", "unsloth/ltx-2.3-fp8", "unsloth/ltx-2.3-gguf"]),
++    row(["full"], ["ideogram-ai/ideogram-4-nf4"]),
++  );
++  const page = (repoId: string, catalog = IMAGE_CATALOG) =>
++    offersOfPick({ repoId }, catalog, on)?.offers.map((o) => [o.kind, o.repoId, o.loadKind]);
++  for (const id of ["black-forest-labs/FLUX.2-klein-9B", "unsloth/FLUX.2-klein-9B"])
++    assert.deepEqual(page(id), [["full", id, "pipeline"], ["gguf", "unsloth/FLUX.2-klein-9B-GGUF", "gguf"]]);
++  for (const id of ["black-forest-labs/FLUX.2-dev", "unsloth/FLUX.2-dev"])
++    assert.deepEqual(page(id), [["fast_fp8", id, "pipeline"], ["full", id, "pipeline"]]);
++  // The repository the files of a listed model are fetched from.
++  assert.deepEqual(page("unsloth/LTX-2.3-FP8", VIDEO_CATALOG), page("Lightricks/LTX-2.3", VIDEO_CATALOG));
++  // Files that are not 16 bits are not offered as such, and what the server does not offer has no window.
++  assert.equal(page("ideogram-ai/ideogram-4-nf4"), undefined);
++  assert.equal(page("someone/unknown"), undefined);
++  // A pick on the Create pages names its file or its kind: nothing changes there.
++  assert.equal(offersOfPick({ repoId: "black-forest-labs/FLUX.2-dev", kind: "pipeline" }, IMAGE_CATALOG, on), null);
++});
