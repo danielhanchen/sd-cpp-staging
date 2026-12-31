@@ -1,0 +1,601 @@
+diff --git a/studio/frontend/src/components/assistant-ui/prompt-enhance-menu.tsx b/studio/frontend/src/components/assistant-ui/prompt-enhance-menu.tsx
+index 65a0bc3ed3..689e864a40 100644
+--- a/studio/frontend/src/components/assistant-ui/prompt-enhance-menu.tsx
++++ b/studio/frontend/src/components/assistant-ui/prompt-enhance-menu.tsx
+@@ -49,6 +49,7 @@ import {
+ import { NewChatNonceContext } from "@/features/chat/query-draft";
+ import { useInDetachedChat } from "@/features/chat/runtime-provider";
+ import { type TranslationKey, translate, useT } from "@/i18n";
++import { isImeKey } from "@/lib/ime-key";
+ import { ChevronLeftStandardIcon } from "@/lib/chevron-icons";
+ import { toast } from "@/lib/toast";
+ import { useAui } from "@assistant-ui/react";
+@@ -596,7 +597,7 @@ export function PromptEnhanceSubmenu({
+                       if (
+                         e.key === "Enter" &&
+                         (e.metaKey || e.ctrlKey) &&
+-                        !e.nativeEvent.isComposing
++                        !isImeKey(e.nativeEvent)
+                       ) {
+                         e.preventDefault();
+                         runDescribed();
+@@ -626,7 +627,7 @@ export function PromptEnhanceSubmenu({
+                   value={describe}
+                   onChange={(e) => setDescribe(e.target.value)}
+                   onKeyDown={(e) => {
+-                    if (e.key === "Enter" && !e.nativeEvent.isComposing) {
++                    if (e.key === "Enter" && !isImeKey(e.nativeEvent)) {
+                       e.preventDefault();
+                       runDescribed();
+                     }
+diff --git a/studio/frontend/src/components/chip-input.tsx b/studio/frontend/src/components/chip-input.tsx
+index 34a7d68c11..3456f56b27 100644
+--- a/studio/frontend/src/components/chip-input.tsx
++++ b/studio/frontend/src/components/chip-input.tsx
+@@ -14,6 +14,7 @@ import {
+   useRef,
+   useState,
+ } from "react";
++import { isImeKey } from "@/lib/ime-key";
+ 
+ type ChipInputProps = {
+   values: string[];
+@@ -74,6 +75,7 @@ export function ChipInput({
+   }
+ 
+   const handleKeyDown = (event: KeyboardEvent<HTMLInputElement>) => {
++    if (isImeKey(event.nativeEvent)) return;
+     if (event.key === "Enter") {
+       event.preventDefault();
+       addValue(draft, true);
+diff --git a/studio/frontend/src/components/media-title.tsx b/studio/frontend/src/components/media-title.tsx
+index 3b1576906f..0623a13025 100644
+--- a/studio/frontend/src/components/media-title.tsx
++++ b/studio/frontend/src/components/media-title.tsx
+@@ -8,6 +8,7 @@ import { useEffect, useRef } from "react";
+ import { DialogTitle } from "@/components/ui/dialog";
+ import { useT } from "@/i18n";
+ import "@/i18n/en/surfaces";
++import { isImeKey } from "@/lib/ime-key";
+ import { cn } from "@/lib/utils";
+ 
+ import { typedName } from "./typed-name";
+@@ -81,7 +82,7 @@ export function MediaTitle({
+         spellCheck={false}
+         onBlur={(event) => finish(event.currentTarget.value)}
+         onKeyDown={(event) => {
+-          if (event.nativeEvent.isComposing) return;
++          if (isImeKey(event.nativeEvent)) return;
+           if (event.key === "Enter") finish(event.currentTarget.value);
+           else if (event.key === "Escape") finish(null);
+           else return;
+diff --git a/studio/frontend/src/features/audio/audio-page.tsx b/studio/frontend/src/features/audio/audio-page.tsx
+index 86c84009ef..aaf3926c9e 100644
+--- a/studio/frontend/src/features/audio/audio-page.tsx
++++ b/studio/frontend/src/features/audio/audio-page.tsx
+@@ -63,6 +63,7 @@ import {
+ import { usePersistedChoice } from "@/hooks/use-persisted-choice";
+ import { useOnReturn } from "@/hooks/use-on-return";
+ import { useSteadyActions } from "@/hooks/use-steady-actions";
++import { isImeKey } from "@/lib/ime-key";
+ import {
+   subscribeModelDeleted,
+   subscribeModelLifecycle,
+@@ -2075,7 +2076,7 @@ export function AudioPage({
+       if (
+         event.key !== "Enter" ||
+         !(event.metaKey || event.ctrlKey) ||
+-        event.isComposing ||
++        isImeKey(event) ||
+         !(event.target instanceof Node) ||
+         !pageRootRef.current?.contains(event.target)
+       )
+diff --git a/studio/frontend/src/features/audio/simple/clip-details.tsx b/studio/frontend/src/features/audio/simple/clip-details.tsx
+index 1c4e9f719a..226af5aeda 100644
+--- a/studio/frontend/src/features/audio/simple/clip-details.tsx
++++ b/studio/frontend/src/features/audio/simple/clip-details.tsx
+@@ -49,6 +49,7 @@ import {
+ import { useLibraryFavoritesStore } from "@/features/library/favorites-store";
+ import { useLibraryStore } from "@/features/library/store";
+ import { prefersReducedMotion } from "@/features/settings";
++import { isImeKey } from "@/lib/ime-key";
+ import { TrashIcon } from "@/lib/hugeicons-derived";
+ import { toast } from "@/lib/toast";
+ import { cn } from "@/lib/utils";
+@@ -232,7 +233,7 @@ export function ClipDetails({
+               maxLength={200}
+               onFocus={(event) => event.target.select()}
+               onKeyDown={(event) => {
+-                if (event.key === "Enter" && !event.nativeEvent.isComposing)
++                if (event.key === "Enter" && !isImeKey(event.nativeEvent))
+                   event.currentTarget.blur();
+                 if (event.key !== "Escape") return;
+                 event.preventDefault();
+diff --git a/studio/frontend/src/features/audio/simple/popup-list.tsx b/studio/frontend/src/features/audio/simple/popup-list.tsx
+index b381ff377f..6f04d98b48 100644
+--- a/studio/frontend/src/features/audio/simple/popup-list.tsx
++++ b/studio/frontend/src/features/audio/simple/popup-list.tsx
+@@ -10,6 +10,7 @@ import {
+   useRef,
+ } from "react";
+ 
++import { isImeKey } from "@/lib/ime-key";
+ import { cn } from "@/lib/utils";
+ 
+ export function PopupList({
+@@ -61,7 +62,7 @@ export const PICK = { "data-pick": "" };
+ 
+ export function popupKeys(event: KeyboardEvent<HTMLElement>) {
+   const { key, target, currentTarget } = event;
+-  if (event.nativeEvent.isComposing) return;
++  if (isImeKey(event.nativeEvent)) return;
+   const typing = target instanceof HTMLInputElement;
+   const enter = typing && key === "Enter";
+   if (enter && (target.form || !target.value.trim())) return;
+diff --git a/studio/frontend/src/features/audio/story/story-stage.tsx b/studio/frontend/src/features/audio/story/story-stage.tsx
+index 9dc20c3495..b9aa4cf334 100644
+--- a/studio/frontend/src/features/audio/story/story-stage.tsx
++++ b/studio/frontend/src/features/audio/story/story-stage.tsx
+@@ -14,6 +14,7 @@ import { type ReactNode, type RefObject, useContext, useDeferredValue, useEffect
+ import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
+ import { type Track, toggleTrack, usePlayback } from "@/features/library/audio-playback";
+ import { useNativeFileDrop } from "@/features/native-intents/use-native-file-drop";
++import { isImeKey } from "@/lib/ime-key";
+ import { toast } from "@/lib/toast";
+ import { cn } from "@/lib/utils";
+ import { type AudioVoice, fetchGalleryAudioSignedUrl, uploadAudioInput } from "../api";
+@@ -796,7 +797,7 @@ function Writing({
+       ref={box}
+       value={text}
+       onKeyDown={(event) => {
+-        if (event.key !== "Enter" || event.nativeEvent.isComposing) return;
++        if (event.key !== "Enter" || isImeKey(event.nativeEvent)) return;
+         if (event.metaKey || event.ctrlKey) {
+           event.preventDefault();
+           if (!event.repeat) onRead();
+diff --git a/studio/frontend/src/features/audio/transcript/speaker-name.tsx b/studio/frontend/src/features/audio/transcript/speaker-name.tsx
+index a5eda1c230..d104dfcecc 100644
+--- a/studio/frontend/src/features/audio/transcript/speaker-name.tsx
++++ b/studio/frontend/src/features/audio/transcript/speaker-name.tsx
+@@ -14,6 +14,7 @@ import {
+   SPEAKER_NAME_MAX_LENGTH,
+   sanitizeSpeakerName,
+ } from "../transcript-model";
++import { isImeKey } from "@/lib/ime-key";
+ 
+ export function SpeakerName({
+   label,
+@@ -67,7 +68,7 @@ export function SpeakerName({
+           onChange={(event) => setDraft(event.target.value)}
+           onKeyDown={(event) => {
+             event.stopPropagation();
+-            if (event.key !== "Enter" || event.nativeEvent.isComposing) return;
++            if (event.key !== "Enter" || isImeKey(event.nativeEvent)) return;
+             event.preventDefault();
+             save();
+           }}
+diff --git a/studio/frontend/src/features/audio/transcript/transcript-words.tsx b/studio/frontend/src/features/audio/transcript/transcript-words.tsx
+index b419304842..6115f46419 100644
+--- a/studio/frontend/src/features/audio/transcript/transcript-words.tsx
++++ b/studio/frontend/src/features/audio/transcript/transcript-words.tsx
+@@ -1,6 +1,7 @@
+ // SPDX-License-Identifier: AGPL-3.0-only
+ // Copyright 2026-present the Unsloth AI Inc. team. All rights reserved. See /studio/LICENSE.AGPL-3.0
+ 
++import { isImeKey } from "@/lib/ime-key";
+ import { cn } from "@/lib/utils";
+ import { useEdgeFade } from "../simple/use-edge-fade";
+ import {
+@@ -59,7 +60,7 @@ function WordField({
+       onBlur={() => finish(draft, 0)}
+       onKeyDown={(event) => {
+         event.stopPropagation();
+-        if (event.nativeEvent.isComposing) return;
++        if (isImeKey(event.nativeEvent)) return;
+         const step = event.key === "Tab" ? (event.shiftKey ? -1 : 1) : 0;
+         if (event.key !== "Enter" && event.key !== "Escape" && !step) return;
+         event.preventDefault();
+diff --git a/studio/frontend/src/features/browser/browser-panel.tsx b/studio/frontend/src/features/browser/browser-panel.tsx
+index 2e3ffa3c14..d66499430c 100644
+--- a/studio/frontend/src/features/browser/browser-panel.tsx
++++ b/studio/frontend/src/features/browser/browser-panel.tsx
+@@ -65,6 +65,7 @@ import { FIND_SKIP_ATTRIBUTE, requestFind } from "@/features/find-in-page";
+ import { registerZoomScope } from "@/features/interface-zoom";
+ import { useCopyFeedback } from "@/hooks/use-copy-feedback";
+ import { useLocale, useT } from "@/i18n";
++import { isImeKey } from "@/lib/ime-key";
+ import { isTauri } from "@/lib/api-base";
+ import { ChevronDownStandardIcon, ChevronRightStandardIcon } from "@/lib/chevron-icons";
+ import { asPng, copyToClipboard, copyToClipboardFrom } from "@/lib/copy-to-clipboard";
+@@ -527,6 +528,7 @@ function TabRenameInput({ tab, title }: { tab: BrowserTab; title: string }) {
+       onBlur={(event) => finish(event.currentTarget.value)}
+       onKeyDown={(event) => {
+         event.stopPropagation();
++        if (isImeKey(event.nativeEvent)) return;
+         if (event.key === "Enter") finish(event.currentTarget.value);
+         else if (event.key === "Escape") finish(null);
+       }}
+diff --git a/studio/frontend/src/features/browser/pinned-page-row.tsx b/studio/frontend/src/features/browser/pinned-page-row.tsx
+index 317714eefd..551970934d 100644
+--- a/studio/frontend/src/features/browser/pinned-page-row.tsx
++++ b/studio/frontend/src/features/browser/pinned-page-row.tsx
+@@ -9,6 +9,7 @@ import {
+ import { NonModalDropdownMenu } from "@/components/ui/non-modal-dropdown-menu";
+ import { SidebarMenuButton, SidebarMenuItem } from "@/components/ui/sidebar";
+ import { useT } from "@/i18n";
++import { isImeKey } from "@/lib/ime-key";
+ import { openExternalLink } from "@/lib/open-link";
+ import { cn } from "@/lib/utils";
+ import { MoreHorizontalIcon } from "@hugeicons/core-free-icons";
+@@ -193,6 +194,7 @@ function RenameField({
+       onFocus={(event) => event.currentTarget.select()}
+       onBlur={(event) => finish(event.currentTarget.value)}
+       onKeyDown={(event) => {
++        if (isImeKey(event.nativeEvent)) return;
+         if (event.key === "Enter") finish(event.currentTarget.value);
+         else if (event.key === "Escape") finish(null);
+       }}
+diff --git a/studio/frontend/src/features/chat/components/deep-research-composer-button.tsx b/studio/frontend/src/features/chat/components/deep-research-composer-button.tsx
+index ac579508c1..44c1f18513 100644
+--- a/studio/frontend/src/features/chat/components/deep-research-composer-button.tsx
++++ b/studio/frontend/src/features/chat/components/deep-research-composer-button.tsx
+@@ -14,6 +14,7 @@ import {
+ } from "@/components/ui/dialog";
+ import { Input } from "@/components/ui/input";
+ import { Switch } from "@/components/ui/switch";
++import { isImeKey } from "@/lib/ime-key";
+ import { cn } from "@/lib/utils";
+ import { ChevronDownStandardIcon } from "@/lib/chevron-icons";
+ import {
+@@ -98,6 +99,7 @@ function DomainList({
+   };
+ 
+   const handleKeyDown = (event: KeyboardEvent<HTMLInputElement>) => {
++    if (isImeKey(event.nativeEvent)) return;
+     if (event.key === "Enter" || event.key === ",") {
+       event.preventDefault();
+       addDraft();
+diff --git a/studio/frontend/src/features/chat/components/section-name-dialog.tsx b/studio/frontend/src/features/chat/components/section-name-dialog.tsx
+index e14a2b3c4a..6162a2ede4 100644
+--- a/studio/frontend/src/features/chat/components/section-name-dialog.tsx
++++ b/studio/frontend/src/features/chat/components/section-name-dialog.tsx
+@@ -20,6 +20,7 @@ import {
+   CUSTOM_SECTION_NAME_MAX,
+   normalizeSectionName,
+ } from "../stores/sidebar-organization-store";
++import { isImeKey } from "@/lib/ime-key";
+ 
+ export function SectionNameDialog({
+   open,
+@@ -95,7 +96,7 @@ function SectionNameForm({
+         value={name}
+         onChange={(event) => setName(event.target.value)}
+         onKeyDown={(event) => {
+-          if (event.key === "Enter" && !event.nativeEvent.isComposing) {
++          if (event.key === "Enter" && !isImeKey(event.nativeEvent)) {
+             event.preventDefault();
+             submit();
+           }
+diff --git a/studio/frontend/src/features/generation-presets/media-generation-preset-control.tsx b/studio/frontend/src/features/generation-presets/media-generation-preset-control.tsx
+index 41df1ad0fc..664860d26e 100644
+--- a/studio/frontend/src/features/generation-presets/media-generation-preset-control.tsx
++++ b/studio/frontend/src/features/generation-presets/media-generation-preset-control.tsx
+@@ -8,6 +8,7 @@ import {
+   PopoverContent,
+   PopoverTrigger,
+ } from "@/components/ui/popover";
++import { isImeKey } from "@/lib/ime-key";
+ import { ChevronDownStandardIcon } from "@/lib/chevron-icons";
+ import { cn } from "@/lib/utils";
+ import { BookmarkIcon, TrashIcon } from "@/lib/hugeicons-derived";
+@@ -226,7 +227,7 @@ export function MediaGenerationPresetControl({
+               disabled={saving}
+               onChange={(event) => setDraftName(event.target.value)}
+               onKeyDown={(event) => {
+-                if (event.key === "Enter" && canSave) {
++                if (event.key === "Enter" && canSave && !isImeKey(event.nativeEvent)) {
+                   event.preventDefault();
+                   save().catch(() => undefined);
+                 }
+diff --git a/studio/frontend/src/features/images/edit-bar/image-edit-layer.tsx b/studio/frontend/src/features/images/edit-bar/image-edit-layer.tsx
+index b97bf52980..1f47faa4ea 100644
+--- a/studio/frontend/src/features/images/edit-bar/image-edit-layer.tsx
++++ b/studio/frontend/src/features/images/edit-bar/image-edit-layer.tsx
+@@ -7,6 +7,7 @@ import { type CSSProperties, type PointerEvent as ReactPointerEvent, useEffect,
+ 
+ import { FLOATING, type ViewerEditor } from "@/components/media-viewer";
+ import { useT } from "@/i18n";
++import { isImeKey } from "@/lib/ime-key";
+ import { cn } from "@/lib/utils";
+ import { type Box, ERASE_COLOR, type Pin, type Point, type Stroke, cropBox, grownBox, hasShape, isLoop, shapeRatio } from "./edit-geometry";
+ import { useEditJob } from "./edit-job";
+@@ -167,7 +168,7 @@ function PinNote({ pin }: { pin: Pin }) {
+           set({ pins: pins().map((other) => (other.id === pin.id ? { ...other, text: event.target.value } : other)) })
+         }
+         onKeyDown={(event) => {
+-          if (event.key !== "Enter" || event.shiftKey || event.nativeEvent.isComposing) return;
++          if (event.key !== "Enter" || event.shiftKey || isImeKey(event.nativeEvent)) return;
+           event.preventDefault();
+           if (pin.text.trim()) set({ openPin: null });
+           else remove();
+diff --git a/studio/frontend/src/features/model-picker/components/saved-run-settings-row.tsx b/studio/frontend/src/features/model-picker/components/saved-run-settings-row.tsx
+index 6f0eb4f25a..83f5ad2013 100644
+--- a/studio/frontend/src/features/model-picker/components/saved-run-settings-row.tsx
++++ b/studio/frontend/src/features/model-picker/components/saved-run-settings-row.tsx
+@@ -13,6 +13,7 @@ import {
+ } from "@/components/ui/dropdown-menu";
+ import { Input } from "@/components/ui/input";
+ import { useT } from "@/i18n";
++import { isImeKey } from "@/lib/ime-key";
+ import { ChevronDownStandardIcon } from "@/lib/chevron-icons";
+ import { cn } from "@/lib/utils";
+ import { TrashIcon } from "@/lib/hugeicons-derived";
+@@ -131,6 +132,7 @@ export function RunSettingsPicker({
+             onNamingChange({ ...naming, name: event.target.value })
+           }
+           onKeyDown={(event) => {
++            if (isImeKey(event.nativeEvent)) return;
+             if (event.key === "Enter") {
+               event.preventDefault();
+               onNamingSubmit();
+diff --git a/studio/frontend/src/features/recipe-studio/components/recipe-studio-header.tsx b/studio/frontend/src/features/recipe-studio/components/recipe-studio-header.tsx
+index a44816550e..d4ae9a96f9 100644
+--- a/studio/frontend/src/features/recipe-studio/components/recipe-studio-header.tsx
++++ b/studio/frontend/src/features/recipe-studio/components/recipe-studio-header.tsx
+@@ -23,6 +23,7 @@ import {
+   RECIPE_STUDIO_WARNING_BADGE_TONE,
+   RECIPE_STUDIO_WARNING_ICON_TONE,
+ } from "../utils/ui-tones";
++import { isImeKey } from "@/lib/ime-key";
+ 
+ type StatusTone = "success" | "error";
+ 
+@@ -74,6 +75,7 @@ export function RecipeStudioHeader({
+   function handleWorkflowNameKeyDown(
+     event: KeyboardEvent<HTMLInputElement>,
+   ): void {
++    if (isImeKey(event.nativeEvent)) return;
+     if (event.key === "Enter") {
+       closeWorkflowNameEditor();
+       return;
+diff --git a/studio/frontend/src/features/settings/components/dictation-dictionary-view.tsx b/studio/frontend/src/features/settings/components/dictation-dictionary-view.tsx
+index 4d4eb013d8..1f4489d701 100644
+--- a/studio/frontend/src/features/settings/components/dictation-dictionary-view.tsx
++++ b/studio/frontend/src/features/settings/components/dictation-dictionary-view.tsx
+@@ -1,6 +1,7 @@
+ // SPDX-License-Identifier: AGPL-3.0-only
+ // Copyright 2026-present the Unsloth AI Inc. team. All rights reserved. See /studio/LICENSE.AGPL-3.0
+ 
++import { isImeKey } from "@/lib/ime-key";
+ import { ChevronLeftStandardIcon } from "@/lib/chevron-icons";
+ import { Button } from "@/components/ui/button";
+ import { Input } from "@/components/ui/input";
+@@ -107,7 +108,7 @@ export function DictationDictionaryView({ onBack }: { onBack: () => void }) {
+             value={newEntry}
+             onChange={(e) => setNewEntry(e.target.value)}
+             onKeyDown={(e) => {
+-              if (e.key === "Enter") {
++              if (e.key === "Enter" && !isImeKey(e.nativeEvent)) {
+                 e.preventDefault();
+                 handleAddEntry();
+               }
+diff --git a/studio/frontend/src/lib/ime-key.ts b/studio/frontend/src/lib/ime-key.ts
+new file mode 100644
+index 0000000000..139ccb0042
+--- /dev/null
++++ b/studio/frontend/src/lib/ime-key.ts
+@@ -0,0 +1,37 @@
++// SPDX-License-Identifier: AGPL-3.0-only
++// Copyright 2026-present the Unsloth AI Inc. team. All rights reserved. See /studio/LICENSE.AGPL-3.0
++
++// eslint-disable-next-line no-restricted-imports -- pure helpers; the barrel would pull the whole chat in.
++import {
++  imeOwnsInputKeydown,
++  inputImeHandlers,
++  newInputImeState,
++} from "../features/chat/utils/composer-preferences.ts";
++
++const owned = new WeakSet<Event>();
++
++/** Only one field has the focus, so one state serves the page. Capture: it has to see a key before the field does. */
++export function watchImeKeys(page: EventTarget): void {
++  const ime = newInputImeState();
++  const { onFocus, onCompositionStart, onCompositionEnd } = inputImeHandlers(ime);
++  page.addEventListener("focusin", onFocus, true);
++  page.addEventListener("focusout", onFocus, true);
++  page.addEventListener("compositionstart", onCompositionStart, true);
++  page.addEventListener("compositionend", onCompositionEnd, true);
++  page.addEventListener(
++    "keydown",
++    (pressed) => {
++      const event = pressed as KeyboardEvent;
++      const { key, metaKey, ctrlKey, shiftKey, altKey, repeat, keyCode, timeStamp } = event;
++      const press = { key, metaKey, ctrlKey, shiftKey, altKey, repeat, keyCode, timeStamp, nativeEvent: event };
++      if (imeOwnsInputKeydown(press, ime, { modifiedEnterSubmits: true }) && !repeat) owned.add(event);
++    },
++    true,
++  );
++}
++
++if (typeof document !== "undefined") watchImeKeys(document);
++
++/** The key belongs to an input method, such as the Return that confirms a Chinese or Japanese word. Safari sends that one after the word has ended, so `isComposing` alone misses it. */
++export const isImeKey = (event: { isComposing?: boolean }): boolean =>
++  event.isComposing === true || owned.has(event as Event);
+diff --git a/studio/frontend/src/lib/second-click.ts b/studio/frontend/src/lib/second-click.ts
+index 46f9f0689f..6cb7ad4ad7 100644
+--- a/studio/frontend/src/lib/second-click.ts
++++ b/studio/frontend/src/lib/second-click.ts
+@@ -1,6 +1,8 @@
+ // SPDX-License-Identifier: AGPL-3.0-only
+ // Copyright 2026-present the Unsloth AI Inc. team. All rights reserved. See /studio/LICENSE.AGPL-3.0
+ 
++import { isImeKey } from "./ime-key.ts";
++
+ const DOUBLE_CLICK_MS = 500;
+ 
+ export function isSecondClick(startedAt: number | null, now: number): boolean {
+@@ -11,12 +13,18 @@ interface EnterPress {
+   key: string;
+   shiftKey: boolean;
+   repeat: boolean;
++  keyCode?: number;
+   nativeEvent: { isComposing: boolean };
+   preventDefault: () => void;
+ }
+ 
+ export function submitsOnEnter(event: EnterPress): boolean {
+   if (event.key !== "Enter" || event.shiftKey || event.nativeEvent.isComposing) return false;
++  if (isImeKey(event.nativeEvent)) {
++    // 13: the browser would add a line break.
++    if (event.keyCode !== 229) event.preventDefault();
++    return false;
++  }
+   event.preventDefault();
+   return !event.repeat;
+ }
+diff --git a/studio/frontend/tests/audio-story-page.test.ts b/studio/frontend/tests/audio-story-page.test.ts
+index 52d5619c45..ae472e9996 100644
+--- a/studio/frontend/tests/audio-story-page.test.ts
++++ b/studio/frontend/tests/audio-story-page.test.ts
+@@ -13,6 +13,7 @@ import * as storyText from "../src/features/audio/story/story-text.ts";
+ import * as storyVoices from "../src/features/audio/story/story-voices.ts";
+ import * as storyWords from "../src/features/audio/story/story-words.ts";
+ import { languageOf } from "../src/features/audio/text-language.ts";
++import { isImeKey } from "../src/lib/ime-key.ts";
+ import { jsxRuntime, open, react } from "./helpers/component-view.ts";
+ import { loadWithStubs } from "./helpers/module-stubs.ts";
+ import { settleEach } from "../src/lib/settle-each.ts";
+@@ -97,6 +98,7 @@ const { StoryStage } = loadWithStubs<{ StoryStage: (props: any) => unknown }>(
+     "@/components/ui/popover": { Popover: "Popover", PopoverContent: "PopoverContent", PopoverTrigger: "PopoverTrigger" },
+     "@/features/library/audio-playback": { usePlayback: () => ({ playing: false, track: null }), usePlaybackOf: () => "off" },
+     "@/features/native-intents/use-native-file-drop": { useNativeFileDrop: () => ({ ref: () => undefined, dragging: false, dragHandlers: {} }) },
++    "@/lib/ime-key": { isImeKey },
+     "@/lib/toast": { toast },
+     "@/lib/utils": { cn: () => "" },
+     "../api": {},
+@@ -201,7 +203,7 @@ test("Enter lets the speaker form submit but picks the first search result", (t)
+   Object.assign(globalThis, { HTMLInputElement: Input });
+   const { popupKeys } = loadWithStubs<typeof import("../src/features/audio/simple/popup-list.tsx")>(
+     new URL("../src/features/audio/simple/popup-list.tsx", import.meta.url),
+-    { react: { ...react, createContext: () => ({}) }, "react/jsx-runtime": jsxRuntime, "radix-ui": {}, "@/lib/utils": {} },
++    { react: { ...react, createContext: () => ({}) }, "react/jsx-runtime": jsxRuntime, "radix-ui": {}, "@/lib/ime-key": { isImeKey }, "@/lib/utils": {} },
+   );
+   const press = (form: object | null) => {
+     const did: string[] = [];
+diff --git a/studio/frontend/tests/audio-transcript-redraw.test.ts b/studio/frontend/tests/audio-transcript-redraw.test.ts
+index 07bae92994..3f7e54c7cf 100644
+--- a/studio/frontend/tests/audio-transcript-redraw.test.ts
++++ b/studio/frontend/tests/audio-transcript-redraw.test.ts
+@@ -6,6 +6,7 @@ import assert from "node:assert/strict";
+ import test, { beforeEach } from "node:test";
+ 
+ import { type TranscriptContent, fixWord, spokenOf } from "../src/features/audio/transcript/spoken-words.ts";
++import { isImeKey } from "../src/lib/ime-key.ts";
+ import { jsxRuntime, open, react as hooks } from "./helpers/component-view.ts";
+ import { loadWithStubs } from "./helpers/module-stubs.ts";
+ 
+@@ -35,6 +36,7 @@ const load = (path: string) =>
+     {
+       react,
+       "react/jsx-runtime": { ...jsxRuntime, jsx, jsxs: jsx },
++      "@/lib/ime-key": { isImeKey },
+       "@/lib/utils": { cn: (...parts: unknown[]) => parts.filter(Boolean).join(" ") },
+       "@/features/library/audio-playback": { playbackSeconds: () => 0 },
+       "@/features/settings": { prefersReducedMotion: () => true },
+diff --git a/studio/frontend/tests/one-press-one-order.test.ts b/studio/frontend/tests/one-press-one-order.test.ts
+index 6a61733926..e174b3ccae 100644
+--- a/studio/frontend/tests/one-press-one-order.test.ts
++++ b/studio/frontend/tests/one-press-one-order.test.ts
+@@ -4,6 +4,7 @@
+ import assert from "node:assert/strict";
+ import test from "node:test";
+ 
++import { isImeKey, watchImeKeys } from "../src/lib/ime-key.ts";
+ import * as clicks from "../src/lib/second-click.ts";
+ import { stopButtonLabel } from "../src/features/images/lib/generation-stop.ts";
+ import { readSrc } from "./helpers/kit.ts";
+@@ -28,7 +29,7 @@ function keyHandler(file: string, marker: string, scope: Record<string, unknown>
+   visit(tree);
+   assert.ok(found, `${file}: no key handler with ${marker}`);
+   const js = ts.transpileModule(`return (${found});`, { compilerOptions: { target: ts.ScriptTarget.ES2022 } }).outputText;
+-  const all = { ...clicks, ...scope };
++  const all = { ...clicks, isImeKey, ...scope };
+   return new Function(...Object.keys(all), js)(...Object.values(all)) as (event: unknown) => void;
+ }
+ 
+@@ -62,7 +63,47 @@ const boxes: [string, string, string, (order: () => void) => Record<string, unkn
+   ["the edit bar", "features/images/edit-bar/image-edit-bar.tsx", "describe()", (order) => ({ describe: order })],
+   ["the mask from words", "features/images/mask-from-text-panel.tsx", "run()", (order) => ({ run: order })],
+ ];
++const page = new EventTarget();
++watchImeKeys(page);
++function happens(type: string, timeStamp: number, more: Record<string, unknown> = {}) {
++  const event = new Event(type);
++  for (const [name, value] of Object.entries({ isComposing: false, ...more, timeStamp })) Object.defineProperty(event, name, { value });
++  page.dispatchEvent(event);
++  return event;
++}
++
+ for (const [name, file, marker, scope] of boxes) {
++  test(`${name}: the Return that confirms a Chinese or Japanese word is no order, the next one is`, () => {
++    let orders = 0;
++    const handler = keyHandler(file, marker, scope(() => (orders += 1)));
++    const enter = (timeStamp: number, keyCode: number, isComposing = false) => {
++      const nativeEvent = happens("keydown", timeStamp, { key: "Enter", keyCode, isComposing });
++      return press(handler, { nativeEvent, keyCode });
++    };
++    // Safari: the word ends before its Return.
++    happens("compositionstart", 10);
++    happens("compositionend", 100);
++    assert.equal(enter(102, 229), false);
++    assert.equal(orders, 0);
++    assert.equal(enter(180, 229), true, "a Return with an idle Pinyin keyboard is 229 as well");
++    assert.equal(orders, 1);
++    // Chrome and Firefox: the Return comes first.
++    happens("compositionstart", 200);
++    assert.equal(enter(300, 229, true), false);
++    happens("compositionend", 302);
++    assert.equal(orders, 1);
++    assert.equal(enter(350, 13), true);
++    assert.equal(orders, 2);
++    // A word confirmed with the space bar or the mouse: nothing to swallow later.
++    happens("compositionstart", 400);
++    happens("compositionend", 500);
++    happens("keydown", 501, { key: " ", keyCode: 229 });
++    assert.equal(enter(600, 13), true);
++    happens("compositionstart", 700);
++    happens("focusout", 710);
++    assert.equal(enter(720, 13), true);
++    assert.equal(orders, 4);
++  });
+   test(`${name}: a held Enter counts once, a new press counts again`, () => {
+     let orders = 0;
+     const handler = keyHandler(file, marker, scope(() => (orders += 1)));
+@@ -123,3 +164,26 @@ test("How many for the next request does not renumber the running one", () => {
+   assert.deepEqual(show(2, 3, { title: () => "Cell D" }, true), ["Cell D", "Stopping…"]);
+   assert.deepEqual(begin(1, stopButtonLabel)(4, 0), [undefined, "Stop"]);
+ });
++
++test("a name is not saved by the Return that confirms a word", () => {
++  for (const [file, marker] of [
++    ["components/media-title.tsx", "finish(null)"],
++    ["features/images/edit-bar/image-edit-layer.tsx", "remove()"],
++    ["features/generation-presets/media-generation-preset-control.tsx", "save()"],
++    ["features/audio/transcript/speaker-name.tsx", "save()"],
++  ]) {
++    let saved = 0;
++    const save = () => ((saved += 1), Promise.resolve());
++    const handler = keyHandler(file, marker, {
++      save, finish: save, remove: save, set: save, pin: { text: "" }, canSave: true,
++    });
++    const enter = (timeStamp: number) =>
++      press(handler, { stopPropagation() {}, nativeEvent: happens("keydown", timeStamp, { key: "Enter", keyCode: 229 }) });
++    happens("compositionstart", 10);
++    happens("compositionend", 100);
++    enter(102);
++    assert.equal(saved, 0, file);
++    enter(200);
++    assert.equal(saved, 1, file);
++  }
++});
