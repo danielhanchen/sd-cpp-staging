@@ -1,0 +1,13 @@
+diff --git a/studio/frontend/tests/chat-page-keeps-input.test.ts b/studio/frontend/tests/chat-page-keeps-input.test.ts
+index c38bd82860..5bf7304953 100644
+--- a/studio/frontend/tests/chat-page-keeps-input.test.ts
++++ b/studio/frontend/tests/chat-page-keeps-input.test.ts
+@@ -182,6 +182,8 @@ function frame(code: string, onUsedChange: (used: boolean) => void) {
+         @/features/settings/stores/settings-dialog-store @hugeicons/core-free-icons @hugeicons/react`.split(/\s+/).map((name) => [name, {}]),
+       ),
+       react: {
++        Component: class {},
++        memo: (component: unknown) => component,
+         useCallback: (fn: unknown) => fn,
+         useMemo: (make: () => unknown) => make(),
+         useState: (value: unknown) => [typeof value === "function" ? value() : value, () => {}],
