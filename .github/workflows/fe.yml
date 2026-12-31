@@ -1,0 +1,25 @@
+name: Studio frontend tests
+on:
+  push:
+    branches: ['cpubench-r47z-fe']
+permissions:
+  contents: read
+jobs:
+  fe:
+    name: fe-${{ matrix.arm }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    strategy: {fail-fast: false, matrix: {arm: [base, r47z]}}
+    steps:
+      - uses: actions/checkout@v4
+        with: {path: h}
+      - uses: actions/setup-node@v4
+        with: {node-version: 24}
+      - run: |
+          set +e
+          mkdir u; cd u; git init -q; git fetch -q --depth 1 https://github.com/unslothai/unsloth ebda577be08cf63f07528f42cf683481c0b8a8fd && git checkout -q FETCH_HEAD || exit 1
+          [ ${{ matrix.arm }} = base ] || { git apply --index ../h/${{ matrix.arm }}.patch || exit 1; }; git diff --cached --stat | tail -1
+          cd studio/frontend; npm ci --no-audit --no-fund > ../npm.log 2>&1 || { tail -30 ../npm.log; exit 1; }
+          npm run typecheck > ../tc.log 2>&1; echo "Z FE ${{ matrix.arm }} typecheck rc $?"; grep -E 'error TS' ../tc.log | head
+          npx eslint $(ls  src/components/assistant-ui/prompt-enhance-menu.tsx src/components/chip-input.tsx src/components/media-title.tsx src/features/audio/audio-page.tsx src/features/audio/simple/clip-details.tsx src/features/audio/simple/popup-list.tsx src/features/audio/story/story-stage.tsx src/features/audio/transcript/speaker-name.tsx src/features/audio/transcript/transcript-words.tsx src/features/browser/browser-panel.tsx src/features/browser/pinned-page-row.tsx src/features/chat/components/deep-research-composer-button.tsx src/features/chat/components/section-name-dialog.tsx src/features/generation-presets/media-generation-preset-control.tsx src/features/images/edit-bar/image-edit-layer.tsx src/features/model-picker/components/saved-run-settings-row.tsx src/features/recipe-studio/components/recipe-studio-header.tsx src/features/settings/components/dictation-dictionary-view.tsx src/lib/ime-key.ts src/lib/second-click.ts tests/one-press-one-order.test.ts  2>/dev/null) > ../l.log 2>&1; echo "Z FE eslint rc $? $(tail -3 ../l.log | tr '\n' ' ')"
+          npm test > ../t.log 2>&1; echo "Z FE ${{ matrix.arm }} tests rc $?"; grep -E '^ℹ (tests|pass|fail) ' ../t.log | sed 's/^/Z FE /'; grep -E '^✖ ' ../t.log | sed 's/ (.*ms)$//' | sort -u | sed 's/^/Z FE /' | cut -c1-200 | head -60; true
