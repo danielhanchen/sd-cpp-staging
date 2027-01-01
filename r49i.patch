@@ -1,0 +1,310 @@
+diff --git a/studio/backend/core/inference/flux3_prompt_upsampler.py b/studio/backend/core/inference/flux3_prompt_upsampler.py
+index 481ed01928..37044b8262 100644
+--- a/studio/backend/core/inference/flux3_prompt_upsampler.py
++++ b/studio/backend/core/inference/flux3_prompt_upsampler.py
+@@ -914,7 +914,13 @@ def status() -> dict:
+         "current_downloaded": current_downloaded,
+         "current_missing_bytes": sum(UPSAMPLER_FILE_SIZES.get(name, 0) for name in missing),
+         "override": overridden,
+-        "memory": memory_status(size, download["downloading"]),
++        "memory": memory_status(
++            size,
++            download["downloading"],
++            projector_bytes = _edit_projector_bytes(
++                mmproj, 0 if model or overridden else UPSAMPLER_FILE_SIZES[UPSAMPLER_MMPROJ_FILE]
++            ),
++        ),
+         "download": download,
+     }
+ 
+@@ -1359,8 +1365,25 @@ def _reading_needs_a_cuda_context() -> bool:
+     return torch is None or (torch.cuda.is_available() and not torch.cuda.is_initialized())
+ 
+ 
+-def memory_status(model_bytes: int, downloading: bool = False) -> dict:
+-    """Whether a start now would fit in free memory; ``fits`` is None when unknown or when something else decides."""
++def _edit_projector_bytes(path: Optional[str], before_download: int) -> int:
++    """0 for a model that is here without its projector: it rewrites an edit from the words alone."""
++    if path is None:
++        return before_download
++    try:
++        return os.path.getsize(path)
++    except OSError:
++        return 0
++
++
++def memory_status(
++    model_bytes: int,
++    downloading: bool = False,
++    *,
++    projector_bytes: int = 0,
++    edit_context: Optional[int] = None,
++) -> dict:
++    """Whether a start now would fit in free memory; ``fits`` is None when unknown or when something else decides.
++    ``edit_needs_free_bytes``: only when a prompt with one picture would be used as typed, as the picture takes more."""
+     from core.inference.stt_sidecar import _training_active
+ 
+     sidecar = get_sidecar()
+@@ -1377,17 +1400,25 @@ def memory_status(model_bytes: int, downloading: bool = False) -> dict:
+             or _reading_needs_a_cuda_context()
+         ):
+             return {"fits": None}
+-        layers, split, free_mib, _device = _plan_start(model_bytes, 0)
++        layers, split, free_mib, device = _plan_start(model_bytes, 0)
+     except Exception:  # noqa: BLE001
+         return {"fits": None}
+     if free_mib is None:
+         return {"fits": None}
+     share = _MOST_GPU_LAYERS / _NUM_LAYERS if torch_free.torch_absent() else 1.0
+-    return {
++    memory = {
+         "fits": not (split and _too_few_layers(layers)),
+         "needs_free_bytes": int(model_bytes * share + _overhead_mib() * (1 << 20)),
+         "free_bytes": int(free_mib) << 20,
+     }
++    if projector_bytes and device == "cuda":
++        overhead = _overhead_mib(edit_context)
++        layers = plan_gpu_layers(free_mib, model_bytes, projector_bytes, overhead_mib = overhead)
++        if layers != 99 and _too_few_layers(layers):
++            memory["edit_needs_free_bytes"] = int(
++                model_bytes * share + projector_bytes + overhead * (1 << 20)
++            )
++    return memory
+ 
+ 
+ def vram_is_tight(
+diff --git a/studio/backend/core/inference/h3_image_prompt_enhancer.py b/studio/backend/core/inference/h3_image_prompt_enhancer.py
+index f58853210d..2c107ea845 100644
+--- a/studio/backend/core/inference/h3_image_prompt_enhancer.py
++++ b/studio/backend/core/inference/h3_image_prompt_enhancer.py
+@@ -477,7 +477,14 @@ def status() -> dict:
+         "current_downloaded": current_downloaded,
+         "current_missing_bytes": sum(ENHANCER_FILE_SIZES.get(name, 0) for name in missing),
+         "override": is_overridden,
+-        "memory": pup.memory_status(size, download["downloading"]),
++        "memory": pup.memory_status(
++            size,
++            download["downloading"],
++            projector_bytes = pup._edit_projector_bytes(
++                mmproj, 0 if model or is_overridden else ENHANCER_FILE_SIZES[ENHANCER_MMPROJ_FILE]
++            ),
++            edit_context = context_tokens_for("", 1),
++        ),
+         "download": download,
+     }
+ 
+diff --git a/studio/backend/tests/test_prompt_enhancer_card_without_torch.py b/studio/backend/tests/test_prompt_enhancer_card_without_torch.py
+index 4c225a035f..0b6d4a1dec 100644
+--- a/studio/backend/tests/test_prompt_enhancer_card_without_torch.py
++++ b/studio/backend/tests/test_prompt_enhancer_card_without_torch.py
+@@ -401,3 +401,42 @@ def test_a_running_download_does_not_read_the_card_every_second(host, monkeypatc
+         monkeypatch.setattr(module, "download_status", lambda: busy)
+         monkeypatch.setattr(pup, "download_status", lambda: {**busy, "downloading": module is pup})
+         assert module.status()["memory"] == {"fits": None}
++
++
++@pytest.mark.parametrize("flux", [True, False], ids = ["flux3", "h3-image"])
++def test_edit_warning_before_download_counts_projector_and_context(host, monkeypatch, flux):
++    from core.inference import h3_image_prompt_enhancer as h3
++
++    module = pup if flux else h3
++    for name in (module.ENV_MODEL_OVERRIDE, module.ENV_MMPROJ_OVERRIDE):
++        monkeypatch.delenv(name, raising = False)
++    monkeypatch.setattr(module, "model_path", lambda: None)
++    monkeypatch.setattr(module, "mmproj_path", lambda: None)
++    host.cards = [(6144, 5120)]
++    status = module.status()
++    memory = status["memory"]
++    assert memory["fits"] is True  # Create: 25 layers, enough without PyTorch.
++    context = None if flux else h3.context_tokens_for("", 1)
++    need = (
++        memory["needs_free_bytes"]
++        + status["mmproj_size_bytes"]
++        + int((pup._overhead_mib(context) - pup._overhead_mib()) * (1 << 20))
++    )
++    assert memory["edit_needs_free_bytes"] == need
++    for free in (need >> 20, (need >> 20) + 1):
++        host.cards = [(6144, free)]
++        layers, split, _, _ = pup._plan_start(
++            status["size_bytes"], status["mmproj_size_bytes"], context
++        )
++        assert ("edit_needs_free_bytes" in module.status()["memory"]) == (
++            split and pup._too_few_layers(layers)
++        )
++    host.cards = [(6144, 5120)]
++    monkeypatch.setenv(pup.ENV_ALLOW_PARTIAL_OFFLOAD, "1")
++    assert "edit_needs_free_bytes" not in module.status()["memory"]
++    monkeypatch.delenv(pup.ENV_ALLOW_PARTIAL_OFFLOAD)
++    assert "edit_needs_free_bytes" in module.status()["memory"]
++    # A model that is here without its projector gets the words alone.
++    monkeypatch.setattr(module, "model_path", lambda: __file__)
++    assert "edit_needs_free_bytes" not in module.status()["memory"]
++    assert not host.argv
+diff --git a/studio/frontend/src/features/images/images-page.tsx b/studio/frontend/src/features/images/images-page.tsx
+index bf6e3ec0b9..d413c47758 100644
+--- a/studio/frontend/src/features/images/images-page.tsx
++++ b/studio/frontend/src/features/images/images-page.tsx
+@@ -7026,7 +7026,7 @@ export function ImagesPage({
+           };
+           if (outcome === "unavailable") {
+             void getPromptUpsamplerStatus(undefined, status?.family)
+-              .then((upsampler) => tell(enhancementNotice(outcome, upsampler)))
++              .then((upsampler) => tell(enhancementNotice(outcome, upsampler, usesInit)))
+               .catch(() => {});
+           } else tell(enhancementNotice(outcome));
+         }
+@@ -9677,6 +9677,7 @@ export function ImagesPage({
+                 {upsamplerCapability.supported && (
+                   <EnhancePromptControls
+                     enabled={enhanceOn}
++                    withImage={workflow !== "create"}
+                     onEnabledChange={changeEnhancePrompt}
+                     modelKey={`${status?.repo_id ?? ""}|${status?.gguf_filename ?? ""}|${loadEpoch}`}
+                     unenhancedRuns={unenhancedRuns}
+diff --git a/studio/frontend/src/features/images/lib/prompt-enhance.ts b/studio/frontend/src/features/images/lib/prompt-enhance.ts
+index bf8f7777ad..dcd62dc108 100644
+--- a/studio/frontend/src/features/images/lib/prompt-enhance.ts
++++ b/studio/frontend/src/features/images/lib/prompt-enhance.ts
+@@ -64,6 +64,8 @@ export interface PromptUpsamplerStatus {
+ export interface PromptUpsamplerMemory {
+   fits: boolean;
+   needs_free_bytes: number;
++  /** Only there when a prompt with one picture would run as typed. */
++  edit_needs_free_bytes?: number;
+   free_bytes: number;
+ }
+ 
+@@ -91,7 +93,13 @@ function parseMemory(raw: unknown): PromptUpsamplerMemory | null {
+   const needs = num(m.needs_free_bytes);
+   const free = num(m.free_bytes);
+   if (typeof m.fits !== "boolean" || needs === null || free === null) return null;
+-  return { fits: m.fits, needs_free_bytes: needs, free_bytes: free };
++  const edit = num(m.edit_needs_free_bytes);
++  return {
++    fits: m.fits,
++    needs_free_bytes: needs,
++    free_bytes: free,
++    ...(edit !== null && edit > free ? { edit_needs_free_bytes: edit } : {}),
++  };
+ }
+ 
+ export function parsePromptUpsamplerStatus(raw: unknown): PromptUpsamplerStatus {
+@@ -133,9 +141,16 @@ export function parsePromptUpsamplerStatus(raw: unknown): PromptUpsamplerStatus
+ 
+ const gb = (bytes: number): string => `${(bytes / 1e9).toFixed(1)} GB`;
+ 
+-export function upsamplerMemoryNote(status: Pick<PromptUpsamplerStatus, "memory">): string | null {
++export function upsamplerMemoryNote(
++  status: Pick<PromptUpsamplerStatus, "memory">,
++  withImage = false,
++): string | null {
+   const memory = status.memory;
+-  if (!memory || memory.fits) return null;
++  if (!memory) return null;
++  if (withImage && memory.edit_needs_free_bytes) {
++    return `With one picture the prompt upsampler needs about ${gb(memory.edit_needs_free_bytes)} of free GPU memory and ${gb(memory.free_bytes)} is free now, so edits run with the prompt as typed.`;
++  }
++  if (memory.fits) return null;
+   return `The prompt upsampler needs about ${gb(memory.needs_free_bytes)} of free GPU memory and ${gb(memory.free_bytes)} is free now, so prompts run as typed.`;
+ }
+ 
+@@ -322,12 +337,13 @@ export function previewSignature(body: PromptUpsamplerPreviewRequest): string {
+ export function enhancementNotice(
+   outcome: string | null | undefined,
+   status?: Pick<PromptUpsamplerStatus, "supported" | "downloaded" | "memory"> | null,
++  withImage = false,
+ ): { title: string; description: string } | null {
+   if (outcome === "unavailable" && status?.supported && status.downloaded && status.memory) {
+     return {
+       title: "Prompt used as typed",
+       description:
+-        upsamplerMemoryNote(status) ??
++        upsamplerMemoryNote(status, withImage) ??
+         "The prompt upsampler could not start beside this model, so the prompt ran unchanged.",
+     };
+   }
+diff --git a/studio/frontend/src/features/images/prompt-enhance-panel.tsx b/studio/frontend/src/features/images/prompt-enhance-panel.tsx
+index 1af1b80ee2..ae437c9e6e 100644
+--- a/studio/frontend/src/features/images/prompt-enhance-panel.tsx
++++ b/studio/frontend/src/features/images/prompt-enhance-panel.tsx
+@@ -87,10 +87,12 @@ function CopyButton({ text, label }: { text: string; label: string }) {
+ 
+ function UpsamplerDownloadNotice({
+   status,
++  withImage,
+   family,
+   onChanged,
+ }: {
+   status: PromptUpsamplerStatus;
++  withImage: boolean;
+   family?: string | null;
+   onChanged: () => void;
+ }) {
+@@ -101,7 +103,7 @@ function UpsamplerDownloadNotice({
+   const fraction = upsamplerDownloadFraction(download);
+   const downloadBytes = upsamplerDownloadBytes(status);
+   const size = downloadBytes > 0 ? formatBytes(downloadBytes) : null;
+-  const memoryNote = status.downloaded ? null : upsamplerMemoryNote(status);
++  const memoryNote = status.downloaded ? null : upsamplerMemoryNote(status, withImage);
+   const start = async () => {
+     setBusy(true);
+     try {
+@@ -189,6 +191,7 @@ function UpsamplerDownloadNotice({
+ 
+ export function EnhancePromptControls({
+   enabled,
++  withImage = false,
+   onEnabledChange,
+   modelKey,
+   unenhancedRuns,
+@@ -198,6 +201,7 @@ export function EnhancePromptControls({
+   onUseCaption,
+ }: {
+   enabled: boolean;
++  withImage?: boolean;
+   /** MiniMax-H3-Image has its own enhancer model, status and download. */
+   family?: string | null;
+   /** A model switch or reload warms the upsampler for it. */
+@@ -281,7 +285,7 @@ export function EnhancePromptControls({
+   };
+ 
+   const needsDownload = enabled && status !== null && upsamplerNeedsDownload(status);
+-  const memoryNote = enabled && status?.supported && status.downloaded ? upsamplerMemoryNote(status) : null;
++  const memoryNote = enabled && status?.supported && status.downloaded ? upsamplerMemoryNote(status, withImage) : null;
+   const canPreview = status === null || status.downloaded;
+   const stale = preview !== null && preview.signature !== previewSignature(previewRequest());
+ 
+@@ -309,7 +313,7 @@ export function EnhancePromptControls({
+         </div>
+       </div>
+       {needsDownload && status ? (
+-        <UpsamplerDownloadNotice status={status} family={family} onChanged={refresh} />
++        <UpsamplerDownloadNotice status={status} withImage={withImage} family={family} onChanged={refresh} />
+       ) : null}
+       {memoryNote ? (
+         <p data-testid="prompt-upsampler-memory" className="text-ui-12 leading-snug text-muted-foreground">
+diff --git a/studio/frontend/tests/image-prompt-enhance.test.ts b/studio/frontend/tests/image-prompt-enhance.test.ts
+index 60dbb2594f..3a09c7b772 100644
+--- a/studio/frontend/tests/image-prompt-enhance.test.ts
++++ b/studio/frontend/tests/image-prompt-enhance.test.ts
+@@ -330,3 +330,20 @@ test("viewer pins need the complete instruction even with prompt enhancement off
+   assert.deepEqual(enhanceRestoreFor(viewer), { prompt: image.enhanced_prompt, enhance: false });
+   assert.deepEqual(enhanceRestoreFor(image), { prompt: image.prompt, enhance: false });
+ });
++
++test("a picture can make Generate skip enhancement even when Create fits", () => {
++  const memory = {
++    fits: true,
++    needs_free_bytes: 5_011_442_600,
++    edit_needs_free_bytes: 5_929_608_584,
++    free_bytes: 5_368_709_120,
++  };
++  const fresh = parsePromptUpsamplerStatus({ supported: true, memory });
++  assert.equal(upsamplerNeedsDownload(fresh), true);
++  assert.equal(upsamplerMemoryNote(fresh), null);
++  const note = upsamplerMemoryNote(fresh, true);
++  assert.match(note ?? "", /needs about 5[.]9 GB of free GPU memory and 5[.]4 GB is free/);
++  assert.equal(enhancementNotice("unavailable", { ...fresh, downloaded: true }, true)?.description, note);
++  const old = parsePromptUpsamplerStatus({ memory: { ...memory, edit_needs_free_bytes: undefined } });
++  assert.equal(upsamplerMemoryNote(old, true), null);
++});

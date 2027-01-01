@@ -1,0 +1,405 @@
+diff --git a/studio/backend/core/inference/media_offers.py b/studio/backend/core/inference/media_offers.py
+index 063f9bee2c..48e6faad2b 100644
+--- a/studio/backend/core/inference/media_offers.py
++++ b/studio/backend/core/inference/media_offers.py
+@@ -258,8 +258,13 @@ def _full_is_refused(model: _Model, target: Any) -> bool:
+ def _full_cannot_load(model: _Model, target: Any) -> bool:
+     if not model.video:
+         return False
+-    from .video import h3_fp16_host_shortfall
+-    return h3_fp16_host_shortfall(model.family, target, model_kind = "pipeline") is not None
++    from .video import h3_fp16_host_shortfall, ltx25_fp16_host_shortfall
++
++    fam, kind = model.family, "pipeline"
++    return (
++        h3_fp16_host_shortfall(fam, target, model_kind = kind) is not None
++        or ltx25_fp16_host_shortfall(fam, target, model_kind = kind, base = model.base) is not None
++    )
+ 
+ 
+ def _on_a_vulkan_card(model: _Model) -> bool:
+@@ -423,11 +428,11 @@ def _gguf_suits_the_ram(model: _Model, target: Any, auto: Optional[str]) -> bool
+         from .diffusion_minimax_h3_image import ram_refusal
+         if ram_refusal(target) is not None:
+             return True
++    if name == "minimax-h3":
++        from .video import _h3_host_shortfall
++        return _h3_host_shortfall(model.family, target, whole_pc = True) is not None
+     if getattr(target, "backend", None) != "cuda":
+         return False
+-    if name == "minimax-h3":
+-        from .video_minimax_h3 import H3_RELEASED_LOAD_HOST_GB, h3_host_total_bytes
+-        return h3_host_total_bytes() / 1e9 + 0.5 < H3_RELEASED_LOAD_HOST_GB
+     if not memory._host_ram_capacity_mib() or _empty_card(target).is_unified:
+         return False
+     first = _first_denoiser_mib(model, target, auto)
+diff --git a/studio/backend/core/inference/video.py b/studio/backend/core/inference/video.py
+index a8f941be63..ea0fa96a71 100644
+--- a/studio/backend/core/inference/video.py
++++ b/studio/backend/core/inference/video.py
+@@ -956,22 +956,38 @@ def _h3_refuse_host_short_load(
+         if shortfall is not None:
+             logger.error("video.h3_card: refusing load: %s", shortfall)
+             raise RuntimeError(shortfall)
+-        shortfall = _h3_preload_host_shortfall(target)
+-        if shortfall is None:
+-            shortfall = _h3_large_pc_shortfall(fam, target, **request)
+-        else:
+-            if _h3_unified_pool_holds_whole_set(fam, target, **request):
+-                shortfall = _h3_preload_host_shortfall(target, whole_set_resident = True)
+-            elif (released_gb := _h3_load_released_gb(fam, target, **request)) is not None:
+-                from .gpu_residency import outgoing_server_host_bytes
+-                shortfall = _h3_preload_host_shortfall(
+-                    target, released_gb = released_gb, outgoing_bytes = outgoing_server_host_bytes()
+-                )
++        shortfall = _h3_host_shortfall(fam, target, **request)
+     if shortfall is not None:
+         logger.error("video.h3_host_ram: refusing load: %s", shortfall)
+         raise RuntimeError(shortfall)
+ 
+ 
++def _h3_host_shortfall(
++    fam: Any,
++    target: Any,
++    *,
++    whole_pc: bool = False,
++    **request: Any,
++) -> Optional[str]:
++    """``whole_pc``: with all the RAM and the whole card free, as the offers ask. The load counts what is free now."""
++    shortfall = _h3_preload_host_shortfall(target, whole_pc = whole_pc)
++    if shortfall is None:
++        return None if whole_pc else _h3_large_pc_shortfall(fam, target, **request)
++    if _h3_unified_pool_holds_whole_set(fam, target, **request):
++        return _h3_preload_host_shortfall(target, whole_set_resident = True, whole_pc = whole_pc)
++    released_gb = _h3_load_released_gb(fam, target, whole_pc = whole_pc, **request)
++    if released_gb is None:
++        return shortfall
++    from .gpu_residency import outgoing_server_host_bytes
++
++    return _h3_preload_host_shortfall(
++        target,
++        released_gb = released_gb,
++        outgoing_bytes = 0 if whole_pc else outgoing_server_host_bytes(),
++        whole_pc = whole_pc,
++    )
++
++
+ def assert_video_precision_available(
+     fam: Any,
+     *,
+@@ -2074,7 +2090,13 @@ def _h3_default_clip_release_gb(
+     return released(fam.ui_default_resolution) / 1e9
+ 
+ 
+-def _h3_load_released_gb(fam: Any, target: Any, **request: Any) -> Optional[float]:
++def _h3_load_released_gb(
++    fam: Any,
++    target: Any,
++    *,
++    whole_pc: bool = False,
++    **request: Any,
++) -> Optional[float]:
+     """Released GB sized on the card's total: the model loaded now is evicted first."""
+     try:
+         if not _h3_released_floor_applies(target.torch_device):
+@@ -2085,6 +2107,8 @@ def _h3_load_released_gb(fam: Any, target: Any, **request: Any) -> Optional[floa
+         card_gb = _h3_streamed_load_card_gb(fam, target, **request)
+         if card_gb is None:
+             return None
++        if whole_pc:
++            return _h3_kept_at_load_gb(card_gb)
+         # Other programs stay on the card; a desktop's share is taken off later.
+         staying_gb = (staying_programs_mib() << 20) / 1e9 - H3_RELEASED_CARD_OTHER_GB
+         if staying_gb <= 0:
+diff --git a/studio/backend/core/inference/video_minimax_h3.py b/studio/backend/core/inference/video_minimax_h3.py
+index f6596dae85..0af1d27c2c 100644
+--- a/studio/backend/core/inference/video_minimax_h3.py
++++ b/studio/backend/core/inference/video_minimax_h3.py
+@@ -724,9 +724,11 @@ def h3_diffusers_preload_host_shortfall(
+     adapter_gb: float = 0.0,
+     outgoing_bytes: int = 0,
+     large_pc_small_plan: Optional[bool] = None,
++    whole_pc: bool = False,
+ ) -> Optional[str]:
+     """With released_gb only free RAM counts: so small a host is killed if others hold the rest.
+-    ``large_pc_small_plan``: the plan by which a PC of 40 GB or more is judged; None: its total is enough."""
++    ``large_pc_small_plan``: the plan by which a PC of 40 GB or more is judged; None: its total is enough.
++    ``whole_pc``: with all of its RAM free."""
+     environ = os.environ if env is None else env
+     if str(environ.get(H3_PRELOAD_HOST_RAM_ENV, "1")).strip().lower() in (
+         "0",
+@@ -739,7 +741,7 @@ def h3_diffusers_preload_host_shortfall(
+         resident_floor = h3_whole_set_host_ram_gb() if whole_set_resident else None
+         floor_gb = h3_diffusers_min_host_ram_gb() if resident_floor is None else resident_floor
+         total_gb = h3_host_total_bytes() / 1_000_000_000
+-        capacity_gb = h3_host_capacity_bytes() / 1_000_000_000
++        capacity_gb = total_gb if whole_pc else h3_host_capacity_bytes() / 1_000_000_000
+     except Exception:  # noqa: BLE001 - a probe must never refuse a load it cannot size
+         return None
+     large = max(total_gb, capacity_gb) + 0.5 >= floor_gb
+@@ -777,10 +779,11 @@ def h3_diffusers_preload_host_shortfall(
+         if resident_floor is None
+         else "the load builds its video decoder there before moving it to the GPU"
+     )
++    # The advice reads the cards and the engine, and a question about the whole PC shows no text.
++    advice = "" if whole_pc else h3_gguf_host_advice(h3_gguf_host_room_bytes())
+     return (
+         f"MiniMax-H3 needs about {floor_gb:.0f} GB of system RAM to render at any resolution ({why}); this "
+-        f"machine has {total_gb:.1f} GB in total, so it was not downloaded or loaded."
+-        + h3_gguf_host_advice(h3_gguf_host_room_bytes())
++        f"machine has {total_gb:.1f} GB in total, so it was not downloaded or loaded.{advice}"
+     )
+ 
+ 
+diff --git a/studio/backend/tests/test_media_offers.py b/studio/backend/tests/test_media_offers.py
+index 674980b099..14c938e21d 100644
+--- a/studio/backend/tests/test_media_offers.py
++++ b/studio/backend/tests/test_media_offers.py
+@@ -5,6 +5,7 @@
+ 
+ import ast
+ import dataclasses
++import platform
+ import re
+ import types
+ from pathlib import Path
+@@ -69,7 +70,7 @@ def h3_plans(monkeypatch):
+ 
+     def answer(image, clip):
+         monkeypatch.setattr(diffusion_minimax_h3_image, "planned_dit_scheme", lambda *_a: image)
+-        monkeypatch.setattr(video, "_h3_load_schemes", lambda *_a: ("int8", clip))
++        monkeypatch.setattr(video, "_h3_load_schemes", lambda *_a, **_k: ("int8", clip))
+ 
+     answer("int8", "int8")
+     return answer
+@@ -145,9 +146,25 @@ def test_wan_5b_follows_what_the_size_of_the_card_makes_auto_fetch(card, gib, or
+ 
+ 
+ @pytest.fixture
+-def pc(monkeypatch, card):
+-    """The offers of an RTX card of so many GB in a PC with so much RAM."""
++def system(monkeypatch):
++    """The system that both MiniMax-H3 rules read, without changing it for the rest of the test run."""
++    from utils.paths import path_utils
++
++    def of(name):
++        shown = types.SimpleNamespace(**vars(platform))
++        shown.system = lambda: "Linux" if name == "WSL2" else name
++        monkeypatch.setattr(video, "platform", shown)
++        monkeypatch.setattr(video_minimax_h3, "platform", shown)
++        monkeypatch.setattr(path_utils, "_is_wsl", lambda: name == "WSL2")
++
++    return of
++
++
++@pytest.fixture
++def pc(monkeypatch, card, system):
++    """The offers of an RTX card of so many GB in a PC with so much RAM, on Linux if the test names no system."""
+     monkeypatch.setattr(diffusion, "sdpa_subquadratic_confirmed", lambda *_a: True)
++    system("Linux")
+ 
+     def of(
+         gib,
+@@ -212,9 +229,84 @@ def test_converted_weights_that_stay_on_the_card_need_no_ram_to_stream_from(pc):
+     assert model in _in_8_bits(_target("cuda"))
+ 
+ 
+-def test_h3_leads_with_the_gguf_where_its_int8_load_refuses_the_ram(pc):
+-    assert pc(12, 24)["minimaxai/minimax-h3"][0] == GGUF
+-    assert pc(12, 32)["minimaxai/minimax-h3"][0] == FAST
++H3 = "minimaxai/minimax-h3"
++
++
++def _h3_load_refuses(monkeypatch, target):
++    """The load's own answer on a PC where nothing else runs."""
++    total = video_minimax_h3.h3_host_total_bytes()
++    monkeypatch.setattr(video_minimax_h3, "h3_host_capacity_bytes", lambda *_a: total)
++    monkeypatch.setattr(video, "resolve_diffusion_device_target", lambda *_a, **_k: target)
++    try:
++        video._h3_refuse_host_short_load(
++            video_families.detect_video_family(H3), None, model_kind = "pipeline"
++        )
++    except RuntimeError as exc:
++        assert "of system RAM" in str(exc)
++        return True
++    return False
++
++
++@pytest.mark.parametrize(
++    "name, cards_that_load_with_32_gb",
++    [("Linux", {8, 12, 16, 24, 32}), ("WSL2", {24, 32}), ("Windows", set())],
++)
++def test_h3_leads_with_the_gguf_where_its_int8_load_refuses_the_ram(
++    pc, monkeypatch, system, name, cards_that_load_with_32_gb
++):
++    system(name)
++    for ram_gib in (16, 24, 32, 48, 64):
++        for gib in (6, 8, 12, 16, 24, 32):
++            order = pc(gib, ram_gib)[H3]
++            loads = ram_gib > 32 or (ram_gib == 32 and gib in cards_that_load_with_32_gb)
++            assert order == ([FAST, GGUF, FULL] if loads else [GGUF, FAST, FULL]), (gib, ram_gib)
++            assert _h3_load_refuses(monkeypatch, _target("cuda")) is not loads, (gib, ram_gib)
++
++
++@pytest.mark.parametrize(
++    "name, arch, gib, ram_gib, loads",
++    [
++        ("Linux", "gfx1102", 8, 16, False),
++        ("Linux", "gfx1200", 8, 32, False),
++        ("Linux", "gfx1200", 16, 24, False),
++        ("Linux", "gfx1200", 16, 32, True),
++        ("Linux", "gfx1100", 24, 32, False),
++        ("Linux", "gfx1100", 24, 48, True),
++        ("Windows", "gfx1201", 16, 32, False),
++        ("Windows", "gfx1201", 16, 48, True),
++        # A chip that shares the RAM and holds the whole model there.
++        ("Linux", "gfx1151", 48, 64, True),
++    ],
++)
++def test_h3_on_a_radeon_leads_with_what_its_load_accepts(
++    pc, monkeypatch, system, name, arch, gib, ram_gib, loads
++):
++    system(name)
++    pc(gib, ram_gib)
++    kind = "unified_memory" if arch == "gfx1151" else "discrete_vram"
++    memory = diffusion_memory.DeviceMemory("rocm", "cuda", kind, 1024, gib * 1024)
++    props = types.SimpleNamespace(total_memory = gib << 30, gcnArchName = f"{arch}:xnack-")
++    monkeypatch.setattr(torch.cuda, "get_device_properties", lambda *_a: props)
++    monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
++    monkeypatch.setattr(diffusion_memory, "_torch_is_rocm", lambda *_a: True)
++    monkeypatch.setattr(diffusion_memory, "snapshot_device_memory", lambda _t: memory)
++    target = _target("rocm")
++    first = _offers(target)[H3][0][0]
++    assert first == (FAST if loads else GGUF)
++    assert _h3_load_refuses(monkeypatch, target) is not loads
++
++
++def test_the_h3_order_does_not_follow_what_other_programs_hold(pc, monkeypatch):
++    def unread(*_a, **_k):
++        raise AssertionError(
++            "an offer shows no advice, so it must not read the cards and the engine"
++        )
++
++    monkeypatch.setattr(video_minimax_h3, "h3_gguf_host_advice", unread)
++    monkeypatch.setattr(video_minimax_h3, "h3_host_capacity_bytes", lambda *_a: 4 << 30)
++    monkeypatch.setattr(diffusion_memory, "staying_programs_mib", lambda: 14 * 1024)
++    assert pc(16, 32)[H3][0] == FAST
++    assert pc(16, 24)[H3][0] == GGUF
+ 
+ 
+ @pytest.mark.parametrize("locks_part", [True, False])
+@@ -314,6 +406,7 @@ def test_a_radeon_follows_what_auto_runs_on_it(monkeypatch, h3_plans):
+         tq, "rdna_auto_w8a8_reason", lambda _t, fam: "row" if fam in measured else None
+     )
+     h3_plans("int8", None)
++    monkeypatch.setattr(video_minimax_h3, "h3_host_total_bytes", lambda: 64 << 30)
+     offers = _offers(_target("rocm"))
+     assert offers["qwen/qwen-image-2.1"] == ([FAST, GGUF, FULL], False)
+     assert offers["qwen/qwen-image"] == ([FULL, GGUF], False)
+@@ -366,6 +459,18 @@ def test_h3_without_bf16_leads_with_what_fits_the_ram(card, h3_plans, monkeypatc
+     assert card((7, 5), torch.float16)["minimaxai/minimax-h3"] == (order, False)
+ 
+ 
++@pytest.mark.parametrize("ram_gib", [16, 32, 48, 64, 256])
++def test_ltx_25_without_bf16_leads_with_what_its_load_accepts(pc, card, ram_gib):
++    pc(12, ram_gib)
++    target = _target("cuda", torch.float16)
++    offers = card((7, 5), torch.float16, 12)
++    for model in ("lightricks/ltx-2.5", "lightricks/ltx-2.5-diffusers"):
++        fam = video_families.detect_video_family(model)
++        refused = video.ltx25_fp16_host_shortfall(fam, target, model_kind = "pipeline", base = model)
++        assert offers[model][0][0] == (GGUF if refused else FULL), model
++        assert (refused is None) is (ram_gib == 256), model
++
++
+ @pytest.mark.parametrize(
+     "vulkan, renders, needs_card", [(True, True, False), (True, False, True), (False, True, True)]
+ )
+diff --git a/studio/frontend/src/features/model-picker/components/model-selector/model-catalog.ts b/studio/frontend/src/features/model-picker/components/model-selector/model-catalog.ts
+index 6aab8258e5..a36dac99ab 100644
+--- a/studio/frontend/src/features/model-picker/components/model-selector/model-catalog.ts
++++ b/studio/frontend/src/features/model-picker/components/model-selector/model-catalog.ts
+@@ -1262,7 +1262,10 @@ export function videoRecommendedTierFor(
+   if (!hostIsAccelerated(host)) return undefined;
+   return (row) => {
+     const hit = artifactForRepoId(row.id, catalog);
+-    if (row.isGguf || hit?.artifact.format === "gguf") return "trail";
++    const isGguf = row.isGguf || hit?.artifact.format === "gguf";
++    // The PC cannot load the other builds, or only slowly.
++    if (hit && offersInGroup(mediaOffers, hit.group, hit.artifact.repoId)?.offers[0] === "gguf") return isGguf ? "lead" : undefined;
++    if (isGguf) return "trail";
+     return hit && curatedPerfSuffix(hit, host, denseQuantSchemes, undefined, mediaOffers)?.startsWith("Fast")
+       ? "lead"
+       : undefined;
+diff --git a/studio/frontend/tests/video-recommended-order.test.ts b/studio/frontend/tests/video-recommended-order.test.ts
+index 81cb06d8cf..7960067844 100644
+--- a/studio/frontend/tests/video-recommended-order.test.ts
++++ b/studio/frontend/tests/video-recommended-order.test.ts
+@@ -4,6 +4,7 @@
+ import assert from "node:assert/strict";
+ import test from "node:test";
+ 
++import { type MediaOffers, normalizeMediaOffers } from "../src/lib/media-offers.ts";
+ import type { HostClass } from "../src/features/model-picker/components/model-selector/host-artifact-policy.ts";
+ import {
+   AUDIO_CATALOG,
+@@ -13,6 +14,7 @@ import {
+   catalogToModelOptions,
+   curatedRowLabelFor,
+   groupForRepoId,
++  rowsInOfferOrder,
+   videoRecommendedTierFor,
+ } from "../src/features/model-picker/components/model-selector/model-catalog.ts";
+ import { orderRecommendedRows } from "../src/features/model-picker/components/model-selector/recommended-fit.ts";
+@@ -29,6 +31,7 @@ function recommended(
+   schemes: readonly string[],
+   listing: readonly string[],
+   tiers = true,
++  offers: MediaOffers | null = null,
+ ): string[] {
+   const seeds: Row[] = catalogToModelOptions(catalog, host, schemes).map((m) => ({
+     id: m.id,
+@@ -36,7 +39,7 @@ function recommended(
+   }));
+   const results: Row[] = listing.map((id) => ({ id, isGguf: /-gguf$/i.test(id) }));
+   return orderRecommendedRows({
+-    seeds,
++    seeds: rowsInOfferOrder(seeds, catalog, offers),
+     results,
+     keep: () => true,
+     deviceFiltered: false,
+@@ -46,7 +49,7 @@ function recommended(
+     pinnedTogether: catalog
+       .filter((g) => g.pinToTop && g.pinRowsTogether)
+       .map((g) => g.canonicalId.toLowerCase()),
+-    tierOf: tiers ? videoRecommendedTierFor(catalog, host, schemes) : undefined,
++    tierOf: tiers ? videoRecommendedTierFor(catalog, host, schemes, offers) : undefined,
+   }).map((r) => r.id);
+ }
+ 
+@@ -78,6 +81,25 @@ test("video on an accelerated host without dense quant: the Fast H3 row leads, G
+   assert.ok(out.slice(0, firstSlow).every((n) => !n?.includes("(Slow)")));
+ });
+ 
++test("the GGUF leads the list where this PC cannot load the Fast FP8 build of its model", () => {
++  const h3 = ["minimaxai/minimax-h3", "unsloth/minimax-h3-gguf"];
++  const ltx = ["lightricks/ltx-2.5-diffusers", "unsloth/ltx-2.5-gguf"];
++  const list = (first: string[]) =>
++    recommended(VIDEO_CATALOG, "dense-quant", FP8, VIDEO_LISTING, true, normalizeMediaOffers([
++      { offers: first, models: h3 },
++      { offers: ["fast_fp8", "gguf", "full"], models: ltx },
++    ]));
++  const small = list(["gguf", "fast_fp8", "full"]);
++  assert.deepEqual(small.slice(0, 2), ["unsloth/MiniMax-H3-GGUF", "Lightricks/LTX-2.5-Diffusers"]);
++  assert.ok(small.includes("MiniMaxAI/MiniMax-H3"), "still listed");
++  assert.deepEqual(small.slice(-2), ["unsloth/LTX-2.5-GGUF", "unsloth/LTX-2.3-GGUF"]);
++  assert.equal(list(["gguf"])[0], "unsloth/MiniMax-H3-GGUF");
++  assert.deepEqual(
++    list(["fast_fp8", "gguf", "full"]),
++    recommended(VIDEO_CATALOG, "dense-quant", FP8, VIDEO_LISTING),
++  );
++});
++
+ test("a video GGUF this card runs fast loses its label and keeps its place", () => {
+   const ids = recommended(VIDEO_CATALOG, "dense-quant", FP8, VIDEO_LISTING);
+   const rows = { "unsloth/ltx-2.5-gguf": false, "unsloth/ltx-2.3-gguf": false };
