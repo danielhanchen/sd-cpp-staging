@@ -1,0 +1,421 @@
+diff --git a/.github/workflows/unsloth-sd-prebuilt.yml b/.github/workflows/unsloth-sd-prebuilt.yml
+index ec29b56..33c8f6f 100644
+--- a/.github/workflows/unsloth-sd-prebuilt.yml
++++ b/.github/workflows/unsloth-sd-prebuilt.yml
+@@ -290,6 +290,9 @@ jobs:
+           g++ -std=c++17 -DGGML_MAX_NAME=64 -Isrc -Iggml/include scripts/unsloth/test-tensor-name.cpp src/core/tensor_name.cpp -o "${RUNNER_TEMP}/test-tensor-name"
+           "${RUNNER_TEMP}/test-tensor-name"
+           rm -f "${RUNNER_TEMP:?}/test-tensor-name"
++          g++ -std=c++17 -fsanitize=address,undefined -Isrc -Iggml/include scripts/unsloth/test-lockable-memory.cpp src/core/lockable_memory.cpp -o "${RUNNER_TEMP}/test-lockable-memory"
++          "${RUNNER_TEMP}/test-lockable-memory"
++          rm -f "${RUNNER_TEMP:?}/test-lockable-memory"
+           COMMIT="$(git rev-parse HEAD)"
+           SRC_ARTIFACT="sd-source-${TAG}"
+           if [ "$EXISTS" != "true" ] || [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index b12d996..be0cc9c 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -388,7 +388,8 @@ if (SD_CUDA)
+     find_package(CUDAToolkit REQUIRED)
+     # Keep the driver stub on downstream link lines when no driver is installed.
+     target_link_libraries(${SD_LIB} PUBLIC CUDA::cuda_driver)
+-    set_property(SOURCE src/core/ggml_extend_backend.cpp APPEND PROPERTY COMPILE_DEFINITIONS SD_USE_CUDA)
++    set_property(SOURCE src/core/ggml_extend_backend.cpp src/core/lockable_memory.cpp APPEND PROPERTY COMPILE_DEFINITIONS SD_USE_CUDA)
++    target_link_libraries(${SD_LIB} PRIVATE CUDA::cudart)
+     if (NOT SD_USE_UPSTREAM_GGML)
+         # Some kernels of ggml-patches exist in src/core/cuda too; an installed or unpatched ggml lacks the patches.
+         if (SD_USE_SYSTEM_GGML OR NOT EXISTS "${SD_GGML_SOURCE_DIR}/src/ggml-cuda/norm-channel.cu")
+diff --git a/scripts/unsloth/test-lockable-memory.cpp b/scripts/unsloth/test-lockable-memory.cpp
+new file mode 100644
+index 0000000..161f9d4
+--- /dev/null
++++ b/scripts/unsloth/test-lockable-memory.cpp
+@@ -0,0 +1,55 @@
++// SDLockableMemory with a stand-in for the driver: pages are locked only when asked, once, with their contents, and
++// are unlocked before they are given back; a refused lock leaves usable memory. No model, no GPU.
++#include <cstdio>
++#include <cstring>
++
++#include "core/lockable_memory.h"
++
++static int locks = 0, unlocks = 0, refuse = 0, failures = 0;
++static unsigned char seen      = 0;
++static const void* last_locked = nullptr;
++static int lock(void* data, size_t size) {
++    ++locks;
++    seen        = static_cast<unsigned char*>(data)[size - 1];
++    last_locked = data;
++    return refuse;
++}
++static int unlock(void* data) {
++    ++unlocks;
++    // Given back too early, this read would crash.
++    return data == last_locked && static_cast<unsigned char*>(data)[0] == 7 ? 0 : 1;
++}
++static void check(bool ok, const char* what) {
++    printf("%s  %s\n", ok ? "PASS" : "FAIL", what);
++    failures += !ok;
++}
++
++int main() {
++    const SDLockableMemory::Api api = {lock, unlock};
++    const size_t size               = (5 << 20) + 123;
++    {
++        auto memory = SDLockableMemory::create(api, size);
++        check(memory != nullptr && locks == 0 && !memory->locked(), "new memory is not locked");
++        memset(memory->data(), 7, size);
++        check(memory->lock() && locks == 1 && seen == 7, "locked after the fill, contents in place");
++        check(memory->lock() && locks == 1, "a second lock does nothing");
++        check(unlocks == 0, "still locked while in use");
++    }
++    check(unlocks == 1, "unlocked before it is given back");
++    {
++        auto memory = SDLockableMemory::create(api, size);
++        memset(memory->data(), 7, size);
++    }
++    check(locks == 1 && unlocks == 1, "a load that stops before the lock unlocks nothing");
++    refuse = 1;
++    {
++        auto memory = SDLockableMemory::create(api, size);
++        memset(memory->data(), 7, size);
++        check(!memory->lock() && !memory->locked(), "a refused lock is reported");
++        check(static_cast<unsigned char*>(memory->data())[size - 1] == 7, "and leaves the contents");
++    }
++    check(locks == 2 && unlocks == 1, "what was not locked is not unlocked");
++    check(SDLockableMemory::create(api, 0) == nullptr, "no memory of size 0");
++    check(SDLockableMemory::create(nullptr, size) == nullptr, "without CUDA's host buffer type: its own allocation");
++    return failures != 0;
++}
+diff --git a/src/core/lockable_memory.cpp b/src/core/lockable_memory.cpp
+new file mode 100644
+index 0000000..55679b3
+--- /dev/null
++++ b/src/core/lockable_memory.cpp
+@@ -0,0 +1,120 @@
++#include "core/lockable_memory.h"
++
++#include <cstdlib>
++#include <cstring>
++
++#if defined(_WIN32)
++#ifndef NOMINMAX
++#define NOMINMAX
++#endif
++#include <windows.h>
++#else
++#include <sys/mman.h>
++#endif
++
++#ifdef SD_USE_CUDA
++#include <cuda_runtime.h>
++
++#include "core/util.h"
++#endif
++
++static void* map_pages(size_t size) {
++#if defined(_WIN32)
++    return VirtualAlloc(nullptr, size, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
++#else
++    void* data = mmap(nullptr, size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
++    if (data == MAP_FAILED) {
++        return nullptr;
++    }
++#if defined(__linux__)
++    // Searching fragmented RAM for 2 MiB pages made the fill three times slower. A forked child must not turn locked
++    // pages into copies.
++    madvise(data, size, MADV_NOHUGEPAGE);
++    madvise(data, size, MADV_DONTFORK);
++#endif
++    return data;
++#endif
++}
++
++static void unmap_pages(void* data, size_t size) {
++#if defined(_WIN32)
++    (void)size;
++    VirtualFree(data, 0, MEM_RELEASE);
++#else
++    munmap(data, size);
++#endif
++}
++
++std::unique_ptr<SDLockableMemory> SDLockableMemory::create(const Api& api, size_t size) {
++    if (size == 0 || api.lock == nullptr || api.unlock == nullptr) {
++        return nullptr;
++    }
++    void* data = map_pages(size);
++    if (data == nullptr) {
++        return nullptr;
++    }
++    return std::unique_ptr<SDLockableMemory>(new SDLockableMemory(api, data, size));
++}
++
++SDLockableMemory::~SDLockableMemory() {
++    if (locked_) {
++        api_.unlock(data_);
++    }
++    unmap_pages(data_, size_);
++}
++
++bool SDLockableMemory::lock() {
++    if (!locked_) {
++        locked_ = api_.lock(data_, size_) == 0;
++    }
++    return locked_;
++}
++
++#ifdef SD_USE_CUDA
++static int cuda_lock(void* data, size_t size) {
++    // Not read only: a LoRA may be written back into the weights.
++    const cudaError_t error = cudaHostRegister(data, size, cudaHostRegisterPortable);
++    if (error != cudaSuccess) {
++        (void)cudaGetLastError();
++    }
++    return static_cast<int>(error);
++}
++
++static int cuda_unlock(void* data) {
++    const cudaError_t error = cudaHostUnregister(data);
++    if (error != cudaSuccess) {
++        (void)cudaGetLastError();
++    }
++    return static_cast<int>(error);
++}
++
++static bool env_flag(const char* name, bool unset) {
++    const char* value = std::getenv(name);
++    return value == nullptr ? unset : std::atoi(value) != 0;
++}
++#endif
++
++std::unique_ptr<SDLockableMemory> SDLockableMemory::create(ggml_backend_buffer_type_t type, size_t size) {
++#ifdef SD_USE_CUDA
++    if (type == nullptr || size < MIN_BYTES || std::strcmp(ggml_backend_buft_name(type), "CUDA_Host") != 0) {
++        return nullptr;
++    }
++    static const Api api      = {cuda_lock, cuda_unlock};
++    static const bool enabled = [] {
++        if (!env_flag("SD_CUDA_LOCK_AFTER_READ", true) || env_flag("GGML_CUDA_NO_PINNED", false)) {
++            return false;
++        }
++        auto probe = create(api, 64 * 1024);
++        if (probe != nullptr && probe->lock()) {
++            return true;
++        }
++        LOG_INFO("weights in RAM: this driver cannot lock filled memory, locking it before the read");
++        return false;
++    }();
++    return enabled ? create(api, size) : nullptr;
++#else
++    (void)type;
++    (void)size;
++    return nullptr;
++#endif
++}
+diff --git a/src/core/lockable_memory.h b/src/core/lockable_memory.h
+new file mode 100644
+index 0000000..83599a6
+--- /dev/null
++++ b/src/core/lockable_memory.h
+@@ -0,0 +1,44 @@
++#ifndef __SD_CORE_LOCKABLE_MEMORY_H__
++#define __SD_CORE_LOCKABLE_MEMORY_H__
++
++#include <cstddef>
++#include <memory>
++
++#include "ggml-backend.h"
++
++// RAM for weights that an NVIDIA card copies from. cudaMallocHost locks every page on one thread before a reader can
++// start (0.47 s per GiB on a Ryzen 5900X). These pages are ordinary until their readers have filled them, on all their
++// threads, and are locked afterwards (0.06 s per GiB).
++class SDLockableMemory {
++public:
++    struct Api {
++        int (*lock)(void* data, size_t size);
++        int (*unlock)(void* data);
++    };
++    static constexpr size_t MIN_BYTES = 32ULL * 1024ULL * 1024ULL;
++
++    // nullptr: use the buffer type itself (not CUDA's host buffer, a small piece, SD_CUDA_LOCK_AFTER_READ=0, or memory
++    // of our own cannot be locked here).
++    static std::unique_ptr<SDLockableMemory> create(ggml_backend_buffer_type_t type, size_t size);
++    static std::unique_ptr<SDLockableMemory> create(const Api& api, size_t size);
++    ~SDLockableMemory();
++    SDLockableMemory(const SDLockableMemory&)            = delete;
++    SDLockableMemory& operator=(const SDLockableMemory&) = delete;
++
++    // Call once the contents are there. False: the memory stays usable, copies to the card are slower.
++    bool lock();
++    bool locked() const { return locked_; }
++    void* data() const { return data_; }
++    size_t size() const { return size_; }
++
++private:
++    SDLockableMemory(const Api& api, void* data, size_t size)
++        : api_(api), data_(data), size_(size) {}
++
++    Api api_;
++    void* data_  = nullptr;
++    size_t size_ = 0;
++    bool locked_ = false;
++};
++
++#endif  // __SD_CORE_LOCKABLE_MEMORY_H__
+diff --git a/src/model_manager.cpp b/src/model_manager.cpp
+index bdf1b78..538d2ae 100644
+--- a/src/model_manager.cpp
++++ b/src/model_manager.cpp
+@@ -498,6 +498,9 @@ bool ModelManager::load_tensors_to_params_backend(const std::vector<TensorState*
+         }
+         return false;
+     }
++    if (!lock_params_storage_blocks(created_storage_blocks)) {
++        warn_params_not_locked();
++    }
+     struct PrepareStats {
+         size_t bytes   = 0;
+         size_t tensors = 0;
+@@ -990,7 +993,10 @@ bool ModelManager::alloc_params_buffers(const std::vector<TensorState*>& states,
+                 return true;
+             }
+ 
+-            ggml_backend_buffer_t buffer = ggml_backend_buft_alloc_buffer(params_buft, chunk_size);
++            auto lockable_memory         = SDLockableMemory::create(params_buft, chunk_size);
++            ggml_backend_buffer_t buffer = lockable_memory != nullptr
++                                               ? ggml_backend_cpu_buffer_from_ptr(lockable_memory->data(), chunk_size)
++                                               : ggml_backend_buft_alloc_buffer(params_buft, chunk_size);
+             if (buffer == nullptr) {
+                 LOG_ERROR("model manager alloc params backend buffer failed, size = %.2fMB",
+                           chunk_size / (1024.0 * 1024.0));
+@@ -1026,6 +1032,7 @@ bool ModelManager::alloc_params_buffers(const std::vector<TensorState*>& states,
+ 
+             auto block              = std::make_unique<ParamsStorageBlock>();
+             block->buffer           = buffer;
++            block->lockable_memory  = std::move(lockable_memory);
+             block->states           = chunk;
+             ParamsStorageBlock* raw = block.get();
+             params_storage_blocks_.push_back(std::move(block));
+@@ -1351,6 +1358,23 @@ void ModelManager::release_compute_staging_blocks(bool force,
+     }
+ }
+ 
++bool ModelManager::lock_params_storage_blocks(const std::vector<ParamsStorageBlock*>& blocks) {
++    bool ok = true;
++    for (ParamsStorageBlock* block : blocks) {
++        if (block != nullptr && block->lockable_memory != nullptr) {
++            ok = block->lockable_memory->lock() && ok;
++        }
++    }
++    return ok;
++}
++
++void ModelManager::warn_params_not_locked() {
++    if (!warned_params_not_locked_) {
++        warned_params_not_locked_ = true;
++        LOG_WARN("weights in RAM could not be locked for the graphics card; copying them there takes longer");
++    }
++}
++
+ void ModelManager::free_params_storage_block(ParamsStorageBlock& block) {
+     // The file read thread may still be writing into this buffer; the caller owns the blocks.
+     finish_file_reads(&block.states, false, true);
+@@ -1359,6 +1383,7 @@ void ModelManager::free_params_storage_block(ParamsStorageBlock& block) {
+         ggml_backend_buffer_free(block.buffer);
+         block.buffer = nullptr;
+     }
++    block.lockable_memory.reset();
+     block.mmap_tensor_stores.clear();
+ 
+     for (TensorState* state : block.states) {
+diff --git a/src/model_manager.h b/src/model_manager.h
+index e70e634..54223cb 100644
+--- a/src/model_manager.h
++++ b/src/model_manager.h
+@@ -1,6 +1,7 @@
+ #ifndef __MODEL_MANAGER_H__
+ #define __MODEL_MANAGER_H__
+ 
++#include <atomic>
+ #include <cstdint>
+ #include <list>
+ #include <map>
+@@ -14,6 +15,7 @@
+ 
+ #include "core/device_release_credit.h"
+ #include "core/file_read_queue.h"
++#include "core/lockable_memory.h"
+ #include "device_residency_manager.h"
+ #include "model_component.h"
+ #include "model_loader.h"
+@@ -65,6 +67,8 @@ private:
+ 
+     struct ParamsStorageBlock {
+         ggml_backend_buffer_t buffer = nullptr;
++        // The memory of buffer when it is locked for the card after the read.
++        std::unique_ptr<SDLockableMemory> lockable_memory;
+         std::vector<MmapTensorStore> mmap_tensor_stores;
+         std::vector<TensorState*> states;
+     };
+@@ -89,6 +93,7 @@ private:
+         std::vector<TensorState*> states;
+         std::vector<ParamsStorageBlock*> storage_blocks;
+         size_t bytes = 0;
++        std::atomic<bool> lock_failed{false};
+         sd::weights::FileReadQueue::Ticket ticket;
+     };
+ 
+@@ -124,7 +129,8 @@ private:
+     std::unique_ptr<sd::weights::FileReadQueue> file_read_queue_;
+     std::map<std::pair<uintptr_t, ggml_backend_t>, RuntimeResidency> runtime_residencies_;
+     std::unordered_set<uintptr_t> runtime_owners_;
+-    bool warned_split_lora_skip_ = false;
++    bool warned_split_lora_skip_   = false;
++    bool warned_params_not_locked_ = false;
+     std::set<std::string> common_ignore_tensors_;
+     std::vector<LoraSpec> loras_;
+     std::set<ModelLoader::FileId> lora_sources_;
+@@ -190,6 +196,8 @@ private:
+     void release_params_storage_blocks(bool force                                            = false,
+                                        const std::unordered_set<TensorState*>* target_states = nullptr);
+     void free_compute_staging_block(ComputeStagingBlock& block);
++    static bool lock_params_storage_blocks(const std::vector<ParamsStorageBlock*>& blocks);
++    void warn_params_not_locked();
+     void free_params_storage_block(ParamsStorageBlock& block);
+     void erase_params_storage_block(ParamsStorageBlock* block);
+     void reset_lora_applied_params();
+diff --git a/src/model_manager_prefetch.cpp b/src/model_manager_prefetch.cpp
+index 2237331..0b05392 100644
+--- a/src/model_manager_prefetch.cpp
++++ b/src/model_manager_prefetch.cpp
+@@ -426,6 +426,9 @@ bool ModelManager::finish_file_reads(const std::vector<TensorState*>* states, bo
+             LOG_WARN("model manager background weight read failed");
+         }
+         job->ticket.reset();
++        if (read && job->lock_failed) {
++            warn_params_not_locked();
++        }
+         for (TensorState* state : job->states) {
+             file_read_states_.erase(state);
+             if (read && state != nullptr) {
+@@ -556,10 +559,17 @@ WeightReadResult ModelManager::schedule_param_reads(const std::vector<ggml_tenso
+     if (file_read_queue_ == nullptr) {
+         file_read_queue_ = std::make_unique<sd::weights::FileReadQueue>();
+     }
+-    std::vector<TensorState*> read_states = raw->states;
++    std::vector<TensorState*> read_states        = raw->states;
++    std::vector<ParamsStorageBlock*> read_blocks = raw->storage_blocks;
+     // No logging on the worker: a log callback may dispatch to the thread waiting on this read.
+     try {
+-        raw->ticket = file_read_queue_->enqueue([this, read_states]() { return load_tensors(read_states, false); });
++        raw->ticket = file_read_queue_->enqueue([this, raw, read_states, read_blocks]() {
++            if (!load_tensors(read_states, false)) {
++                return false;
++            }
++            raw->lock_failed = !lock_params_storage_blocks(read_blocks);
++            return true;
++        });
+     } catch (const std::system_error& e) {
+         LOG_WARN("model manager cannot start the background read thread: %s", e.what());
+         return WeightReadResult::Full;
