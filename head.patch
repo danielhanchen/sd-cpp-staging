@@ -28,10 +28,10 @@ index b12d996..be0cc9c 100644
          if (SD_USE_SYSTEM_GGML OR NOT EXISTS "${SD_GGML_SOURCE_DIR}/src/ggml-cuda/norm-channel.cu")
 diff --git a/scripts/unsloth/test-lockable-memory.cpp b/scripts/unsloth/test-lockable-memory.cpp
 new file mode 100644
-index 0000000..161f9d4
+index 0000000..f5c81f1
 --- /dev/null
 +++ b/scripts/unsloth/test-lockable-memory.cpp
-@@ -0,0 +1,55 @@
+@@ -0,0 +1,59 @@
 +// SDLockableMemory with a stand-in for the driver: pages are locked only when asked, once, with their contents, and
 +// are unlocked before they are given back; a refused lock leaves usable memory. No model, no GPU.
 +#include <cstdio>
@@ -42,8 +42,11 @@ index 0000000..161f9d4
 +static int locks = 0, unlocks = 0, refuse = 0, failures = 0;
 +static unsigned char seen      = 0;
 +static const void* last_locked = nullptr;
-+static int lock(void* data, size_t size) {
++static int locked_on           = -1;
++
++static int lock(void* data, size_t size, int device) {
 +    ++locks;
++    locked_on   = device;
 +    seen        = static_cast<unsigned char*>(data)[size - 1];
 +    last_locked = data;
 +    return refuse;
@@ -59,13 +62,14 @@ index 0000000..161f9d4
 +}
 +
 +int main() {
-+    const SDLockableMemory::Api api = {lock, unlock};
++    const SDLockableMemory::Api api = {lock, unlock, 1};
 +    const size_t size               = (5 << 20) + 123;
 +    {
 +        auto memory = SDLockableMemory::create(api, size);
 +        check(memory != nullptr && locks == 0 && !memory->locked(), "new memory is not locked");
 +        memset(memory->data(), 7, size);
 +        check(memory->lock() && locks == 1 && seen == 7, "locked after the fill, contents in place");
++        check(locked_on == 1, "locked for the card that was current when the memory was made");
 +        check(memory->lock() && locks == 1, "a second lock does nothing");
 +        check(unlocks == 0, "still locked while in use");
 +    }
@@ -89,10 +93,10 @@ index 0000000..161f9d4
 +}
 diff --git a/src/core/lockable_memory.cpp b/src/core/lockable_memory.cpp
 new file mode 100644
-index 0000000..55679b3
+index 0000000..3ce9772
 --- /dev/null
 +++ b/src/core/lockable_memory.cpp
-@@ -0,0 +1,120 @@
+@@ -0,0 +1,133 @@
 +#include "core/lockable_memory.h"
 +
 +#include <cstdlib>
@@ -160,15 +164,24 @@ index 0000000..55679b3
 +
 +bool SDLockableMemory::lock() {
 +    if (!locked_) {
-+        locked_ = api_.lock(data_, size_) == 0;
++        locked_ = api_.lock(data_, size_, api_.device) == 0;
 +    }
 +    return locked_;
 +}
 +
 +#ifdef SD_USE_CUDA
-+static int cuda_lock(void* data, size_t size) {
-+    // Not read only: a LoRA may be written back into the weights.
-+    const cudaError_t error = cudaHostRegister(data, size, cudaHostRegisterPortable);
++static int cuda_lock(void* data, size_t size, int device) {
++    // A read thread starts on card 0: a lock from there would take VRAM on a card that is not in use. No switch back:
++    // cudaSetDevice sets a card up, which takes that VRAM too.
++    int current       = device;
++    cudaError_t error = cudaGetDevice(&current);
++    if (error == cudaSuccess && current != device) {
++        error = cudaSetDevice(device);
++    }
++    if (error == cudaSuccess) {
++        // Not read only: a LoRA may be written back into the weights.
++        error = cudaHostRegister(data, size, cudaHostRegisterPortable);
++    }
 +    if (error != cudaSuccess) {
 +        (void)cudaGetLastError();
 +    }
@@ -194,8 +207,12 @@ index 0000000..55679b3
 +    if (type == nullptr || size < MIN_BYTES || std::strcmp(ggml_backend_buft_name(type), "CUDA_Host") != 0) {
 +        return nullptr;
 +    }
-+    static const Api api      = {cuda_lock, cuda_unlock};
-+    static const bool enabled = [] {
++    Api api = {cuda_lock, cuda_unlock};
++    if (cudaGetDevice(&api.device) != cudaSuccess) {
++        (void)cudaGetLastError();
++        return nullptr;
++    }
++    static const bool enabled = [&api] {
 +        if (!env_flag("SD_CUDA_LOCK_AFTER_READ", true) || env_flag("GGML_CUDA_NO_PINNED", false)) {
 +            return false;
 +        }
@@ -215,10 +232,10 @@ index 0000000..55679b3
 +}
 diff --git a/src/core/lockable_memory.h b/src/core/lockable_memory.h
 new file mode 100644
-index 0000000..83599a6
+index 0000000..0b74d0e
 --- /dev/null
 +++ b/src/core/lockable_memory.h
-@@ -0,0 +1,44 @@
+@@ -0,0 +1,45 @@
 +#ifndef __SD_CORE_LOCKABLE_MEMORY_H__
 +#define __SD_CORE_LOCKABLE_MEMORY_H__
 +
@@ -233,8 +250,9 @@ index 0000000..83599a6
 +class SDLockableMemory {
 +public:
 +    struct Api {
-+        int (*lock)(void* data, size_t size);
++        int (*lock)(void* data, size_t size, int device);
 +        int (*unlock)(void* data);
++        int device = 0;
 +    };
 +    static constexpr size_t MIN_BYTES = 32ULL * 1024ULL * 1024ULL;
 +

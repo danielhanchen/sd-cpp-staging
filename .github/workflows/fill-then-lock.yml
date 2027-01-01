@@ -1,12 +1,12 @@
 name: Weights in RAM, filled and then locked
-on: { push: { branches: [cuda-fill-then-lock-1] } }
+on: { push: { branches: [cuda-fill-then-lock-2] } }
 permissions: { contents: write }
 env: { SHA: ad9b11e9a7913174d93e136d687da4f47d4d6453, TAG: fill-then-lock-1 }
 jobs:
   linux:
     runs-on: ubuntu-22.04
     timeout-minutes: 240
-    strategy: { fail-fast: false, matrix: { arm: [head, base] } }
+    strategy: { fail-fast: false, matrix: { arm: [head2] } }
     steps:
       - uses: actions/checkout@v4
         with: { path: h }
@@ -16,7 +16,7 @@ jobs:
           git clone -q https://github.com/unslothai/stable-diffusion.cpp src; cd src; git checkout -q $SHA; git submodule update -q --init --recursive --depth 1 ggml thirdparty
           [ ${{ matrix.arm }} = base ] || git apply ../h/head.patch
           for p in scripts/unsloth/ggml-patches/*.patch; do git -C ggml apply "../$p"; done
-          if [ ${{ matrix.arm }} = head ]; then g++ -std=c++17 -Wall -fsanitize=address,undefined -Isrc -Iggml/include scripts/unsloth/test-lockable-memory.cpp src/core/lockable_memory.cpp -o t && ./t && rm t; fi
+          if [ ${{ matrix.arm }} != base ]; then g++ -std=c++17 -Wall -fsanitize=address,undefined -Isrc -Iggml/include scripts/unsloth/test-lockable-memory.cpp src/core/lockable_memory.cpp -o t && ./t && rm t; fi
       - uses: ./src/.github/actions/setup-cuda
         with: { version: "13.3" }
       - name: Build
@@ -61,13 +61,13 @@ jobs:
           cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_CXX_FLAGS='/bigobj' -DSD_BUILD_EXAMPLES=ON -DSD_SERVER_BUILD_FRONTEND=OFF -DSD_WEBP=OFF -DSD_WEBM=OFF -DGGML_NATIVE=OFF "-DGIT_EXE=" "-DSDCPP_BUILD_VERSION=$env:TAG" "-DSDCPP_BUILD_COMMIT=$env:SHA" -DSD_CUDA=ON -DSD_BUILD_SHARED_LIBS=ON -DSD_BUILD_SHARED_GGML_LIB=ON -DBUILD_SHARED_LIBS=ON -DCMAKE_CUDA_ARCHITECTURES='120-real'
           if ($LASTEXITCODE) { exit 1 }
           cmake --build build --config Release -j 4 --target sd-cli sd-server; if ($LASTEXITCODE) { exit 1 }
-          Get-ChildItem build/bin | Format-Table Name, Length; tar.exe -czf windows_head.tar.gz -C build/bin .; exit 0
+          Get-ChildItem build/bin | Format-Table Name, Length; tar.exe -czf windows_head2.tar.gz -C build/bin .; exit 0
       - name: Publish as a throw-away prerelease
         shell: bash
         env: { GH_TOKEN: '${{ github.token }}' }
         run: |
           gh release view $TAG -R $GITHUB_REPOSITORY >/dev/null 2>&1 || gh release create $TAG -R $GITHUB_REPOSITORY --prerelease --title "test builds" --notes "throw-away test builds" || true
-          gh release upload $TAG src/windows_head.tar.gz -R $GITHUB_REPOSITORY --clobber
+          gh release upload $TAG src/windows_head2.tar.gz -R $GITHUB_REPOSITORY --clobber
   mac:
     runs-on: macos-15
     timeout-minutes: 20
