@@ -1,0 +1,1223 @@
+diff --git a/studio/backend/core/inference/diffusion.py b/studio/backend/core/inference/diffusion.py
+index a7c2505f7c3..585f47483ba 100644
+--- a/studio/backend/core/inference/diffusion.py
++++ b/studio/backend/core/inference/diffusion.py
+@@ -272,6 +272,8 @@ from .diffusion_flux3 import (
+ )
+ from .diffusion_flux3 import REFERENCE_AREA as FLUX3_REFERENCE_AREA
+ from .diffusion_flux3 import reference_matches as flux3_reference_matches
++from .diffusion_flux3_redraw import DEFAULT_STRENGTH
++from .diffusion_flux3_redraw import reference_pixels as redraw_reference_pixels
+ from .diffusion_small_host import (
+     INT8_DENOISER_NAMES,
+     MAPPED_DENOISER_PREFIX,
+@@ -4572,8 +4574,12 @@ def _guard_condition_pixels(
+     ref_resolution: Optional[int],
+     extra_sizes: Optional[Sequence[tuple]] = None,
+     source_and_output: Optional[tuple] = None,
++    source_pixels: Optional[int] = None,
+ ) -> int:
++    """``source_pixels``: what a redraw shows of its source as a reference (0 = nothing)."""
+     weight = getattr(fam, "condition_pixel_weight", 1.0)
++    if source_pixels is not None:
++        return int(source_pixels * weight)
+     extra = max(0, int(extra_images or 0))
+     if (
+         extra_sizes is not None
+@@ -4675,7 +4681,10 @@ def _flux3_guard_denoise_mib(
+     batch: int,
+     prompt_bytes: int = 0,
+     source_size: Optional[tuple] = None,
++    source_pixels: Optional[int] = None,
+ ) -> Optional[int]:
++    if source_pixels == 0:
++        return None
+     if not is_flux3_family(fam) or not has_source or getattr(state, "kind", None) == "gguf":
+         return None
+     quant = str(getattr(state, "transformer_quant", None) or "").lower()
+@@ -4696,7 +4705,7 @@ def _flux3_guard_denoise_mib(
+         rocm = is_rocm_torch(torch)
+     except Exception:  # noqa: BLE001 - unknown device keeps the flat estimate
+         return None
+-    photo_pixels = _flux3_photo_area(source_size and (source_size, width, height))
++    photo_pixels = source_pixels or _flux3_photo_area(source_size and (source_size, width, height))
+     denoise = flux3_conditioned_denoise_mib(
+         width = width,
+         height = height,
+@@ -21561,6 +21570,8 @@ class DiffusionBackend:
+         return _no_recast_pipeline_class(pipe_cls).from_pipe(pipe, **extra)
+ 
+     def _workflow_pipe(self, state: _LoadState, class_name: Optional[str], workflow: str) -> Any:
++        if getattr(state.family, "redraws_itself", False):
++            return state.pipe
+         if not class_name:
+             raise ValueError(
+                 f"{workflow} is not supported for the '{state.family.name}' model family."
+@@ -23272,7 +23283,16 @@ class DiffusionBackend:
+                     raise ValueError(
+                         "upscale_model applies only to the Upscale workflow (init_image + upscale > 1)."
+                     )
+-                elif getattr(fam, "reference", False) and init_image is not None:
++                elif (
++                    getattr(fam, "reference", False)
++                    and init_image is not None
++                    # A strength asks for Transform; references have none.
++                    and not (
++                        strength is not None
++                        and not reference_images
++                        and getattr(fam, "redraws_itself", False)
++                    )
++                ):
+                     workflow = "reference"
+                     conditioned = True
+                 elif init_image is not None:
+@@ -23283,6 +23303,9 @@ class DiffusionBackend:
+                     )
+                 else:
+                     workflow = "txt2img"
++                redrawing = workflow in DEFAULT_STRENGTH and getattr(fam, "redraws_itself", False)
++                if redrawing and strength is None:
++                    strength = DEFAULT_STRENGTH[workflow]
+                 ref_resolution = None
+                 if conditioned:
+                     images_in = decode_condition_images(
+@@ -23524,6 +23547,10 @@ class DiffusionBackend:
+                             )
+                     if strength is not None and "strength" in call_params:
+                         kwargs["strength"] = strength
++                    if redrawing and workflow == "upscale":
++                        kwargs["upscaling"] = True
++                    if redrawing and workflow == "inpaint" and extending:
++                        kwargs["extending"] = True
+                     if _hires_pass is not None and _hires_pass.latent_from is not None:
+                         # Latent upscaler: the SDXL img2img pipe takes 4-channel latents as the image.
+                         kwargs["image"] = diffusion_hires.upscale_latents(
+@@ -23776,6 +23803,12 @@ class DiffusionBackend:
+                                 guard_kv_mib,
+                                 1 + len(ref_extra),
+                             )
++
++                    def _source_pixels(w: int, h: int) -> Optional[int]:
++                        if not redrawing:
++                            return None
++                        return redraw_reference_pixels(w, h, extending)
++
+                     ref_sizes = [tuple(im.size) for im in ref_extra]
+                     guard_condition_pixels = _guard_condition_pixels(
+                         fam,
+@@ -23784,6 +23817,7 @@ class DiffusionBackend:
+                         ref_resolution,
+                         ref_sizes,
+                         (init_pil.size, width, height) if init_pil is not None else None,
++                        _source_pixels(guard_width, guard_height),
+                     )
+                     guard_condition_pixels += _kontext_photo_pixels(
+                         fam, init_pil is not None, guard_width, guard_height
+@@ -23907,6 +23941,7 @@ class DiffusionBackend:
+                                 (len(str(p).encode("utf-8")) for p, _ in jobs), default = 0
+                             ),
+                             source_size = init_pil.size if init_pil is not None else None,
++                            source_pixels = _source_pixels(w, h),
+                         )
+ 
+                     guard_flux3_denoise = _flux3_denoise_mib(guard_batch)
+@@ -23942,6 +23977,7 @@ class DiffusionBackend:
+                             detail or ref_resolution,
+                             ref_sizes[:fewer],
+                             (init_pil.size, w, h) if init_pil is not None else None,
++                            _source_pixels(w, h),
+                         )
+                         if guard_condition_pixels == len(ref_extra) * EDIT_EXTRA_IMAGE_AREA:
+                             pixels = fewer * EDIT_EXTRA_IMAGE_AREA
+@@ -26659,7 +26695,8 @@ class DiffusionBackend:
+             "supports_negative_prompt": state.family.uses_negative_prompt,
+             "supports_inpaint_only_masked": inpaint_class_accepts_padding_mask_crop(
+                 getattr(state.family, "inpaint_pipeline_class", None)
+-            ),
++            )
++            or getattr(state.family, "redraws_itself", False),
+             "negative_prompt_min_guidance": _negative_prompt_guidance_threshold(state.family),
+             "default_negative_prompt": _default_negative_prompt(state),
+             "default_negative_prompt_workflows": list(
+@@ -26855,7 +26892,7 @@ def _hires_status(fam: DiffusionFamily) -> dict[str, Any]:
+         "hires_unavailable_reason": diffusion_hires.unavailable_reason(fam)
+         if hires is None
+         else None,
+-        "upscale_models": models if getattr(fam, "img2img_pipeline_class", None) else [],
++        "upscale_models": models if "upscale" in _family_workflows(fam) else [],
+     }
+ 
+ 
+@@ -26912,10 +26949,11 @@ def _family_workflows(fam: DiffusionFamily) -> list[str]:
+         workflows.append("reference")
+     if getattr(fam, "unified_edit", False) or getattr(fam, "reference_edit", False):
+         workflows.append("edit")
+-    if getattr(fam, "img2img_pipeline_class", None):
++    redraws_itself = getattr(fam, "redraws_itself", False)
++    if redraws_itself or getattr(fam, "img2img_pipeline_class", None):
+         workflows.append("img2img")
+         workflows.append("upscale")
+-    if getattr(fam, "inpaint_pipeline_class", None):
++    if redraws_itself or getattr(fam, "inpaint_pipeline_class", None):
+         workflows.append("inpaint")
+         if getattr(fam, "inpaint_preserves_size", True):
+             workflows.append("outpaint")
+@@ -26930,9 +26968,21 @@ def possible_workflows(repo_id: str) -> Optional[list[str]]:
+     if getattr(fam, "sd_cpp_init_image", False):
+         redraws = ("img2img", "upscale", "inpaint", "outpaint")
+         workflows += [w for w in redraws if w not in workflows]
++    elif getattr(fam, "redraws_itself", False) and _only_native_engine():
++        workflows = [w for w in workflows if w in _MAIN_PIPE_WORKFLOWS]
+     return workflows
+ 
+ 
++def _only_native_engine() -> bool:
++    from .diffusion_engine_router import (
++        ENGINE_SD_CPP,
++        env_forced_engine,
++        host_runs_gguf_native_only,
++    )
++    from .torch_free import torch_absent
++    return env_forced_engine() == ENGINE_SD_CPP or torch_absent() or host_runs_gguf_native_only()
++
++
+ def _resolve_base_repo(
+     repo_id: str,
+     base_repo: Optional[str],
+diff --git a/studio/backend/core/inference/diffusion_engine_router.py b/studio/backend/core/inference/diffusion_engine_router.py
+index 7c2b4e848c2..6aa07f37b1f 100644
+--- a/studio/backend/core/inference/diffusion_engine_router.py
++++ b/studio/backend/core/inference/diffusion_engine_router.py
+@@ -1621,6 +1621,15 @@ def engine_choice_status(status: dict[str, Any]) -> dict[str, Any]:
+     if native_eligible:
+         # Only when eligible: on an idle poll this would import torch for every open chat page.
+         out["gguf_diffusers_allowed"] = not host_runs_gguf_native_only()
++        if (
++            runs_native
++            and out["gguf_diffusers_allowed"]
++            and out["engine_forced"] != ENGINE_SD_CPP
++            and not torch_absent()
++        ):
++            from .diffusion import _family_workflows
++            have = status.get("workflows") or ()
++            out["workflows_on_other_engine"] = [w for w in _family_workflows(fam) if w not in have]
+     if status.get("loaded") and status.get("engine"):
+         resolved = dict(status.get("resolved") or {})
+         resolved["engine"] = _engine_resolved(status.get("engine"))
+diff --git a/studio/backend/core/inference/diffusion_families.py b/studio/backend/core/inference/diffusion_families.py
+index e7b1e563cdd..34acb0709c6 100644
+--- a/studio/backend/core/inference/diffusion_families.py
++++ b/studio/backend/core/inference/diffusion_families.py
+@@ -136,6 +136,8 @@ class DiffusionFamily:
+     single_file_loadable: bool = True
+     img2img_pipeline_class: Optional[str] = None
+     inpaint_pipeline_class: Optional[str] = None
++    # Studio's own Transform, Inpaint, Extend and Upscale on the loaded pipeline; diffusers has no class for them.
++    redraws_itself: bool = False
+     controlnet_pipeline_class: Optional[str] = None
+     controlnet_model_class: Optional[str] = None
+     # False for FLUX.2, which scales >1MP inputs to ~1MP, so it cannot drive outpaint.
+@@ -683,6 +685,7 @@ _FAMILIES: tuple[DiffusionFamily, ...] = (
+         batched_forward = True,
+         reference = True,
+         reference_edit = True,
++        redraws_itself = True,
+         max_condition_images = 10,
+         dimension_multiple = 16,
+         condition_pixel_weight = 0.11,
+@@ -746,6 +749,7 @@ _FAMILIES: tuple[DiffusionFamily, ...] = (
+         batched_forward = True,
+         reference = True,
+         reference_edit = True,
++        redraws_itself = True,
+         max_condition_images = 10,
+         dimension_multiple = 16,
+         condition_pixel_weight = 0.11,
+diff --git a/studio/backend/core/inference/diffusion_flux3.py b/studio/backend/core/inference/diffusion_flux3.py
+index 67d92a20d0a..61c5a7ff11d 100644
+--- a/studio/backend/core/inference/diffusion_flux3.py
++++ b/studio/backend/core/inference/diffusion_flux3.py
+@@ -14,6 +14,7 @@ from typing import Any, Callable, Optional
+ from loggers import get_logger
+ 
+ from . import diffusion_cond_blocks as cond_blocks
++from .diffusion_flux3_redraw import Flux3Redraw, bridge_schedule, redraw_scope
+ from .stop_pacing import StopRequested, quiet_modular_stop
+ 
+ logger = get_logger(__name__)
+@@ -756,6 +757,7 @@ class _Flux3KleinPipelineMixin:
+             _bridge_text_step(self, self._modular)
+             _bridge_reference_preprocess(self._modular)
+             _bridge_reference_encode(self._modular)
++            bridge_schedule(self._modular)
+         mp = self._modular
+         updates = {}
+         for name in ("transformer", "vae", "text_encoder", "tokenizer", "scheduler"):
+@@ -848,10 +850,32 @@ class _Flux3KleinPipelineMixin:
+         callback_on_step_end_tensor_inputs = ("latents",),
+         guidance_stop: Optional[float] = None,
+         row_images: Optional[list] = None,
++        strength: Optional[float] = None,
++        mask_image = None,
++        padding_mask_crop: Optional[int] = None,
++        upscaling: bool = False,
++        extending: bool = False,
+     ):
+-        """``row_images``: per-image references, instead of shared ``image``."""
++        """``row_images``: per-image references, instead of shared ``image``. With ``strength``, ``image`` is
++        the picture to redraw (inside ``mask_image``, when given), not a reference."""
+         self._interrupt = False
+         mp = self.modular_pipeline()
++        redraw = None
++        if strength is not None:
++            redraw = Flux3Redraw(
++                image,
++                strength = strength,
++                mask = mask_image,
++                upscaling = upscaling,
++                extending = extending,
++                padding = padding_mask_crop,
++            )
++            if not bridge_schedule(mp):
++                raise RuntimeError(
++                    "this diffusers build's FLUX.3 blocks cannot start from a picture"
++                )
++            image = redraw.reference()
++            width, height = redraw.image.size
+         if row_images is not None and image is not None:
+             raise ValueError(
+                 "Pass either image (shared references) or row_images (per image), not both."
+@@ -863,6 +887,8 @@ class _Flux3KleinPipelineMixin:
+         prompts = prompt if isinstance(prompt, (list, tuple)) else [prompt]
+         if any(not isinstance(p, str) for p in prompts):
+             raise ValueError("FLUX.3 takes a text prompt (str) per image.")
++        if redraw is not None:
++            prompts = redraw.prompts(prompts)
+         generators = generator if isinstance(generator, (list, tuple)) else None
+         negatives = list(negative_prompt) if isinstance(negative_prompt, (list, tuple)) else None
+         if len(prompts) > 1 or generators is not None:
+@@ -913,7 +939,8 @@ class _Flux3KleinPipelineMixin:
+                 kwargs["generator"] = one_generator
+             if image is not None:
+                 refs = list(image) if isinstance(image, (list, tuple)) else [image]
+-                refs = prepare_references(refs, width, height)
++                if redraw is None:
++                    refs = prepare_references(refs, width, height)
+                 kwargs["image"] = refs if len(refs) > 1 else refs[0]
+             elif row_refs is not None and row_refs[call_index]:
+                 refs = row_refs[call_index]
+@@ -959,7 +986,9 @@ class _Flux3KleinPipelineMixin:
+                         callback_on_step_end,
+                         num_inference_steps = int(num_inference_steps),
+                         first_call = first,
++                        redraw = redraw,
+                     ),
++                    redraw_scope(redraw),
+                 ):
+                     return mp(**kwargs, output = "images")
+             finally:
+@@ -1053,6 +1082,8 @@ class _Flux3KleinPipelineMixin:
+             images = []
+         finally:
+             close_reference_scope(reference_scope)
++        if redraw is not None:
++            images = redraw.finish(images)
+         if not return_dict:
+             return (images,)
+         return Flux3PipelineOutput(images = images)
+@@ -1120,7 +1151,13 @@ class _Flux3KleinPipelineMixin:
+         return list(keyed.values()), encoded, text_args
+ 
+     def _step_hooks(
+-        self, mp, callback: Optional[Callable], *, num_inference_steps: int, first_call: bool
++        self,
++        mp,
++        callback: Optional[Callable],
++        *,
++        num_inference_steps: int,
++        first_call: bool,
++        redraw: Any = None,
+     ):
+         """Opens the progress bar at the first denoiser forward: the denoise-phase hook watches it."""
+         import contextlib
+@@ -1136,6 +1173,8 @@ class _Flux3KleinPipelineMixin:
+ 
+             def _step(*args, **kwargs):
+                 result = original_step(*args, **kwargs)
++                if redraw is not None:
++                    result = redraw.after_step(scheduler, result)
+                 i = counter["i"]
+                 counter["i"] += 1
+                 if callback is not None:
+diff --git a/studio/backend/core/inference/diffusion_flux3_redraw.py b/studio/backend/core/inference/diffusion_flux3_redraw.py
+new file mode 100644
+index 00000000000..5229a2ef2f3
+--- /dev/null
++++ b/studio/backend/core/inference/diffusion_flux3_redraw.py
+@@ -0,0 +1,219 @@
++# SPDX-License-Identifier: AGPL-3.0-only
++# Copyright 2026-present the Unsloth AI Inc. team. All rights reserved. See /studio/LICENSE.AGPL-3.0
++
++"""Transform, Inpaint, Extend and Upscale for FLUX.3: diffusers' blocks draw only from noise and references."""
++
++from __future__ import annotations
++
++import contextvars
++from typing import Any, Optional
++
++from .diffusion_hires import RULE_FLOW, steps_run, upscale_schedule
++
++DEFAULT_STRENGTH = {"img2img": 0.75, "inpaint": 0.8, "upscale": 0.35}
++
++# The page fills the new area with the stretched border; the user's words describe the scene, not this.
++EXTEND_TASK = (
++    "Replace the streaks at the edges with a natural continuation of the scene, as if the camera had "
++    "seen more of it. "
++)
++
++# One latent token is 16 x 16 pixels.
++TOKEN = 16
++
++_REDRAW = contextvars.ContextVar("unsloth_flux3_redraw", default = None)
++
++
++def mask_tokens(mask: Any) -> Any:
++    """(h, w) of 0 / 1: a token is redrawn when any pixel of it is marked, so thin strokes survive."""
++    import numpy as np
++
++    pixels = np.asarray(mask.convert("L"))
++    marked = pixels >= 128
++    if not marked.any():
++        # A blur can push a small mark below half everywhere.
++        marked = pixels > 0
++    h, w = pixels.shape[0] // TOKEN, pixels.shape[1] // TOKEN
++    cells = marked[: h * TOKEN, : w * TOKEN].reshape(h, TOKEN, w, TOKEN)
++    return cells.any(axis = (1, 3)).astype(np.float32)
++
++
++def extend_reference_size(width: int, height: int) -> tuple[int, int]:
++    """Half the sides: at full size the model copies the stretched border more often, and takes twice as long."""
++    return tuple(max(64, round(side / 2 / TOKEN) * TOKEN) for side in (width, height))
++
++
++def reference_pixels(width: int, height: int, extending: bool) -> int:
++    """What a redraw adds to the denoiser's sequence, for the memory guard."""
++    w, h = extend_reference_size(width, height) if extending else (0, 0)
++    return w * h
++
++
++class Flux3Redraw:
++    """One picture entering the model's own schedule partway; with a mask, the rest follows the picture."""
++
++    def __init__(
++        self,
++        image: Any,
++        *,
++        strength: float,
++        mask: Any = None,
++        upscaling: bool = False,
++        extending: bool = False,
++        padding: Optional[int] = None,
++    ) -> None:
++        strength = float(strength)
++        if not 0.0 <= strength <= 1.0:
++            raise ValueError(f"strength must be between 0 and 1, got {strength:g}.")
++        if mask is not None and mask.size != image.size:
++            raise ValueError("The mask must have the size of the picture.")
++        self.strength = strength
++        self.upscaling, self.extending = bool(upscaling), bool(extending)
++        self.whole, self.whole_mask, self.box = image, mask, None
++        self.image, self.mask = image, mask
++        if mask is not None and padding is not None:
++            self._crop(int(padding))
++        self.clean = self.noise = self.keep = None
++
++    def reference(self) -> Any:
++        """Extend also shows the model the canvas: without it the new sides do not meet the picture."""
++        from PIL import Image
++
++        if not self.extending:
++            return None
++        return self.image.resize(extend_reference_size(*self.image.size), Image.LANCZOS)
++
++    def prompts(self, prompts: Any) -> list[str]:
++        """Without the task, the model takes a stretched border that fits the words for the picture."""
++        return [EXTEND_TASK + text for text in prompts] if self.extending else list(prompts)
++
++    def _crop(self, padding: int) -> None:
++        width, height = self.image.size
++        proc = _image_processor()
++        self.box = proc.get_crop_region(self.mask, width, height, pad = padding)
++        self.image, self.mask = (
++            proc.resize(part.crop(self.box), height, width, resize_mode = "fill")
++            for part in (self.image, self.mask)
++        )
++
++    def finish(self, images: Any) -> Any:
++        """Only masked: each render goes back into its box, in the colours of what surrounds the mark."""
++        if self.box is None:
++            return images
++        from .diffusion_mask import redraw_in_box
++
++        return [redraw_in_box(image, self.whole, self.whole_mask, self.box) for image in images]
++
++    def sigmas(self, steps: int, shift: Optional[float]) -> list[float]:
++        """The schedule of Create with the same steps, from the strength's own step on."""
++        steps = max(1, int(steps))
++        if self.upscaling:
++            near = upscale_schedule(shift, steps, self.strength)
++            if near is not None:
++                return near
++        count = max(1, steps_run(steps, self.strength, RULE_FLOW))
++        return [(count - i) / steps for i in range(count)]
++
++    def start(self, components: Any, state: Any, encode: Any) -> None:
++        """After the schedule is set: the picture at the first step's noise level, in place of pure noise."""
++        import torch
++
++        latents = state.get("latents")
++        self.noise = latents.float()
++        clean = encode(components, self.image)
++        self.clean = clean.flatten(2).transpose(1, 2).to(latents.device, torch.float32)
++        if self.clean.shape[1:] != latents.shape[1:]:
++            raise RuntimeError(
++                f"the picture has {tuple(self.clean.shape)} latents, the render {tuple(latents.shape)}"
++            )
++        if self.mask is not None:
++            keep = torch.from_numpy(1.0 - mask_tokens(self.mask))
++            self.keep = keep.reshape(1, -1, 1).to(latents.device)
++        sigma = float(components.scheduler.sigmas[0])
++        state.set("latents", self._noised(sigma).to(latents.dtype))
++
++    def _noised(self, sigma: float) -> Any:
++        return self.noise * sigma + self.clean * (1.0 - sigma)
++
++    def after_step(self, scheduler: Any, result: Any) -> Any:
++        if self.keep is None:
++            return result
++        import torch
++
++        latents = result[0] if isinstance(result, tuple) else result.prev_sample
++        sigma = float(scheduler.sigmas[scheduler.step_index])
++        kept = self._noised(sigma)
++        blended = torch.lerp(latents.to(kept.dtype), kept, self.keep).to(latents.dtype)
++        if isinstance(result, tuple):
++            return (blended, *result[1:])
++        result.prev_sample = blended
++        return result
++
++
++def _image_processor() -> Any:
++    from diffusers.image_processor import VaeImageProcessor
++    return VaeImageProcessor(vae_scale_factor = TOKEN)
++
++
++def redraw_scope(redraw: Optional[Flux3Redraw]) -> Any:
++    import contextlib
++
++    @contextlib.contextmanager
++    def _scope():
++        token = _REDRAW.set(redraw)
++        try:
++            yield
++        finally:
++            _REDRAW.reset(token)
++
++    return _scope()
++
++
++def encode_picture(components: Any, image: Any) -> Any:
++    """Runs the blocks' own encode step, so a reference of the same picture is encoded once."""
++    from diffusers.modular_pipelines.modular_pipeline import PipelineState
++
++    from .diffusion_flux3 import FLUX3_VAE_ENCODE_STEP
++
++    step = components._blocks
++    for name in FLUX3_VAE_ENCODE_STEP:
++        step = step.sub_blocks[name]
++    pixels, _ = components.image_processor.preprocess(image.convert("RGB"), resize_mode = "fill")
++    state = PipelineState()
++    state.set("condition_images", [pixels])
++    step(components, state)
++    return state.get("image_cond_latents")[0]
++
++
++def _redrawing_schedule_step(stock: type) -> type:
++    class _RedrawingSetTimestepsStep(stock):
++        _unsloth_redraw = True
++
++        def __call__(self, components: Any, state: Any) -> Any:
++            redraw = _REDRAW.get()
++            if redraw is None:
++                return super().__call__(components, state)
++            shift = getattr(components.scheduler.config, "shift", None)
++            state.set("sigmas", redraw.sigmas(state.get("num_inference_steps"), shift))
++            components, state = super().__call__(components, state)
++            redraw.start(components, state, encode_picture)
++            return components, state
++
++    _RedrawingSetTimestepsStep.__name__ = stock.__name__
++    _RedrawingSetTimestepsStep.__qualname__ = stock.__qualname__
++    return _RedrawingSetTimestepsStep
++
++
++def bridge_schedule(mp: Any) -> bool:
++    """Both denoise graphs (with and without references) get the step that can start from a picture."""
++    try:
++        cores = mp._blocks.sub_blocks["denoise"].sub_blocks
++        steps = [
++            cores[name].sub_blocks["set_timesteps"] for name in ("image_conditioned", "text2image")
++        ]
++    except (AttributeError, KeyError, TypeError):
++        return False
++    for step in steps:
++        if not getattr(step, "_unsloth_redraw", False):
++            step.__class__ = _redrawing_schedule_step(type(step))
++    return True
+diff --git a/studio/backend/core/inference/diffusion_hires.py b/studio/backend/core/inference/diffusion_hires.py
+index 52edc0f0c0d..f34aaec2039 100644
+--- a/studio/backend/core/inference/diffusion_hires.py
++++ b/studio/backend/core/inference/diffusion_hires.py
+@@ -125,6 +125,22 @@ def steps_run(num_inference_steps: int, strength: float, rule: str) -> int:
+     return n - t_start
+ 
+ 
++# The flow shift of Z-Image and Qwen-Image, whose Upscale keeps to the source at low strengths.
++_UPSCALE_START_SHIFT = 3.0
++
++
++def upscale_schedule(shift: Optional[float], steps: int, strength: float) -> Optional[list[float]]:
++    """FLUX.3's shift of 16 starts even strength 0.35 at 0.91 noise, which redraws the picture.
++    Start at the noise level Z-Image has at the same strength, then follow the model's own schedule at
++    its own step spacing (levels before the shift). None = the model's levels already fit."""
++    if not shift or shift <= _UPSCALE_START_SHIFT or strength >= 1.0:
++        return None
++    start = _UPSCALE_START_SHIFT * strength / (1.0 + (_UPSCALE_START_SHIFT - 1.0) * strength)
++    share = start / (shift - (shift - 1.0) * start)
++    count = max(1, math.ceil(share * int(steps) - 1e-9))
++    return [share * (count - i) / count for i in range(count)]
++
++
+ def min_inference_steps(steps: int, strength: float, rule: str) -> int:
+     n = max(1, int(steps))
+     s = float(strength)
+@@ -216,7 +232,10 @@ def unavailable_reason(family: Any) -> Optional[str]:
+     if family is None or getattr(family, "edit", False):
+         return None
+     if not getattr(family, "img2img_pipeline_class", None):
+-        return f"Hires fix needs an image-to-image path, which {getattr(family, 'name', 'this model')} does not have yet."
++        name = getattr(family, "name", "this model")
++        if getattr(family, "redraws_itself", False):
++            return f"Hires fix is not available for {name}. Use Upscale on the finished picture."
++        return f"Hires fix needs an image-to-image path, which {name} does not have yet."
+     return None
+ 
+ 
+diff --git a/studio/backend/core/inference/diffusion_mask.py b/studio/backend/core/inference/diffusion_mask.py
+index 20cd36109ee..cc6f034f2a0 100644
+--- a/studio/backend/core/inference/diffusion_mask.py
++++ b/studio/backend/core/inference/diffusion_mask.py
+@@ -181,6 +181,21 @@ def keep_outside_mask(
+     return overlay_with_mask(image, source, weight, mask)
+ 
+ 
++def redraw_in_box(image: Any, source: Any, mask: Any, box: tuple) -> Any:
++    """An 'Only masked' render back in its place; its surroundings still show the decoder's colours."""
++    from diffusers.image_processor import VaeImageProcessor
++
++    left, top, right, bottom = box
++    size = (right - left, bottom - top)
++    beside, marked = source.crop(box), mask.crop(box)
++    drawn = VaeImageProcessor()._resize_and_crop(image, *size).convert("RGB")
++    weight = marked if 0 < sum(marked.histogram()[1:255]) else _strip_around(marked, 24)
++    drawn = _match_colours(drawn, beside, _strip_around(marked, 24))
++    out = source.copy()
++    out.paste(overlay_with_mask(drawn, beside, weight), (left, top))
++    return out
++
++
+ def mask_is_empty(mask: Any) -> bool:
+     return mask.convert("L").getbbox() is None
+ 
+diff --git a/studio/backend/core/inference/diffusion_memory.py b/studio/backend/core/inference/diffusion_memory.py
+index a84592b19a1..69d5f20f7fa 100644
+--- a/studio/backend/core/inference/diffusion_memory.py
++++ b/studio/backend/core/inference/diffusion_memory.py
+@@ -2618,7 +2618,7 @@ def flux3_conditioned_denoise_mib(
+         tokens = (
+             (w // _FLUX3_PATCH_PIXELS) * (h // _FLUX3_PATCH_PIXELS)
+             + (refs - 1) * _FLUX3_REFERENCE_TOKENS
+-            + max(_FLUX3_REFERENCE_TOKENS, int(photo_pixels or 0) // _FLUX3_PATCH_PIXELS**2)
++            + (int(photo_pixels or 0) // _FLUX3_PATCH_PIXELS**2 or _FLUX3_REFERENCE_TOKENS)
+             + max(_FLUX3_TEXT_TOKENS, int(text_tokens or 0))
+         )
+         batch = max(1, int(batch_size or 1))
+diff --git a/studio/backend/core/inference/sd_cpp_backend.py b/studio/backend/core/inference/sd_cpp_backend.py
+index 7915c8fbc15..26a831463c5 100644
+--- a/studio/backend/core/inference/sd_cpp_backend.py
++++ b/studio/backend/core/inference/sd_cpp_backend.py
+@@ -3240,21 +3240,10 @@ def _redraw_request_strength(steps: int, strength: float) -> float:
+     return (_redraw_steps(steps, strength) - 0.5) / max(1, int(steps))
+ 
+ 
+-# The flow shift of Z-Image and Qwen-Image, whose Upscale keeps to the source at low strengths.
+-_UPSCALE_START_SHIFT = 3.0
+-
+-
+ def _upscale_sigmas(shift: Optional[float], steps: int, strength: float) -> Optional[list[float]]:
+-    """FLUX.3 klein's shift of 16 starts even strength 0.35 at 0.91 noise, which redraws the picture.
+-    Start at the noise level Z-Image has at the same strength, then follow the model's own schedule at
+-    its own step spacing. None = the engine's levels already fit."""
+-    if not shift or shift <= _UPSCALE_START_SHIFT or strength >= 1.0:
+-        return None
+-    start = _UPSCALE_START_SHIFT * strength / (1.0 + (_UPSCALE_START_SHIFT - 1.0) * strength)
+-    share = start / (shift - (shift - 1.0) * start)
+-    count = max(1, math.ceil(share * int(steps) - 1e-9))
+-    left = [share * (count - i) / count for i in range(count)]
+-    return [*(shift * u / (1.0 + (shift - 1.0) * u) for u in left), 0.0]
++    from core.inference.diffusion_hires import upscale_schedule
++    left = upscale_schedule(shift, steps, strength)
++    return left and [*(shift * u / (1.0 + (shift - 1.0) * u) for u in left), 0.0]
+ 
+ 
+ def _png_data_url(image: Any) -> str:
+diff --git a/studio/backend/models/inference.py b/studio/backend/models/inference.py
+index f31c525586b..4f5488c3735 100644
+--- a/studio/backend/models/inference.py
++++ b/studio/backend/models/inference.py
+@@ -7749,6 +7749,10 @@ class DiffusionStatusResponse(BaseModel):
+         description = "False on a CPU-only host, where a GGUF of this family runs on the native sd.cpp "
+         "engine only. Null unless native_engine_eligible.",
+     )
++    workflows_on_other_engine: List[str] = Field(
++        default_factory = list,
++        description = "Workflows the native sd.cpp engine lacks for the loaded GGUF and PyTorch has.",
++    )
+     lora_via_native: bool = Field(
+         False,
+         description = "LoRA is unavailable on the current engine for this GGUF, but reloading it on the "
+diff --git a/studio/backend/tests/test_diffusion_engine_router.py b/studio/backend/tests/test_diffusion_engine_router.py
+index a820573b3f1..304f76399ac 100644
+--- a/studio/backend/tests/test_diffusion_engine_router.py
++++ b/studio/backend/tests/test_diffusion_engine_router.py
+@@ -628,6 +628,34 @@ def test_engine_choice_status(status, eligible, lora):
+     }
+ 
+ 
++@pytest.mark.parametrize(
++    "engine, cpu_only, named",
++    [
++        ("sd_cpp", False, ["inpaint", "outpaint"]),
++        ("sd_cpp", True, None),
++        ("diffusers", False, None),
++    ],
++)
++def test_a_tool_the_loaded_engine_lacks_names_the_other_engine(
++    monkeypatch, engine, cpu_only, named
++):
++    from core.inference import torch_free
++
++    monkeypatch.setattr(r, "host_runs_gguf_native_only", lambda: cpu_only)
++    monkeypatch.setattr(torch_free, "torch_absent", lambda: False)
++    have = ["txt2img", "reference", "edit", "img2img", "upscale"]
++    out = r.engine_choice_status(
++        {
++            "loaded": True,
++            "model_kind": "gguf",
++            "family": "flux.3-klein",
++            "engine": engine,
++            "workflows": have,
++        }
++    )
++    assert out.get("workflows_on_other_engine") == named
++
++
+ def test_the_engine_pick_is_reported_as_resolved_provenance(monkeypatch):
+     _set_device(monkeypatch, "cuda")
+     _set_binary(monkeypatch, "/usr/bin/sd-cli")
+diff --git a/studio/backend/tests/test_diffusion_flux3_redraw.py b/studio/backend/tests/test_diffusion_flux3_redraw.py
+new file mode 100644
+index 00000000000..dfb20091b2a
+--- /dev/null
++++ b/studio/backend/tests/test_diffusion_flux3_redraw.py
+@@ -0,0 +1,313 @@
++# SPDX-License-Identifier: AGPL-3.0-only
++# Copyright 2026-present the Unsloth AI Inc. team. All rights reserved. See /studio/LICENSE.AGPL-3.0
++
++"""Transform, Inpaint, Extend and Upscale of FLUX.3 through its own pipeline."""
++
++import numpy as np
++import pytest
++from PIL import Image, ImageDraw
++
++torch = pytest.importorskip("torch")
++pytest.importorskip("diffusers")
++pytest.importorskip("transformers")
++
++from core.inference import diffusion_flux3 as f3  # noqa: E402
++from core.inference import diffusion_flux3_redraw as redraw_mod  # noqa: E402
++
++if not f3.flux3_available():
++    pytest.skip("this diffusers build has no FLUX.3", allow_module_level = True)
++
++from test_diffusion_backend import fake_runtime  # noqa: E402, F401
++from test_diffusion_flux3_reference_once import _reference, _tiny_pipe  # noqa: E402
++
++W, H, STEPS = 96, 64, 8
++
++
++@pytest.fixture(scope = "module")
++def distilled():
++    return _tiny_pipe(True)
++
++
++@pytest.fixture(scope = "module")
++def base():
++    return _tiny_pipe(False)
++
++
++def _mask(*box):
++    mask = Image.new("L", (W, H), 0)
++    ImageDraw.Draw(mask).rectangle(box, fill = 255)
++    return mask
++
++
++def _draw(
++    pipe,
++    seeds = (5,),
++    image = None,
++    **kwargs,
++):
++    if not pipe.is_distilled:
++        kwargs.setdefault("guidance_scale", 3.0)
++    seen = []
++    timesteps = []
++
++    def step(_pipe, _i, t, tensors):
++        timesteps.append(float(t))
++        seen.append(tensors["latents"].clone())
++        return tensors
++
++    out = pipe(
++        prompt = "a cup",
++        image = image,
++        generator = [torch.Generator().manual_seed(s) for s in seeds],
++        height = H,
++        width = W,
++        num_inference_steps = STEPS,
++        output_type = kwargs.pop("output_type", "np"),
++        callback_on_step_end = step,
++        **kwargs,
++    )
++    return [np.asarray(im) for im in out.images], seen, timesteps
++
++
++@pytest.mark.parametrize("variant", ["distilled", "base"])
++def test_strength_enters_the_schedule_of_create_partway(variant, request):
++    pipe = request.getfixturevalue(variant)
++    picture = _reference(3, (W, H))
++    plain, _, full = _draw(pipe)
++    whole, _, _ = _draw(pipe, image = picture, strength = 1.0)
++    assert np.array_equal(plain[0], whole[0])
++    _, _, part = _draw(pipe, image = picture, strength = 0.5)
++    assert part == full[4:]
++    again, _, _ = _draw(pipe)
++    assert np.array_equal(plain[0], again[0])
++
++
++@pytest.mark.parametrize("variant", ["distilled", "base"])
++def test_inpaint_keeps_the_latents_outside_the_mask(variant, request):
++    pipe = request.getfixturevalue(variant)
++    picture = _reference(4, (W, H))
++    _, seen, _ = _draw(pipe, image = picture, strength = 0.8, mask_image = _mask(33, 17, 46, 30))
++    clean = redraw_mod.encode_picture(pipe.modular_pipeline(), picture).flatten(2).transpose(1, 2)
++    same = (seen[-1] == clean.to(seen[-1].dtype)).all(-1)[0].reshape(H // 16, W // 16)
++    changed = [tuple(x) for x in (~same).nonzero().tolist()]
++    assert changed == [(1, 2)]
++
++
++def test_rows_and_single_images_agree(distilled):
++    picture, mask = _reference(5, (W, H)), _mask(16, 16, 60, 40)
++    both, _, _ = _draw(distilled, (1, 2), picture, strength = 0.8, mask_image = mask)
++    for seed, got in zip((1, 2), both):
++        alone, _, _ = _draw(distilled, (seed,), picture, strength = 0.8, mask_image = mask)
++        assert np.abs(got - alone[0]).max() < 1e-3
++
++
++def test_only_masked_changes_nothing_outside_its_box(distilled):
++    picture, mask = _reference(6, (W, H)), _mask(40, 20, 55, 35)
++    out, _, _ = _draw(
++        distilled,
++        image = picture,
++        strength = 1.0,
++        mask_image = mask,
++        padding_mask_crop = 8,
++        output_type = "pil",
++    )
++    moved = np.abs(out[0].astype(int) - np.asarray(picture)).max(-1) > 0
++    assert out[0].shape == (H, W, 3)
++    left, top, right, bottom = redraw_mod.Flux3Redraw(
++        picture, strength = 1.0, mask = mask, padding = 8
++    ).box
++    assert moved[24:32, 44:52].any()
++    moved[top:bottom, left:right] = False
++    assert (right - left, bottom - top) != (W, H) and not moved.any()
++
++
++def test_thin_and_blurred_marks_are_redrawn():
++    line = _mask(20, 0, 20, H)
++    assert redraw_mod.mask_tokens(line).sum(0).tolist() == [0, 4, 0, 0, 0, 0]
++    faint = line.point(lambda v: 40 if v else 0)
++    assert redraw_mod.mask_tokens(faint).sum() == 4
++
++
++def test_upscale_starts_lower_than_transform():
++    picture = _reference(7, (W, H))
++    low = redraw_mod.Flux3Redraw(picture, strength = 0.35, upscaling = True).sigmas(16, 16.0)
++    usual = redraw_mod.Flux3Redraw(picture, strength = 0.35).sigmas(16, 16.0)
++    assert usual[0] == pytest.approx(5 / 16) or usual[0] == pytest.approx(6 / 16)
++    assert low[0] < 0.1 and len(low) >= 1
++
++
++class _Flux3Call:
++    """Takes what FLUX.3's own pipeline takes, and hands the picture back."""
++
++    def __init__(self):
++        self.scheduler = None
++        self.calls = []
++
++    def __call__(
++        self,
++        prompt = None,
++        image = None,
++        height = None,
++        width = None,
++        num_inference_steps = 16,
++        generator = None,
++        num_images_per_prompt = 1,
++        callback_on_step_end = None,
++        strength = None,
++        mask_image = None,
++        padding_mask_crop = None,
++        upscaling = False,
++        extending = False,
++    ):
++        from types import SimpleNamespace
++        self.calls.append(
++            dict(
++                size = (width, height),
++                steps = num_inference_steps,
++                strength = strength,
++                mask = mask_image is not None,
++                crop = padding_mask_crop,
++                upscaling = upscaling,
++                extending = extending,
++            )
++        )
++        return SimpleNamespace(images = [Image.new("RGB", (width, height), "red")])
++
++
++@pytest.fixture
++def flux3_backend(fake_runtime, tmp_path):
++    from core.inference.diffusion_families import detect_family
++    from test_diffusion_backend import _loaded_backend
++
++    backend = _loaded_backend(tmp_path)
++    object.__setattr__(backend._state, "family", detect_family("", override = "flux.3-klein"))
++    object.__setattr__(backend._state, "pipe", _Flux3Call())
++    return backend
++
++
++def _b64(image):
++    import base64
++    import io
++
++    buf = io.BytesIO()
++    image.save(buf, format = "PNG")
++    return base64.b64encode(buf.getvalue()).decode()
++
++
++@pytest.mark.parametrize(
++    "fields, workflow, sent",
++    [
++        (dict(strength = 0.6), "img2img", dict(strength = 0.6, mask = False, upscaling = False)),
++        (dict(mask = True, strength = 0.8), "inpaint", dict(strength = 0.8, mask = True, crop = None)),
++        (dict(mask = True), "inpaint", dict(strength = 0.8, extending = False)),
++        (dict(mask = True, extending = True, strength = 1.0), "inpaint", dict(extending = True)),
++        (dict(mask = True, inpaint_only_masked = True), "inpaint", dict(crop = 32)),
++        (dict(upscale = 2.0), "upscale", dict(strength = 0.35, upscaling = True, size = (192, 128))),
++        (dict(), "reference", dict(strength = None, mask = False)),
++        (dict(workflow = "edit"), "edit", dict(strength = None, mask = False)),
++    ],
++)
++def test_each_tool_runs_on_the_loaded_pipeline(flux3_backend, fields, workflow, sent):
++    fields = dict(fields)
++    if fields.pop("mask", False):
++        fields["mask_image"] = _b64(_mask(16, 16, 60, 40))
++    out = flux3_backend.generate(
++        prompt = "a cup", steps = 16, seed = 5, init_image = _b64(_reference(8, (W, H))), **fields
++    )
++    assert out["workflow"] == workflow
++    call = flux3_backend._state.pipe.calls[-1]
++    assert {k: call[k] for k in sent} == sent
++
++
++@pytest.mark.parametrize("family", ["flux.3-klein", "flux.3-klein-base"])
++def test_the_loaded_model_offers_what_the_model_list_promises(flux3_backend, family, monkeypatch):
++    from core.inference import diffusion_engine_router as router
++    from core.inference.diffusion import possible_workflows
++    from core.inference.diffusion_families import detect_family
++
++    fam = detect_family("", override = family)
++    object.__setattr__(flux3_backend._state, "family", fam)
++    status = flux3_backend.status()
++    monkeypatch.setattr(router, "host_runs_gguf_native_only", lambda: False)
++    for repo in (fam.base_repo, f"unsloth/{fam.base_repo.split('/')[-1]}-GGUF"):
++        assert set(possible_workflows(repo)) == set(status["workflows"])
++    assert {"img2img", "inpaint", "outpaint", "upscale"} < set(status["workflows"])
++    assert status["supports_inpaint_only_masked"] is True
++    # Where only the native engine runs, the list names what that engine can do.
++    monkeypatch.setattr(router, "host_runs_gguf_native_only", lambda: True)
++    assert ("inpaint" in possible_workflows(fam.base_repo)) is fam.sd_cpp_init_image
++
++
++def test_only_extend_shows_the_picture_as_a_reference(distilled, monkeypatch):
++    picture, mask = _reference(9, (W, H)), _mask(64, 0, W, H)
++    seen = []
++    usual = redraw_mod.Flux3Redraw.reference
++
++    def reference(self):
++        seen.append(usual(self))
++        return seen[-1]
++
++    monkeypatch.setattr(redraw_mod.Flux3Redraw, "reference", reference)
++    drawn, _, _ = _draw(distilled, image = picture, strength = 1.0, mask_image = mask)
++    extended, _, _ = _draw(distilled, image = picture, strength = 1.0, mask_image = mask, extending = True)
++    _draw(distilled, image = picture, strength = 0.35, upscaling = True)
++    assert [im and im.size for im in seen] == [None, (64, 64), None]
++    assert not np.array_equal(drawn[0], extended[0])
++
++
++def test_extend_tells_the_model_its_task_and_keeps_the_users_words(distilled, monkeypatch):
++    picture, mask = _reference(9, (W, H)), _mask(64, 0, W, H)
++    asked = []
++    encode = type(distilled).encode_prompt
++
++    def encode_prompt(
++        self,
++        prompt = None,
++        **kwargs,
++    ):
++        asked.append(prompt)
++        return encode(self, prompt = prompt, **kwargs)
++
++    monkeypatch.setattr(type(distilled), "encode_prompt", encode_prompt)
++    common = dict(image = picture, strength = 1.0, mask_image = mask)
++    _draw(distilled, **common, extending = True)
++    _draw(distilled, **common)
++    assert asked == [redraw_mod.EXTEND_TASK + "a cup", "a cup"] or asked == [
++        [redraw_mod.EXTEND_TASK + "a cup"],
++        ["a cup"],
++    ]
++
++
++def test_the_memory_guard_prices_the_reference_a_redraw_has():
++    from core.inference import diffusion as d
++    from core.inference.diffusion_families import detect_family
++
++    fam = detect_family("", override = "flux.3-klein")
++    seen = ((1536, 1024), 1536, 1024)
++    price = lambda extending: d._guard_condition_pixels(
++        fam, True, 0, None, None, seen, redraw_mod.reference_pixels(1536, 1024, extending)
++    )
++    assert price(False) == 0
++    assert price(True) == int(768 * 512 * fam.condition_pixel_weight)
++    assert price(True) < d._guard_condition_pixels(fam, True, 0, None, None, seen)
++    assert (
++        d._flux3_guard_denoise_mib(fam, None, None, True, 0, 1536, 1024, 1, source_pixels = 0) is None
++    )
++
++
++def test_an_only_masked_render_goes_back_in_the_colours_around_it():
++    from core.inference.diffusion_mask import redraw_in_box
++
++    source = Image.new("RGB", (256, 192), (90, 120, 150))
++    mask = Image.new("L", source.size, 0)
++    ImageDraw.Draw(mask).ellipse((96, 64, 160, 128), fill = 255)
++    drawn = Image.new("RGB", source.size, (108, 120, 150))
++    ImageDraw.Draw(drawn).ellipse((112, 80, 144, 112), fill = (20, 200, 30))
++    out = np.asarray(redraw_in_box(drawn, source, mask, (64, 32, 192, 160))).astype(int)
++    was = np.asarray(source).astype(int)
++    far = np.ones(was.shape[:2], bool)
++    far[32:160, 64:192] = False
++    assert (out[far] == was[far]).all()
++    assert out[96, 128, 1] - out[96, 128, 0] > 100
++    beside = out[96, 98:104]
++    assert np.abs(beside - was[0, 0]).max() <= 6
+diff --git a/studio/frontend/src/components/download-offers.tsx b/studio/frontend/src/components/download-offers.tsx
+index 07bfa0afec5..20b49dc7991 100644
+--- a/studio/frontend/src/components/download-offers.tsx
++++ b/studio/frontend/src/components/download-offers.tsx
+@@ -81,7 +81,7 @@ export function RadioOption({
+   );
+ }
+ 
+-const ENGINE_NAMES = { diffusers: "Diffusers", sd_cpp: "Native engine" } as const;
++const ENGINE_NAMES = { diffusers: "With Diffusers", sd_cpp: "With the native engine" } as const;
+ 
+ export function DownloadOffers({
+   offers,
+diff --git a/studio/frontend/src/features/images/api.ts b/studio/frontend/src/features/images/api.ts
+index f06934911d3..4efa9988dcf 100644
+--- a/studio/frontend/src/features/images/api.ts
++++ b/studio/frontend/src/features/images/api.ts
+@@ -96,6 +96,7 @@ export interface DiffusionStatus {
+   // UNSLOTH_DIFFUSION_ENGINE pin; a load's engine pick is ignored while set.
+   engine_forced?: string | null;
+   native_engine_eligible?: boolean;
++  workflows_on_other_engine?: string[];
+   gguf_diffusers_allowed?: boolean;
+   lora_via_native?: boolean;
+   supports_lora?: boolean;
+diff --git a/studio/frontend/src/features/images/images-page.tsx b/studio/frontend/src/features/images/images-page.tsx
+index 515797569fb..754066491d3 100644
+--- a/studio/frontend/src/features/images/images-page.tsx
++++ b/studio/frontend/src/features/images/images-page.tsx
+@@ -267,9 +267,11 @@ import { useVideoDeployStore } from "@/features/video/video-deploy-store";
+ import {
+   PICTURE_TOOLS,
+   offeredWorkflows,
++  blockedToolHint,
+   missingToolNotice,
+   toolForModel,
+   toolForPicture,
++  workflowTabsFor,
+   WORKFLOW_PLACEHOLDERS,
+   EXAMPLE_SLOTS,
+   WORKFLOW_SLOTS,
+@@ -2382,6 +2384,10 @@ export function ImagesPage({
+   // Background tabs clamp setInterval, so returning fires one immediate poll.
+   const genVisibilityListener = useRef<(() => void) | null>(null);
+   const [status, setStatus] = useState<DiffusionStatus | null>(null);
++  const otherEngineTools = useMemo(
++    () => workflowTabsFor((!external && status?.workflows_on_other_engine) || []),
++    [external, status?.workflows_on_other_engine],
++  );
+   const { showPrecisionOf, precisionFor, residentPrecision, reseedPrecision, restoredModel } = useRestoredPrecision(
+     { transformerQuant, textEncoderQuant },
+     (choice) => {
+@@ -4891,7 +4897,7 @@ export function ImagesPage({
+   const applyEditSource = useCallback(
+     (dataUrl: string, galleryId?: string, tool?: ImageEditTool, instruction = "", references?: string[]) => {
+       if (tool && !isWorkflowEnabled(tool, supported)) {
+-        toast.info("The loaded model cannot do this. Pick another model.");
++        toast.info(blockedToolHint(tool, otherEngineTools));
+         return false;
+       }
+       const target = tool ?? PICTURE_TOOLS.find((id) => isWorkflowEnabled(id, supported));
+@@ -4935,7 +4941,7 @@ export function ImagesPage({
+       }
+       return true;
+     },
+-    [supported, setWorkflow, setPromptFor, handleInitChange, showSource, arriving.slots, dropArriving],
++    [supported, otherEngineTools, setWorkflow, setPromptFor, handleInitChange, showSource, arriving.slots, dropArriving],
+   );
+   const pendingLibraryEdit = useImageEditHandoffStore((s) => s.pending);
+   // Held until workflows are known, or a later snap to Create drops the source.
+@@ -7221,7 +7227,14 @@ export function ImagesPage({
+   const noModel = status !== null && !status.loaded && !external && !rememberedModel && busy === null;
+   const upscaled = workflow === "upscale" && sourceDims ? upscaledSize(sourceDims, upscaleFactor) : null;
+   const needsPaint = workflow === "inpaint" && Boolean(initImage) && !maskImage;
+-  const toolProblem = missingToolNotice(workflow, supported);
++  const toolOnOtherEngine = otherEngineTools.includes(workflow);
++  const toolProblem = missingToolNotice(workflow, supported, toolOnOtherEngine);
++  const solveToolProblem = () => {
++    if (!toolOnOtherEngine) return setSelectorOpen(true);
++    const view = useCreateView.getState();
++    view.setPanelOpen(true);
++    view.setAdvancedOpen(true);
++  };
+   const gateInput = {
+     busy,
+     presetsHydrated: imagePresets.hydrated,
+@@ -7944,7 +7957,7 @@ export function ImagesPage({
+     label,
+     icon,
+     hint,
+-    blocked: isWorkflowEnabled(id, supported) ? undefined : "The loaded model cannot do this. Pick another model.",
++    blocked: isWorkflowEnabled(id, supported) ? undefined : blockedToolHint(id, otherEngineTools),
+   })),
+   ];
+   const [stageExample, setStageExample] = useState<{ id: string; key: string; dataUrl: string } | null>(null);
+@@ -9093,7 +9106,7 @@ export function ImagesPage({
+                   {generateButton.notice && !loadingThere ? (
+                     <p role="status" data-testid="images-generate-notice" title={generateButton.notice} className={COMPOSER_NOTE}>
+                       {generateButton.notice === toolProblem ? (
+-                        <button type="button" className="cursor-pointer text-right underline underline-offset-2" onClick={() => setSelectorOpen(true)}>
++                        <button type="button" className="cursor-pointer text-right underline underline-offset-2" onClick={solveToolProblem}>
+                           {toolProblem}
+                         </button>
+                       ) : (
+diff --git a/studio/frontend/src/features/images/use-model-tools.ts b/studio/frontend/src/features/images/use-model-tools.ts
+index f684731293e..34e9e262e7b 100644
+--- a/studio/frontend/src/features/images/use-model-tools.ts
++++ b/studio/frontend/src/features/images/use-model-tools.ts
+@@ -36,6 +36,7 @@ export function useModelTools(
+     let stale = false;
+     const ids = catalog.flatMap((group) => [
+       group.canonicalId,
++      ...(group.aliases ?? []),
+       ...group.artifacts.map(({ repoId }) => repoId),
+     ]);
+     getImageModelTools([...new Set(ids)]).then(
+diff --git a/studio/frontend/src/features/images/workflows.ts b/studio/frontend/src/features/images/workflows.ts
+index f7e60b04218..09338088d0a 100644
+--- a/studio/frontend/src/features/images/workflows.ts
++++ b/studio/frontend/src/features/images/workflows.ts
+@@ -116,9 +116,20 @@ export function toolForModel(
+   return tool ?? (workflow === "create" || autoPicked ? offered[0] : undefined);
+ }
+ 
+-export function missingToolNotice(workflow: WorkflowId, offered: readonly WorkflowId[] | null): string | null {
++export function blockedToolHint(workflow: WorkflowId, onOtherEngine: readonly WorkflowId[]): string {
++  return onOtherEngine.includes(workflow)
++    ? "The loaded model needs another engine for this: Advanced, Engine."
++    : "The loaded model cannot do this. Pick another model.";
++}
++
++export function missingToolNotice(
++  workflow: WorkflowId,
++  offered: readonly WorkflowId[] | null,
++  onOtherEngine = false,
++): string | null {
+   if (offered === null || offered.includes(workflow)) return null;
+-  return `${WORKFLOW_TABS.find((tab) => tab.id === workflow)?.label} needs another model`;
++  const tool = WORKFLOW_TABS.find((tab) => tab.id === workflow)?.label;
++  return onOtherEngine ? `${tool} needs another engine: Advanced, Engine` : `${tool} needs another model`;
+ }
+ 
+ export const BACKEND_WORKFLOW_RECIPE_LABELS: Record<string, string> = {
+diff --git a/studio/frontend/tests/image-connection-workflows.test.ts b/studio/frontend/tests/image-connection-workflows.test.ts
+index f1aefeb22db..43faeff3bc4 100644
+--- a/studio/frontend/tests/image-connection-workflows.test.ts
++++ b/studio/frontend/tests/image-connection-workflows.test.ts
+@@ -5,7 +5,7 @@ import assert from "node:assert/strict";
+ import test from "node:test";
+ 
+ import { generateGate } from "../src/features/images/lib/generate-gate.ts";
+-import { CONNECTION_WORKFLOWS, WORKFLOW_TABS, missingToolNotice, offeredWorkflows } from "../src/features/images/workflows.ts";
++import { CONNECTION_WORKFLOWS, WORKFLOW_TABS, blockedToolHint, missingToolNotice, offeredWorkflows } from "../src/features/images/workflows.ts";
+ 
+ test("a connection offers Create and Edit, and no other image workflow", () => {
+   assert.deepEqual([...CONNECTION_WORKFLOWS], ["create", "edit"]);
+@@ -25,6 +25,10 @@ test("a tool the model lacks holds Generate and Queue and says why, but not whil
+   assert.equal(missingToolNotice("upscale", ["create", "upscale"]), null);
+   const toolProblem = missingToolNotice("upscale", ["create", "edit"]);
+   assert.equal(toolProblem, "Upscale needs another model");
++  assert.equal(missingToolNotice("upscale", ["create"], true), "Upscale needs another engine: Advanced, Engine");
++  assert.equal(missingToolNotice("create", ["create"], true), null);
++  assert.match(blockedToolHint("inpaint", ["inpaint"]), /another engine/);
++  assert.match(blockedToolHint("edit", ["inpaint"]), /another model/);
+   const gate = (busy: string | null) =>
+     generateGate({
+       busy,
