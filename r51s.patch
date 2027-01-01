@@ -1,0 +1,340 @@
+diff --git a/studio/frontend/src/features/generation-presets/use-media-generation-presets.ts b/studio/frontend/src/features/generation-presets/use-media-generation-presets.ts
+index 85c352b689..1d8845a169 100644
+--- a/studio/frontend/src/features/generation-presets/use-media-generation-presets.ts
++++ b/studio/frontend/src/features/generation-presets/use-media-generation-presets.ts
+@@ -46,7 +46,8 @@ export interface MediaGenerationPresetsOptions<Params extends object> {
+   defaultParams: Params;
+   currentParams: Params;
+   keptParams?: Params;
+-  applyParams: (params: Params) => Params;
++  // named: a preset the user picked (false: Default); undefined: the recipe of the last visit.
++  applyParams: (params: Params, named?: boolean) => Params;
+   normalizeParams?: (params: Params) => unknown;
+   // false: reopening loads the active named preset, not unsaved edits.
+   restoreWorkingParams?: boolean;
+@@ -338,7 +339,7 @@ export function useMediaGenerationPresets<Params extends object>({
+         return;
+       }
+       claimForm(formClaim);
+-      baselineParamsRef.current = applyParamsRef.current(preset.params);
++      baselineParamsRef.current = applyParamsRef.current(preset.params, name !== DEFAULT_PRESET_NAME);
+       setActivePreset(preset.name);
+     },
+     [customPresets, presetsReady],
+@@ -418,7 +419,7 @@ export function useMediaGenerationPresets<Params extends object>({
+         paramsKeyRef.current(currentParamsRef.current) ===
+           paramsKeyRef.current(paramsBeforeDelete);
+       baselineParamsRef.current = formUnchanged
+-        ? applyParamsRef.current(defaultParamsRef.current)
++        ? applyParamsRef.current(defaultParamsRef.current, false)
+         : defaultParamsRef.current;
+       setActivePreset(DEFAULT_PRESET_NAME);
+     },
+diff --git a/studio/frontend/src/features/images/images-page.tsx b/studio/frontend/src/features/images/images-page.tsx
+index 94a2f18919..9d6bc0dcaf 100644
+--- a/studio/frontend/src/features/images/images-page.tsx
++++ b/studio/frontend/src/features/images/images-page.tsx
+@@ -2072,6 +2072,9 @@ export function ImagesPage({
+   }, [width, height, aspect, portrait, sizeChange]);
+   // Picking the shown size changes no state, so the effect above misses it.
+   const sizeChosen = useRef(false);
++  // The size chosen on the last visit: the stored recipe does not say who set its size.
++  const [storedHandSize, storeHandSize] = usePersistedChoice("unsloth_image_hand_size", "");
++  const handSize = useRef(storedHandSize);
+   const chooseSize = useCallback(() => {
+     if (quantRevert.current) quantRevert.current.canvas = undefined;
+     pageSize.current = null;
+@@ -2731,15 +2734,17 @@ export function ImagesPage({
+       description: "Run on is back to this computer.",
+     });
+   }, [active, busy, pickExternal, pickGone]);
+-  const applyImagePresetParams = useCallback((params: ImageGenerationPresetParams) => {
++  const applyImagePresetParams = useCallback((params: ImageGenerationPresetParams, named?: boolean) => {
+     restoredRecipe.current = null;
+     setNegativeChoice(negativeFromStored(params));
+     if (params.negativePrompt) setNegativeOpen(true);
++    const chosen = named ?? handSize.current === `${params.width}x${params.height}`;
+     setPageSize(
+-      sameSize(params, DEFAULT_RESOLUTION) && !loadedStartSize.current
++      !chosen && sameSize(params, DEFAULT_RESOLUTION) && !loadedStartSize.current
+         ? { ...DEFAULT_RESOLUTION, fromLoad: false }
+         : null,
+     );
++    sizeChosen.current = chosen;
+     setWidth(params.width);
+     setHeight(params.height);
+     setFittedLimits(null);
+@@ -2784,6 +2789,10 @@ export function ImagesPage({
+     applyParams: applyImagePresetParams,
+     normalizeParams: normalizeImagePresetParams,
+   });
++  useEffect(() => {
++    if (!imagePresets.hydrated || deferRecipeSave()) return;
++    storeHandSize(sizeChosen.current ? `${ownSize.width}x${ownSize.height}` : "");
++  }, [deferRecipeSave, imagePresets.activePreset, imagePresets.hydrated, ownSize.height, ownSize.width, sizeChange, storeHandSize]);
+   const claimImageRecipe = imagePresets.claimRecipe;
+   const formSettings = useRef(UNTOUCHED_SETTINGS);
+   useLayoutEffect(() => {
+@@ -4457,7 +4466,7 @@ export function ImagesPage({
+       residentSeeded.current = true;
+       if (imagePresets.storedRecipe) {
+         const { width, height } = loadStartSize ?? localDefaultRecipe;
+-        if (!sameSize(formSize.current, { width, height })) {
++        if (sizeChosen.current || !sameSize(formSize.current, { width, height })) {
+           pageSize.current = null;
+           sizeChosen.current = true;
+         } else setPageSize({ width, height, fromLoad: loadStartSize !== null && !ownStartSize });
+diff --git a/studio/frontend/src/features/video/video-page.tsx b/studio/frontend/src/features/video/video-page.tsx
+index cb3f2793b8..1dc965663a 100644
+--- a/studio/frontend/src/features/video/video-page.tsx
++++ b/studio/frontend/src/features/video/video-page.tsx
+@@ -1989,7 +1989,7 @@ function VideoGenerator({
+     };
+   }, [presetFps, presetDurationOptions, familyFps, fpsOptions, defaultAudioFlowShift, defaultFlowShift, durationOptions, familyDefaultFrames, fps, resolutionPresets, startGuidance, startHeight, startSteps, startWidth, status?.defaults, status?.loaded]);
+   const applyVideoPresetParams = useCallback(
+-    (params: VideoGenerationPresetParams) => {
++    (params: VideoGenerationPresetParams, named?: boolean) => {
+       restoredClip.current = null;
+       restoredSizeRef.current = false;
+       const size = heldVideoSize(params.width, params.height, sizeLimits);
+@@ -2000,7 +2000,7 @@ function VideoGenerator({
+       if (!statusKnown) setPendingPresetFps({ fps: rate });
+       else if (rate != null) setPickedFps(rate);
+       setResolutionIntent(size);
+-      resolutionChosen.current = handSize.current === `${params.width}x${params.height}`;
++      resolutionChosen.current = named ?? handSize.current === `${params.width}x${params.height}`;
+       sizeOfClip.current = null;
+       handSize.current = null;
+       const matched = videoSizeAspect(size[0], size[1], sizeLimits, ASPECT_RATIOS);
+@@ -2010,9 +2010,10 @@ function VideoGenerator({
+       // The stored length is rounded differently while no model is loaded.
+       const sameLength = handLength.current && Math.abs(Number(handLength.current) - params.durationSeconds) < 0.25;
+       if (params === videoDefaultRecipe) durationChosen.current = false;
+-      else if (sameLength) durationChosen.current = true;
++      else if (named || sameLength) durationChosen.current = true;
+       handLength.current = null;
+       if (!durationChosen.current) storeHandLength("");
++      else if (named) storeHandLength(String(params.durationSeconds));
+       setDurationIntentSeconds(params.durationSeconds);
+       setNegativeChoice(negativeFromStored(params));
+       if (params.negativePrompt) setNegativeOpen(true);
+@@ -2060,7 +2061,7 @@ function VideoGenerator({
+   });
+   useEffect(() => {
+     if (videoPresets.hydrated) storeHandSize(resolutionChosen.current ? `${videoSize[0]}x${videoSize[1]}` : "");
+-  }, [sizePicked, storeHandSize, videoPresets.hydrated, videoSize]);
++  }, [sizePicked, storeHandSize, videoPresets.activePreset, videoPresets.hydrated, videoSize]);
+   const claimVideoRecipe = videoPresets.claimRecipe;
+   const videoFormClaimId = videoPresets.formClaimId;
+   const formSettings = useRef<{ steps: number; guidance: number }>(VIDEO_DEFAULT_GEN);
+diff --git a/studio/frontend/tests/image-generation-canvas-defaults.test.ts b/studio/frontend/tests/image-generation-canvas-defaults.test.ts
+index 4dd9982851..5b2b9f9e6b 100644
+--- a/studio/frontend/tests/image-generation-canvas-defaults.test.ts
++++ b/studio/frontend/tests/image-generation-canvas-defaults.test.ts
+@@ -11,7 +11,7 @@ import {
+   sameSize,
+   startSizeAfterPick,
+ } from "../src/features/images/image-generation-defaults.ts";
+-import { handler } from "./helpers/page-code.ts";
++import { effect, handler } from "./helpers/page-code.ts";
+ 
+ const QWEN21 = "Qwen/Qwen-Image-2.1";
+ 
+@@ -241,3 +241,105 @@ test("a picked model's own size replaces an automatic size, and only its saved s
+   const source = readFileSync(new URL("../src/features/images/images-page.tsx", import.meta.url), "utf8");
+   assert.match(source, /setHeight\(start\.height\);\s*const matched = matchAspect\(start\.width, start\.height\);\s*setAspect\(matched\.key\);/);
+ });
++
++const IMAGES = "features/images/images-page.tsx";
++const WIDE = { width: 1344, height: 768 };
++
++/** The page's own size callbacks around one form; `hand` is what the last visit left behind. */
++function openImages(hand = "") {
++  const form = { ...DEFAULT_RESOLUTION } as { width: number; height: number };
++  const store = { hand };
++  const page: Record<string, unknown> = {
++    DEFAULT_RESOLUTION,
++    sameSize,
++    defaultSizeFor,
++    modelSelectionAction: "load",
++    quantRevert: { current: null },
++    restoredRecipe: { current: null },
++    pickRecipeSuperseded: { current: null },
++    pickDefaults: { current: null },
++    pickAwaitsSize: { current: false },
++    heldLoraRecipe: { current: null },
++    loadedStartSize: { current: null },
++    pageSize: { current: null },
++    sizeChosen: { current: false },
++    handSize: { current: hand },
++    formSize: { current: form },
++    formSettings: { current: { steps: 4, guidance: 1 } },
++    useImageWorkflowStore: { getState: () => ({ workflow: "create" }) },
++    matchAspect: () => ({ key: "1:1", portrait: false }),
++    setWidth: (width: number) => (form.width = width),
++    setHeight: (height: number) => (form.height = height),
++    pickKeepsRestored: () => false,
++    explicitFamily: () => null,
++    recommendedSettingsFor: () => null,
++    savedSettingsFor: () => null,
++    defaultsFor: () => ({ steps: 1, guidance: 0 }),
++    defaultsKeyFor: (repo: string) => repo,
++    loraPresetRecipe: () => null,
++    pickRecipe: (recipe: unknown) => recipe,
++    sameSettings: () => true,
++    storeHandSize: (size: string) => (store.hand = size),
++  };
++  page.chooseSize = handler(IMAGES, "chooseSize", page);
++  page.setPageSize = handler(IMAGES, "setPageSize", page);
++  const apply = handler<(params: object, named?: boolean) => void>(IMAGES, "applyImagePresetParams", page);
++  const pick = handler<(repo: string, family: string) => void>(IMAGES, "applyImageModelDefaults", page);
++  return {
++    store,
++    form,
++    page,
++    type: (size: typeof WIDE) => {
++      (page.chooseSize as () => void)();
++      Object.assign(form, size);
++    },
++    apply: (size: typeof WIDE, named?: boolean) => apply({ ...size, steps: 4, guidance: 1 }, named),
++    pick: () => {
++      pick("stabilityai/sdxl-turbo", "auto");
++      return [form.width, form.height];
++    },
++    remember: ({ hydrated = true, onTrial = false } = {}) =>
++      effect(IMAGES, "storeHandSize(", {
++        ...page,
++        ownSize: form,
++        imagePresets: { hydrated },
++        deferRecipeSave: () => onTrial,
++      })(),
++  };
++}
++
++test("a size out of a preset of the user's own stays when a model is picked, the size of Default does not", () => {
++  const own = openImages();
++  own.apply(WIDE, true);
++  assert.deepEqual(own.pick(), [1344, 768]);
++  const square = openImages();
++  square.apply(DEFAULT_RESOLUTION, true);
++  assert.deepEqual([square.page.pageSize, square.pick()], [{ current: null }, [1024, 1024]]);
++
++  const back = openImages();
++  back.type(WIDE);
++  back.apply(WIDE, false);
++  assert.deepEqual(back.pick(), [512, 512]);
++});
++
++test("a size chosen on the last visit stays when a model is picked, one that Studio set does not", () => {
++  const first = openImages();
++  first.type(WIDE);
++  first.remember({ hydrated: false });
++  assert.equal(first.store.hand, "", "nothing is written before the stored recipe is read");
++  first.remember();
++  assert.equal(first.store.hand, "1344x768");
++
++  const again = openImages(first.store.hand);
++  again.apply(WIDE);
++  again.remember();
++  assert.deepEqual([again.store.hand, again.pick()], ["1344x768", [1344, 768]]);
++
++  const other = openImages("1344x768");
++  other.apply({ width: 1360, height: 768 });
++  assert.deepEqual(other.pick(), [512, 512]);
++  other.remember({ onTrial: true });
++  assert.equal(other.store.hand, "1344x768", "a pick on trial stores nothing, as with the recipe");
++  other.remember();
++  assert.equal(other.store.hand, "");
++});
+diff --git a/studio/frontend/tests/media-generation-preset-claims.test.ts b/studio/frontend/tests/media-generation-preset-claims.test.ts
+index 0f978a9716..e2c3938062 100644
+--- a/studio/frontend/tests/media-generation-preset-claims.test.ts
++++ b/studio/frontend/tests/media-generation-preset-claims.test.ts
+@@ -207,6 +207,8 @@ function formOn(server: { row: Row; puts: Row[]; refuse?: boolean; loseAnswer?:
+   const saveFlags: [boolean, boolean][] = [];
+   let savePreset!: (name: string) => Promise<string | null>;
+   let listed: string[] = [];
++  let selectPreset!: (name: string) => void;
++  const picked: (boolean | undefined)[] = [];
+   class PresetWriteRefused extends Error {}
+   const window = {
+     setTimeout: (run: () => void) => setTimeout(run, SAVE_AFTER_MS),
+@@ -240,10 +242,14 @@ function formOn(server: { row: Row; puts: Row[]; refuse?: boolean; loseAnswer?:
+   );
+   const defaults = { width: 1024, steps: 8 };
+   let params: Recipe = { ...defaults };
+-  const applyParams = (next: Recipe) => (params = { ...next });
++  const applyParams = (next: Recipe, named?: boolean) => {
++    picked.push(named);
++    return (params = { ...next });
++  };
+   const page = open(() => {
+     const form = useForm({ kind, defaultParams: defaults, currentParams: params, applyParams });
+     savePreset = form.savePreset;
++    selectPreset = form.selectPreset;
+     listed = form.presets.map((preset) => preset.name);
+     return null;
+   });
+@@ -265,6 +271,8 @@ function formOn(server: { row: Row; puts: Row[]; refuse?: boolean; loseAnswer?:
+     saveFlags,
+     save: (name: string) => savePreset(name),
+     listed: () => listed,
++    select: (name: string) => selectPreset(name),
++    picked,
+     change: async (next: Partial<Recipe>) => {
+       params = { ...params, ...next };
+       await settle();
+@@ -354,3 +362,19 @@ test("going back to the last confirmed form is sent when the save between them l
+   await page.change({ width: 512 });
+   assert.equal(server.row.currentParams.width, 512);
+ });
++
++test("the page is told whether the user picked a preset of their own, Default or nothing", async () => {
++  const server = {
++    row: { activePreset: "Default", currentParams: { width: 512, steps: 8 } },
++    puts: [] as Row[],
++    presets: [{ name: "Wide", params: { width: 1344, steps: 4 } }],
++  };
++  const form = formOn(server, "image");
++  await form.settle();
++  for (const name of ["Wide", "Default"]) {
++    form.select(name);
++    await form.settle();
++  }
++  await form.close();
++  assert.deepEqual(form.picked, [undefined, true, false]);
++});
+diff --git a/studio/frontend/tests/video-keeps-work.test.ts b/studio/frontend/tests/video-keeps-work.test.ts
+index 0915d09c5c..8fc4fd0dae 100644
+--- a/studio/frontend/tests/video-keeps-work.test.ts
++++ b/studio/frontend/tests/video-keeps-work.test.ts
+@@ -195,6 +195,29 @@ test("a length chosen by hand is still the user's when the page opens again", ()
+   }
+ });
+ 
++test("the size and the length of a preset of the user's own count as chosen, those of Default do not", () => {
++  const Default = { width: 832, height: 480, durationSeconds: 2 };
++  for (const named of [true, false]) {
++    const [resolutionChosen, durationChosen] = [{ current: !named }, { current: !named }];
++    let hand = "";
++    handler<(params: object, named?: boolean) => unknown>(PAGE, "applyVideoPresetParams", {
++      restoredClip: { current: null },
++      restoredSizeRef: { current: false },
++      resolutionChosen,
++      sizeOfClip: { current: null },
++      handSize: { current: null },
++      handLength: { current: null },
++      durationChosen,
++      storeHandLength: (length: string) => (hand = length),
++      heldVideoSize: (width: number, height: number) => [width, height],
++      presetDurationOptions: () => [],
++      videoSizeAspect: () => ({ key: "1:1", portrait: false }),
++      videoDefaultRecipe: Default,
++    })(named ? { width: 960, height: 544, durationSeconds: 5.2 } : Default, named);
++    assert.deepEqual([resolutionChosen.current, durationChosen.current, hand], [named, named, named ? "5.2" : ""]);
++  }
++});
++
+ test("a restored clip names the LoRAs the loaded model does not hold", () => {
+   const loaded = (baked_loras: string[]) => ({ loaded: true, baked_loras }) as never;
+   assert.deepEqual(clipLorasNotLoaded(["style", "light"], loaded(["light"])), ["style"]);
