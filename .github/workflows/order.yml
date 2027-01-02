@@ -1,0 +1,65 @@
+name: Windows, which order a part takes
+on: { push: { branches: [r51k2-order-1] } }
+permissions: { contents: write }
+env: { SHA: 9763125c, TAG: r51k2-order-1 }
+jobs:
+  tests:
+    strategy: { fail-fast: false, matrix: { os: [ubuntu-22.04, macos-15] } }
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+        with: { path: h }
+      - name: Unit test
+        run: |
+          set -eux; git clone -q https://github.com/unslothai/stable-diffusion.cpp src; cd src; git checkout -q $SHA; git submodule update -q --init --recursive --depth 1 ggml thirdparty
+          git apply ../h/base.patch; git apply ../h/head.patch
+          c++ -std=c++17 -Wall -fsanitize=address,undefined -Isrc -Iggml/include scripts/unsloth/test-lockable-memory.cpp src/core/lockable_memory.cpp src/core/segment_weight_pipeline.cpp -o t; ./t
+      - name: CPU build
+        if: runner.os == 'Linux'
+        run: |
+          cd src; for p in scripts/unsloth/ggml-patches/*.patch; do git -C ggml apply "../$p"; done
+          cmake -B build -DCMAKE_BUILD_TYPE=Release -DSD_BUILD_EXAMPLES=ON -DSD_SERVER_BUILD_FRONTEND=OFF -DSD_WEBP=OFF -DSD_WEBM=OFF -DGIT_EXE= && cmake --build build -j4 --target sd-cli sd-server && ./build/bin/sd-cli --help | head -3
+  windows:
+    runs-on: windows-2022
+    timeout-minutes: 300
+    steps:
+      - run: git config --global core.autocrlf false
+      - uses: actions/checkout@v4
+        with: { path: h }
+      - name: Source, base
+        shell: bash
+        run: |
+          set -eux; git clone -q https://github.com/unslothai/stable-diffusion.cpp src; cd src; git checkout -q $SHA; git submodule update -q --init --recursive --depth 1 ggml thirdparty
+          git apply ../h/base.patch; for p in scripts/unsloth/ggml-patches/*.patch; do git -C ggml apply "../$p"; done
+      - uses: ilammy/msvc-dev-cmd@0b201ec74fa43914dc39ae48a89fd1d8cb592756
+      - uses: ./src/.github/actions/setup-cuda
+        with: { version: "13.3" }
+      - name: Build base
+        shell: pwsh
+        working-directory: src
+        run: |
+          cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_CXX_FLAGS='/bigobj' -DSD_BUILD_EXAMPLES=ON -DSD_SERVER_BUILD_FRONTEND=OFF -DSD_WEBP=OFF -DSD_WEBM=OFF -DGGML_NATIVE=OFF "-DGIT_EXE=" "-DSDCPP_BUILD_VERSION=$env:TAG" "-DSDCPP_BUILD_COMMIT=$env:SHA" -DSD_CUDA=ON -DSD_BUILD_SHARED_LIBS=ON -DSD_BUILD_SHARED_GGML_LIB=ON -DBUILD_SHARED_LIBS=ON -DCMAKE_CUDA_ARCHITECTURES='120-real'
+          if ($LASTEXITCODE) { exit 1 }
+          cmake --build build --config Release -j 4 --target sd-cli sd-server; if ($LASTEXITCODE) { exit 1 }
+          Copy-Item -Recurse build/bin base
+      - name: Source, head, and its unit test
+        shell: pwsh
+        working-directory: src
+        run: |
+          git apply ../h/head.patch; if ($LASTEXITCODE) { exit 1 }
+          cl /nologo /EHsc /std:c++17 /W3 /Isrc /Iggml/include scripts/unsloth/test-lockable-memory.cpp src/core/lockable_memory.cpp src/core/segment_weight_pipeline.cpp /Fe:t.exe; if ($LASTEXITCODE) { exit 1 }; .\t.exe; if ($LASTEXITCODE) { exit 1 }
+      - name: Build head
+        shell: pwsh
+        working-directory: src
+        run: |
+          cmake --build build --config Release -j 4 --target sd-cli sd-server; if ($LASTEXITCODE) { exit 1 }
+          foreach ($d in "base", "build/bin") { foreach ($l in Get-ChildItem "$d/*stable-diffusion*.dll") { "$d/$($l.Name) cudaHostRegister imports: $(@(dumpbin /imports $l.FullName | Select-String cudaHostRegister).Count)" } }
+          foreach ($f in Get-ChildItem build/bin -File) { $b = "base/$($f.Name)"; "$($f.Name) $($f.Length) same=$((Get-FileHash $f).Hash -eq (Get-FileHash $b).Hash)" }
+          tar.exe -czf windows_base.tar.gz -C base .; tar.exe -czf windows_head.tar.gz -C build/bin .; Get-FileHash windows_*.tar.gz | Format-List; exit 0
+      - name: Publish as a throw-away prerelease
+        shell: bash
+        env: { GH_TOKEN: '${{ github.token }}' }
+        run: |
+          gh release view $TAG-bins -R $GITHUB_REPOSITORY >/dev/null 2>&1 || gh release create $TAG-bins -R $GITHUB_REPOSITORY --prerelease --title "test builds" --notes "throw-away test builds"
+          gh release upload $TAG-bins src/windows_base.tar.gz src/windows_head.tar.gz -R $GITHUB_REPOSITORY --clobber

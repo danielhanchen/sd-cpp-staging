@@ -1,0 +1,319 @@
+diff --git a/.github/workflows/unsloth-sd-prebuilt.yml b/.github/workflows/unsloth-sd-prebuilt.yml
+index 33c8f6f3..5fc095c7 100644
+--- a/.github/workflows/unsloth-sd-prebuilt.yml
++++ b/.github/workflows/unsloth-sd-prebuilt.yml
+@@ -290,7 +290,7 @@ jobs:
+           g++ -std=c++17 -DGGML_MAX_NAME=64 -Isrc -Iggml/include scripts/unsloth/test-tensor-name.cpp src/core/tensor_name.cpp -o "${RUNNER_TEMP}/test-tensor-name"
+           "${RUNNER_TEMP}/test-tensor-name"
+           rm -f "${RUNNER_TEMP:?}/test-tensor-name"
+-          g++ -std=c++17 -fsanitize=address,undefined -Isrc -Iggml/include scripts/unsloth/test-lockable-memory.cpp src/core/lockable_memory.cpp -o "${RUNNER_TEMP}/test-lockable-memory"
++          g++ -std=c++17 -fsanitize=address,undefined -Isrc -Iggml/include scripts/unsloth/test-lockable-memory.cpp src/core/lockable_memory.cpp src/core/segment_weight_pipeline.cpp -o "${RUNNER_TEMP}/test-lockable-memory"
+           "${RUNNER_TEMP}/test-lockable-memory"
+           rm -f "${RUNNER_TEMP:?}/test-lockable-memory"
+           COMMIT="$(git rev-parse HEAD)"
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index be3e25b8..be0cc9c5 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -388,10 +388,7 @@ if (SD_CUDA)
+     find_package(CUDAToolkit REQUIRED)
+     # Keep the driver stub on downstream link lines when no driver is installed.
+     target_link_libraries(${SD_LIB} PUBLIC CUDA::cuda_driver)
+-    set_property(SOURCE src/core/ggml_extend_backend.cpp APPEND PROPERTY COMPILE_DEFINITIONS SD_USE_CUDA)
+-    if (NOT WIN32)  # Windows still locks before the read: the new order gains little there, and the first copy got slower.
+-        set_property(SOURCE src/core/lockable_memory.cpp APPEND PROPERTY COMPILE_DEFINITIONS SD_USE_CUDA)
+-    endif()
++    set_property(SOURCE src/core/ggml_extend_backend.cpp src/core/lockable_memory.cpp APPEND PROPERTY COMPILE_DEFINITIONS SD_USE_CUDA)
+     target_link_libraries(${SD_LIB} PRIVATE CUDA::cudart)
+     if (NOT SD_USE_UPSTREAM_GGML)
+         # Some kernels of ggml-patches exist in src/core/cuda too; an installed or unpatched ggml lacks the patches.
+diff --git a/scripts/unsloth/test-lockable-memory.cpp b/scripts/unsloth/test-lockable-memory.cpp
+index f5c81f13..c5061565 100644
+--- a/scripts/unsloth/test-lockable-memory.cpp
++++ b/scripts/unsloth/test-lockable-memory.cpp
+@@ -1,9 +1,41 @@
+ // SDLockableMemory with a stand-in for the driver: pages are locked only when asked, once, with their contents, and
+-// are unlocked before they are given back; a refused lock leaves usable memory. No model, no GPU.
++// are unlocked before they are given back; a refused lock leaves usable memory. Also which order a part of the model
++// takes: whole or in segments, on Windows and elsewhere. No model, no GPU.
+ #include <cstdio>
++#include <cstdlib>
+ #include <cstring>
+ 
++#include "core/ggml_graph_cut.h"
+ #include "core/lockable_memory.h"
++#include "core/segment_weight_pipeline.h"
++#include "device_residency_manager.h"
++
++// What the pipeline needs of the rest of the engine.
++extern "C" void ggml_abort(const char*, int, const char*, ...) { abort(); }
++std::vector<ggml_tensor*> sd::ggml_graph_cut::param_tensors(ggml_cgraph*, const Segment&) { return {}; }
++
++struct AskedManager : DeviceResidencyManager {
++    int whole = 0, segments = 0;
++    bool prepare_params(const std::vector<ggml_tensor*>&, bool in_segments) override {
++        ++(in_segments ? segments : whole);
++        return true;
++    }
++    bool segmented_compute_enabled() const override { return true; }
++    bool prefetch_enabled() const override { return false; }
++    void register_runtime_owner(uintptr_t) override {}
++    void remove_runtime_owner(uintptr_t) override {}
++    bool fits_compute_backend_capacity(const DeviceMemoryRequest&, const std::vector<ggml_tensor*>&) const override { return true; }
++    bool assign_compute_backend(const std::vector<ggml_tensor*>&, ggml_backend_t) override { return true; }
++    void release_compute_backend_params(const std::vector<ggml_tensor*>&) override {}
++    void evict_compute_backend_params(const std::vector<ggml_tensor*>&) override {}
++    WeightResidencyInfo inspect_compute_backend_params(const std::vector<ggml_tensor*>&) const override { return {}; }
++    void update_runtime_residency(uintptr_t, ggml_backend_t, size_t) override {}
++    bool ensure_compute_backend_capacity(const DeviceMemoryRequest&, const std::vector<ggml_tensor*>&,
++                                         const std::vector<std::vector<ggml_tensor*>>&, const std::vector<ggml_tensor*>&) override { return true; }
++    WeightPrefetchResult prefetch_params(uintptr_t, const std::vector<ggml_tensor*>&) override { return WeightPrefetchResult::Unsupported; }
++    bool activate_prefetched_params(uintptr_t, const std::vector<ggml_tensor*>&) override { return true; }
++    void clear_prefetched_params(uintptr_t) override {}
++};
+ 
+ static int locks = 0, unlocks = 0, refuse = 0, failures = 0;
+ static unsigned char seen      = 0;
+@@ -54,6 +86,23 @@ int main() {
+     }
+     check(locks == 2 && unlocks == 1, "what was not locked is not unlocked");
+     check(SDLockableMemory::create(api, 0) == nullptr, "no memory of size 0");
+-    check(SDLockableMemory::create(nullptr, size) == nullptr, "without CUDA's host buffer type: its own allocation");
++    check(SDLockableMemory::create(nullptr, size, false) == nullptr, "without CUDA's host buffer type: its own allocation");
++
++    check(SDLockableMemory::worthwhile(false, true), "Windows, a part that is copied whole: read first, lock afterwards");
++    check(!SDLockableMemory::worthwhile(true, true), "Windows, a part that runs in segments: lock first");
++    check(SDLockableMemory::worthwhile(false, false) && SDLockableMemory::worthwhile(true, false), "elsewhere: always read first");
++    for (size_t count : {1, 3}) {
++        auto manager = std::make_shared<AskedManager>();
++        sd::ggml_graph_cut::Plan plan;
++        plan.segments.resize(count);
++        sd::SegmentWeightPipeline weights(manager, nullptr, 1, nullptr, plan, {}, false);
++        bool ok = true;
++        for (size_t i = 0; i < count; ++i) {
++            ok = weights.segment_start(i, [] { return true; }) && ok;
++            weights.segment_end();
++        }
++        check(ok && manager->whole == (count == 1) && manager->segments == (count == 1 ? 0 : 3),
++              count == 1 ? "a part that runs whole asks for whole weights" : "every segment, the first included, asks for segment weights");
++    }
+     return failures != 0;
+ }
+diff --git a/src/convert.cpp b/src/convert.cpp
+index bf770f82..b112cc65 100644
+--- a/src/convert.cpp
++++ b/src/convert.cpp
+@@ -518,7 +518,7 @@ static bool load_model_into_memory(ModelLoader& model_loader,
+         LOG_ERROR("failed to set LoRAs for convert");
+         return false;
+     }
+-    if (!manager.prepare_params(all_tensors)) {
++    if (!manager.prepare_params(all_tensors, false)) {
+         LOG_ERROR("failed to load model into memory for convert");
+         return false;
+     }
+diff --git a/src/core/lockable_memory.cpp b/src/core/lockable_memory.cpp
+index 3ce9772d..3fb01fdf 100644
+--- a/src/core/lockable_memory.cpp
++++ b/src/core/lockable_memory.cpp
+@@ -103,9 +103,10 @@ static bool env_flag(const char* name, bool unset) {
+ }
+ #endif
+ 
+-std::unique_ptr<SDLockableMemory> SDLockableMemory::create(ggml_backend_buffer_type_t type, size_t size) {
++std::unique_ptr<SDLockableMemory> SDLockableMemory::create(ggml_backend_buffer_type_t type, size_t size, bool in_segments) {
+ #ifdef SD_USE_CUDA
+-    if (type == nullptr || size < MIN_BYTES || std::strcmp(ggml_backend_buft_name(type), "CUDA_Host") != 0) {
++    if (type == nullptr || size < MIN_BYTES || !worthwhile(in_segments) ||
++        std::strcmp(ggml_backend_buft_name(type), "CUDA_Host") != 0) {
+         return nullptr;
+     }
+     Api api = {cuda_lock, cuda_unlock};
+@@ -128,6 +129,7 @@ std::unique_ptr<SDLockableMemory> SDLockableMemory::create(ggml_backend_buffer_t
+ #else
+     (void)type;
+     (void)size;
++    (void)in_segments;
+     return nullptr;
+ #endif
+ }
+diff --git a/src/core/lockable_memory.h b/src/core/lockable_memory.h
+index 0b74d0e4..d041b941 100644
+--- a/src/core/lockable_memory.h
++++ b/src/core/lockable_memory.h
+@@ -18,9 +18,18 @@ public:
+     };
+     static constexpr size_t MIN_BYTES = 32ULL * 1024ULL * 1024ULL;
+ 
+-    // nullptr: use the buffer type itself (not CUDA's host buffer, a small piece, SD_CUDA_LOCK_AFTER_READ=0, or memory
+-    // of our own cannot be locked here).
+-    static std::unique_ptr<SDLockableMemory> create(ggml_backend_buffer_type_t type, size_t size);
++#if defined(_WIN32)
++    static constexpr bool WINDOWS = true;
++#else
++    static constexpr bool WINDOWS = false;
++#endif
++    // Windows copies the first time more slowly from memory locked afterwards. A part that is copied whole gains more
++    // from the read than that costs; one that runs in segments, copied while the next ones are read, loses.
++    static constexpr bool worthwhile(bool in_segments, bool windows = WINDOWS) { return !(windows && in_segments); }
++
++    // nullptr: use the buffer type itself (not CUDA's host buffer, a small piece, not worthwhile,
++    // SD_CUDA_LOCK_AFTER_READ=0, or memory of our own cannot be locked here).
++    static std::unique_ptr<SDLockableMemory> create(ggml_backend_buffer_type_t type, size_t size, bool in_segments);
+     static std::unique_ptr<SDLockableMemory> create(const Api& api, size_t size);
+     ~SDLockableMemory();
+     SDLockableMemory(const SDLockableMemory&)            = delete;
+diff --git a/src/core/segment_weight_pipeline.cpp b/src/core/segment_weight_pipeline.cpp
+index e364b790..73e38b21 100644
+--- a/src/core/segment_weight_pipeline.cpp
++++ b/src/core/segment_weight_pipeline.cpp
+@@ -120,7 +120,7 @@ namespace sd {
+         if (manager == nullptr) {
+             return segment_params_[segment_index].empty();
+         }
+-        if (!manager->prepare_params(segment_params_[segment_index])) {
++        if (!manager->prepare_params(segment_params_[segment_index], segment_params_.size() > 1)) {
+             return false;
+         }
+         pinned_params_ = segment_params_[segment_index];
+diff --git a/src/device_residency_manager.h b/src/device_residency_manager.h
+index 58bdbd21..c6b93333 100644
+--- a/src/device_residency_manager.h
++++ b/src/device_residency_manager.h
+@@ -108,9 +108,10 @@ public:
+     virtual bool assign_compute_backend(const std::vector<ggml_tensor*>& tensors,
+                                         ggml_backend_t compute_backend)                                = 0;
+     virtual ggml_tensor* resolve_param_tensor(ggml_tensor* tensor) const { return nullptr; }
+-    virtual bool prepare_params(const std::vector<ggml_tensor*>& tensors)                 = 0;
+-    virtual void release_compute_backend_params(const std::vector<ggml_tensor*>& tensors) = 0;
+-    virtual void evict_compute_backend_params(const std::vector<ggml_tensor*>& tensors)   = 0;
++    // in_segments: these weights are one segment of a part that does not run whole.
++    virtual bool prepare_params(const std::vector<ggml_tensor*>& tensors, bool in_segments) = 0;
++    virtual void release_compute_backend_params(const std::vector<ggml_tensor*>& tensors)   = 0;
++    virtual void evict_compute_backend_params(const std::vector<ggml_tensor*>& tensors)     = 0;
+     virtual WeightResidencyInfo inspect_compute_backend_params(
+         const std::vector<ggml_tensor*>& tensors) const          = 0;
+     virtual void update_runtime_residency(uintptr_t owner_id,
+diff --git a/src/model_manager.cpp b/src/model_manager.cpp
+index 538d2aec..9e357600 100644
+--- a/src/model_manager.cpp
++++ b/src/model_manager.cpp
+@@ -414,7 +414,8 @@ bool ModelManager::load_all_params_eagerly() {
+             all_states.push_back(s.get());
+         }
+     }
+-    return load_tensors_to_params_backend(all_states);
++    // Not known yet whether they will run in segments.
++    return load_tensors_to_params_backend(all_states, true);
+ }
+ 
+ bool ModelManager::validate_registered_tensors() {
+@@ -447,7 +448,7 @@ bool ModelManager::validate_param_tensors(const std::vector<ggml_tensor*>& tenso
+     return true;
+ }
+ 
+-bool ModelManager::load_tensors_to_params_backend(const std::vector<TensorState*>& states) {
++bool ModelManager::load_tensors_to_params_backend(const std::vector<TensorState*>& states, bool in_segments) {
+     finish_file_reads(&states);
+     std::vector<TensorState*> need_load;
+     need_load.reserve(states.size());
+@@ -488,7 +489,7 @@ bool ModelManager::load_tensors_to_params_backend(const std::vector<TensorState*
+         }
+     }
+ 
+-    if (!alloc_params_buffers(need_alloc, created_storage_blocks) ||
++    if (!alloc_params_buffers(need_alloc, created_storage_blocks, in_segments) ||
+         !load_tensors(need_load)) {
+         for (ParamsStorageBlock* block : created_storage_blocks) {
+             if (block != nullptr) {
+@@ -965,7 +966,8 @@ bool ModelManager::can_mmap_storage(const TensorState& state) const {
+ }
+ 
+ bool ModelManager::alloc_params_buffers(const std::vector<TensorState*>& states,
+-                                        std::vector<ParamsStorageBlock*>& created_storage_blocks) {
++                                        std::vector<ParamsStorageBlock*>& created_storage_blocks,
++                                        bool in_segments) {
+     std::map<std::tuple<ggml_backend_buffer_type_t, int, ModelLoader::FileId>, std::vector<TensorState*>> states_by_buffer_type;
+     for (TensorState* state : states) {
+         if (state == nullptr || state->tensor == nullptr) {
+@@ -993,7 +995,7 @@ bool ModelManager::alloc_params_buffers(const std::vector<TensorState*>& states,
+                 return true;
+             }
+ 
+-            auto lockable_memory         = SDLockableMemory::create(params_buft, chunk_size);
++            auto lockable_memory         = SDLockableMemory::create(params_buft, chunk_size, in_segments);
+             ggml_backend_buffer_t buffer = lockable_memory != nullptr
+                                                ? ggml_backend_cpu_buffer_from_ptr(lockable_memory->data(), chunk_size)
+                                                : ggml_backend_buft_alloc_buffer(params_buft, chunk_size);
+@@ -1735,7 +1737,7 @@ size_t ModelManager::other_runtime_resident_bytes(uintptr_t owner_id,
+     return total_size;
+ }
+ 
+-bool ModelManager::prepare_params(const std::vector<ggml_tensor*>& tensors) {
++bool ModelManager::prepare_params(const std::vector<ggml_tensor*>& tensors, bool in_segments) {
+     if (tensors.empty()) {
+         return true;
+     }
+@@ -1745,7 +1747,7 @@ bool ModelManager::prepare_params(const std::vector<ggml_tensor*>& tensors) {
+         return false;
+     }
+ 
+-    if (!load_tensors_to_params_backend(required_states)) {
++    if (!load_tensors_to_params_backend(required_states, in_segments)) {
+         return false;
+     }
+ 
+diff --git a/src/model_manager.h b/src/model_manager.h
+index 54223cbb..1f567361 100644
+--- a/src/model_manager.h
++++ b/src/model_manager.h
+@@ -168,7 +168,7 @@ private:
+     bool is_optional_missing_tensor(const std::string& name) const;
+     bool validate_tensor(const TensorState& state) const;
+ 
+-    bool load_tensors_to_params_backend(const std::vector<TensorState*>& states);
++    bool load_tensors_to_params_backend(const std::vector<TensorState*>& states, bool in_segments);
+     bool apply_loras_to_params(const std::vector<TensorState*>& states);
+     bool mmap_params(const std::vector<TensorState*>& states,
+                      std::vector<ParamsStorageBlock*>& created_storage_blocks);
+@@ -178,7 +178,8 @@ private:
+     bool cpu_repack_eligible(const TensorState& state) const;
+     void sync_cpu_repack_tag(TensorState& state) const;
+     bool alloc_params_buffers(const std::vector<TensorState*>& states,
+-                              std::vector<ParamsStorageBlock*>& created_storage_blocks);
++                              std::vector<ParamsStorageBlock*>& created_storage_blocks,
++                              bool in_segments);
+     bool load_tensors(const std::vector<TensorState*>& states, bool mark_loaded = true);
+     bool stage_tensors_to_compute_backend(const std::vector<TensorState*>& states);
+     size_t compute_backend_alloc_size(const std::vector<TensorState*>& states,
+@@ -322,7 +323,7 @@ public:
+ 
+     bool assign_compute_backend(const std::vector<ggml_tensor*>& tensors,
+                                 ggml_backend_t compute_backend) override;
+-    bool prepare_params(const std::vector<ggml_tensor*>& tensors) override;
++    bool prepare_params(const std::vector<ggml_tensor*>& tensors, bool in_segments) override;
+     void register_runtime_owner(uintptr_t owner_id) override;
+     void remove_runtime_owner(uintptr_t owner_id) override;
+     bool fits_compute_backend_capacity(const DeviceMemoryRequest& request,
+diff --git a/src/model_manager_prefetch.cpp b/src/model_manager_prefetch.cpp
+index a72559c6..c47ae434 100644
+--- a/src/model_manager_prefetch.cpp
++++ b/src/model_manager_prefetch.cpp
+@@ -271,7 +271,7 @@ WeightPrefetchResult ModelManager::prepare_prefetch_params(
+         return WeightPrefetchResult::Unsupported;
+     }
+     clear_prefetched_params(owner_id);
+-    if (!load_tensors_to_params_backend(states)) {
++    if (!load_tensors_to_params_backend(states, true)) {
+         return WeightPrefetchResult::Failed;
+     }
+ 
+@@ -533,7 +533,7 @@ WeightReadResult ModelManager::schedule_param_reads(const std::vector<ggml_tenso
+     }
+ 
+     std::vector<ParamsStorageBlock*> created_storage_blocks;
+-    if (!alloc_params_buffers(states, created_storage_blocks)) {
++    if (!alloc_params_buffers(states, created_storage_blocks, true)) {
+         for (ParamsStorageBlock* block : created_storage_blocks) {
+             if (block != nullptr) {
+                 free_params_storage_block(*block);

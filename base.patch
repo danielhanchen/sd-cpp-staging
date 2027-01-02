@@ -1,0 +1,15 @@
+diff --git a/src/model_manager_prefetch.cpp b/src/model_manager_prefetch.cpp
+index 0b053927..a72559c6 100644
+--- a/src/model_manager_prefetch.cpp
++++ b/src/model_manager_prefetch.cpp
+@@ -581,7 +581,8 @@ WeightReadResult ModelManager::schedule_param_reads(const std::vector<ggml_tenso
+     if (scheduled_bytes != nullptr) {
+         *scheduled_bytes = bytes;
+     }
+-    LOG_DEBUG("model manager queued a background read of %zu tensors (%6.2f MB)",
+-              raw->states.size(), bytes / (1024.f * 1024.f));
++    LOG_DEBUG("model manager queued a background read of %zu tensors (%6.2f MB) on %s",
++              raw->states.size(), bytes / (1024.f * 1024.f),
++              ggml_backend_buffer_name(raw->storage_blocks.front()->buffer));
+     return WeightReadResult::Scheduled;
+ }
